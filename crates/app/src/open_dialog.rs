@@ -103,7 +103,12 @@ impl OpenRepoDialog {
         });
         let folder_focus = folder.read(cx).focus_handle().clone();
         let branch_focus = branch.read(cx).focus_handle().clone();
-        let flow = cx.new(|_| InitFlow::new(git));
+        let flow = cx.new(|_| {
+            let mut flow = InitFlow::new(git);
+            // A folder of repositories is offered as a project, not initialized.
+            flow.scan_for_repositories();
+            flow
+        });
 
         // Opening a repository (or finishing an init) closes this dialog and
         // hands the root to the workspace.
@@ -244,7 +249,7 @@ impl OpenRepoDialog {
         let missing = matches!(flow.result(), Some(Ok(FolderProbe::Missing)));
         // The last probe decides, not the status: while the next probe runs
         // the controls stay and their borders must not reset mid-keystroke.
-        let plain = matches!(flow.result(), Some(Ok(FolderProbe::Plain)));
+        let plain = flow.offers_init();
         let folder_error = self.touched && missing;
         let branch_error = plain && branch_blank;
         self.folder
@@ -327,7 +332,8 @@ impl OpenRepoDialog {
         cx.notify();
     }
 
-    /// The primary button and Enter: open the repository or initialize one.
+    /// The primary button and Enter: open the repository, initialize one, or
+    /// offer the repositories inside the folder as a project.
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy(cx) {
             return;
@@ -347,6 +353,17 @@ impl OpenRepoDialog {
                     .update(cx, |flow, cx| flow.open_root(root, window, cx));
             }
             StatusKind::Plain => self.start_init(window, cx),
+            StatusKind::ContainsRepos => {
+                let Some(scan) = self.flow.read(cx).contains().cloned() else {
+                    return;
+                };
+                self.close(window, cx);
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.show_open_folder_project(scan, window, cx);
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -492,7 +509,7 @@ fn build(state: &Entity<OpenRepoDialog>, cx: &App) -> Dialog {
     if has_status {
         body = body.child(status);
     }
-    if matches!(flow.result(), Some(Ok(FolderProbe::Plain))) {
+    if flow.offers_init() {
         body = body.child(init_controls(
             state,
             dialog.checkbox_focus.clone(),
@@ -558,7 +575,7 @@ fn build(state: &Entity<OpenRepoDialog>, cx: &App) -> Dialog {
         DialogFocus::input(dialog.folder_focus.clone()),
         DialogFocus::control(dialog.browse_focus.clone()),
     ];
-    if matches!(flow.result(), Some(Ok(FolderProbe::Plain))) {
+    if flow.offers_init() {
         focus_order.push(DialogFocus::input(dialog.branch_focus.clone()));
         focus_order.push(DialogFocus::control(dialog.checkbox_focus.clone()));
     }
@@ -746,6 +763,64 @@ mod tests {
             cx.debug_bounds("sidebar-filter").is_some(),
             "the workspace did not open the repository"
         );
+    }
+
+    /// A plain folder of repositories is offered as a project instead of
+    /// `git init`: the banner says so and the primary opens the checklist
+    /// dialog, which opens the project.
+    #[gpui::test]
+    fn a_folder_of_repositories_offers_to_open_as_a_project(cx: &mut gpui::TestAppContext) {
+        let folder = crate::test_support::TempFolder::new("open-contains", &["api", "web"]);
+        crate::test_support::seed_no_projects(cx);
+        let git = crate::test_support::git();
+        let (mut cx, workspace) = crate::test_support::open_workspace(git.clone(), cx);
+
+        let dialog = cx.update(|window, cx| {
+            workspace.update(cx, |_, cx| {
+                let weak = cx.weak_entity();
+                super::open(window, cx, Ok(git.clone()), weak)
+            })
+        });
+        dialog.update(&mut cx, |dialog, cx| {
+            dialog.choose_recent(folder.path().to_path_buf(), cx)
+        });
+        cx.run_until_parked();
+
+        let (spec, offers_init) = dialog.update(&mut cx, |dialog, cx| {
+            (dialog.spec(cx), dialog.flow.read(cx).offers_init())
+        });
+        assert_eq!(spec.kind, StatusKind::ContainsRepos);
+        assert_eq!(
+            spec.banner.as_ref().map(|(_, title)| title.as_ref()),
+            Some("This folder contains 2 git repositories")
+        );
+        assert_eq!(spec.primary, "Open as project…");
+        assert!(spec.enabled);
+        assert!(!offers_init, "the initialize controls must not show");
+
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.activate(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("open-dialog-body").is_none());
+        assert!(
+            cx.debug_bounds("open-folder-project-body").is_some(),
+            "the checklist dialog did not open"
+        );
+        assert_eq!(cx.update(|window, cx| overlay::layer_count(window, cx)), 1);
+
+        let project_dialog = cx
+            .update(|_, cx| workspace.read(cx).open_folder_dialog_for_test())
+            .expect("the workspace keeps the dialog");
+        cx.update(|window, cx| project_dialog.update(cx, |dialog, cx| dialog.submit(window, cx)));
+        cx.run_until_parked();
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, cx| workspace.read(cx).project_for_test())
+                .is_some(),
+            "the project did not open"
+        );
+        assert_eq!(cx.update(|window, cx| overlay::layer_count(window, cx)), 0);
     }
 
     /// Opens the real window and drives the dialog through the workspace

@@ -10,8 +10,8 @@ use crate::repo_view::{
     Refresh, StashChanges, ToggleDetails, ToggleSidebar,
 };
 use crate::workspace::{
-    CheckForUpdates, CloseRepository, CloseWindow, MinimizeWindow, OpenCloneDialog,
-    OpenIssueTracker, OpenReleaseNotes, OpenRepositoryDialog, OpenSettings, ShowAbout,
+    CheckForUpdates, CloseRepository, CloseWindow, MinimizeWindow, NewProject, OpenCloneDialog,
+    OpenIssueTracker, OpenProject, OpenReleaseNotes, OpenRepositoryDialog, OpenSettings, ShowAbout,
     ShowKeyboardShortcuts, ZoomWindow,
 };
 
@@ -51,6 +51,8 @@ pub(crate) fn menus(mac: bool) -> Vec<MenuSpec> {
             ui::t!("app.menu.new_repository"),
             crate::welcome::NewRepository,
         ),
+        item(ui::t!("app.menu.new_project"), NewProject),
+        item(ui::t!("app.menu.open_project"), OpenProject),
         Separator,
         item(ui::t!("app.menu.close_repository"), CloseRepository),
         item(ui::t!("app.menu.close_window"), CloseWindow),
@@ -220,6 +222,8 @@ mod tests {
     fn actions_are_wired() {
         let f = file(false);
         assert!(has_action(&f, "OpenCloneDialog"));
+        assert!(has_action(&f, "NewProject"));
+        assert!(has_action(&f, "OpenProject"));
         assert!(has_action(&f, "Quit"));
     }
 }

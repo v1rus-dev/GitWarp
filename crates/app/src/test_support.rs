@@ -101,6 +101,52 @@ impl Drop for TempRepo {
     }
 }
 
+/// A plain folder holding real repositories (`repos` are their folder names),
+/// removed on drop: what "Open as project" is offered for.
+pub(crate) struct TempFolder(PathBuf);
+
+impl TempFolder {
+    pub(crate) fn new(name: &str, repos: &[&str]) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("gitwarp-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the folder");
+        for repo in repos {
+            Repo::init(git(), &path.join(repo)).expect("init a repository in the folder");
+        }
+        Self(crate::projects::canonical_root(&path))
+    }
+
+    /// The canonical folder.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Installs a settings global without projects (no file, no background
+/// fetch, empty Recent). Call it before [`open_workspace`].
+pub(crate) fn seed_no_projects(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::AppSettings {
+            path: None,
+            settings: crate::settings::Settings {
+                background_fetch: false,
+                ..crate::settings::Settings::default()
+            },
+            save_in_flight: false,
+            dirty: false,
+        });
+    });
+}
+
 /// Runs git in `dir` with a fixed identity and no machine configuration;
 /// panics when it fails.
 fn run_git_in(dir: &Path, args: &[&str]) -> String {

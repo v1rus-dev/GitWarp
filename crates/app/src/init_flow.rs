@@ -22,6 +22,7 @@ use ui::BannerKind;
 
 use crate::format::{display_path, format_count};
 use crate::history_state::git_unavailable_message;
+use crate::open_folder_project_dialog::{scan_repos, RepoScan};
 use crate::workspace::repo_name;
 
 /// The field's debounce: a probe starts this long after the last keystroke.
@@ -44,6 +45,9 @@ pub(crate) enum StatusKind {
     Repo,
     Nested,
     Plain,
+    /// A plain folder with git repositories inside (the Open dialog only):
+    /// offered as a project instead of `git init`.
+    ContainsRepos,
     Missing,
     Failed,
     /// Git itself is missing or too old; the folder is not to blame.
@@ -99,6 +103,7 @@ pub(crate) fn status_spec(
     field_empty: bool,
     probing: bool,
     result: Option<&ProbeResult>,
+    contains: Option<usize>,
     branch_blank: bool,
 ) -> StatusSpec {
     if field_empty {
@@ -111,7 +116,7 @@ pub(crate) fn status_spec(
         };
     }
     let previous = |result: Option<&ProbeResult>| match result {
-        Some(result) => result_spec(dialog, result, branch_blank),
+        Some(result) => result_spec(dialog, result, contains, branch_blank),
         None => StatusSpec {
             kind: StatusKind::Empty,
             banner: None,
@@ -130,7 +135,12 @@ pub(crate) fn status_spec(
     previous(result)
 }
 
-fn result_spec(dialog: DialogKind, result: &ProbeResult, branch_blank: bool) -> StatusSpec {
+fn result_spec(
+    dialog: DialogKind,
+    result: &ProbeResult,
+    contains: Option<usize>,
+    branch_blank: bool,
+) -> StatusSpec {
     match result {
         Ok(FolderProbe::Repo { .. }) => StatusSpec {
             kind: StatusKind::Repo,
@@ -156,7 +166,10 @@ fn result_spec(dialog: DialogKind, result: &ProbeResult, branch_blank: bool) -> 
             enabled: true,
             hint: None,
         },
-        Ok(FolderProbe::Plain) => plain_spec(dialog, branch_blank),
+        Ok(FolderProbe::Plain) => match contains {
+            Some(count) if dialog == DialogKind::Open => contains_spec(count),
+            _ => plain_spec(dialog, branch_blank),
+        },
         // `git init` creates the directory, so a missing folder is fine when
         // the dialog is there to create a repository.
         Ok(FolderProbe::Missing) if dialog == DialogKind::Initialize => {
@@ -189,6 +202,20 @@ fn result_spec(dialog: DialogKind, result: &ProbeResult, branch_blank: bool) -> 
     }
 }
 
+/// A plain folder with `count` repositories inside: open them as a project.
+fn contains_spec(count: usize) -> StatusSpec {
+    StatusSpec {
+        kind: StatusKind::ContainsRepos,
+        banner: Some((
+            BannerKind::Info,
+            ui::i18n::t_count("projects.open.title", count as u64, &[]),
+        )),
+        primary: ui::t!("projects.open.primary_more"),
+        enabled: true,
+        hint: None,
+    }
+}
+
 fn plain_spec(dialog: DialogKind, branch_blank: bool) -> StatusSpec {
     StatusSpec {
         kind: StatusKind::Plain,
@@ -216,6 +243,11 @@ fn plain_primary(dialog: DialogKind) -> SharedString {
 /// The plain part of the banner body: the sentences without mono spans.
 pub(crate) fn banner_body(flow: &InitFlow, dialog: DialogKind) -> Option<SharedString> {
     match flow.result()? {
+        Ok(FolderProbe::Plain) if flow.contains.is_some() && dialog == DialogKind::Open => {
+            let scan = flow.contains.as_ref()?;
+            let folder = display_path(&scan.root, crate::format::home_dir().as_deref());
+            Some(ui::t!("projects.open.banner_body", folder = folder))
+        }
         Ok(FolderProbe::Plain) => Some(ui::t!("welcome.init.body.plain")),
         Ok(FolderProbe::Missing) if dialog == DialogKind::Open => {
             Some(ui::t!("welcome.init.body.missing_open"))
@@ -301,6 +333,10 @@ pub(crate) struct InitFlow {
     generation: u64,
     probing: bool,
     result: Option<ProbeResult>,
+    /// Whether a plain folder is also scanned for repositories (the Open dialog).
+    scan_repos: bool,
+    /// The repositories inside the probed folder when it is plain; set with `result`.
+    contains: Option<RepoScan>,
     initial_commit: bool,
     busy: bool,
     /// Set once an open is scheduled; a second activation before it runs must
@@ -317,6 +353,8 @@ impl InitFlow {
             generation: 0,
             probing: false,
             result: None,
+            scan_repos: false,
+            contains: None,
             // Both dialogs start with the initial commit on.
             initial_commit: true,
             busy: false,
@@ -329,6 +367,23 @@ impl InitFlow {
     /// The repository the dialog opens: the caller closes itself there.
     pub fn set_on_open(&mut self, on_open: OpenCallback) {
         self.on_open = Some(on_open);
+    }
+
+    /// A plain folder is scanned for repositories too: the Open dialog offers
+    /// them as a project.
+    pub fn scan_for_repositories(&mut self) {
+        self.scan_repos = true;
+    }
+
+    /// The repositories found inside the probed plain folder.
+    pub fn contains(&self) -> Option<&RepoScan> {
+        self.contains.as_ref()
+    }
+
+    /// Whether the last probe found a plain folder that `git init` may turn
+    /// into a repository (not one that holds repositories already).
+    pub fn offers_init(&self) -> bool {
+        matches!(self.result, Some(Ok(FolderProbe::Plain))) && self.contains.is_none()
     }
 
     pub fn result(&self) -> Option<&ProbeResult> {
@@ -353,6 +408,7 @@ impl InitFlow {
             field_empty,
             self.probing,
             self.result.as_ref(),
+            self.contains.as_ref().map(|scan| scan.repos.len()),
             branch_blank,
         )
     }
@@ -367,6 +423,7 @@ impl InitFlow {
         self.generation += 1;
         self.probing = false;
         self.result = None;
+        self.contains = None;
         cx.notify();
     }
 
@@ -380,6 +437,7 @@ impl InitFlow {
         self.error = None;
         cx.notify();
         let git = self.git.clone();
+        let scan = self.scan_repos;
         cx.spawn(async move |this, cx| {
             if debounced {
                 cx.background_executor().timer(PROBE_DEBOUNCE).await;
@@ -389,28 +447,44 @@ impl InitFlow {
             if current != Some(generation) {
                 return;
             }
-            let result =
+            let (result, contains) =
                 cx.background_executor()
                     .spawn(async move {
-                        match git {
+                        let result = match git {
                             Ok(git) => probe_folder(git, &path)
                                 .map_err(|error| ProbeError::from_error(&error)),
                             Err(error) => Err(ProbeError::from_error(&error)),
-                        }
+                        };
+                        // The same task, so the scan is debounced and cancelled
+                        // with the probe.
+                        let contains = match &result {
+                            Ok(FolderProbe::Plain) if scan => scan_repos(&path),
+                            _ => None,
+                        };
+                        (result, contains)
                     })
                     .await;
-            this.update(cx, |flow, cx| flow.finish_probe(generation, result, cx))
-                .ok();
+            this.update(cx, |flow, cx| {
+                flow.finish_probe(generation, result, contains, cx)
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn finish_probe(&mut self, generation: u64, result: ProbeResult, cx: &mut Context<Self>) {
+    fn finish_probe(
+        &mut self,
+        generation: u64,
+        result: ProbeResult,
+        contains: Option<RepoScan>,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.generation {
             return;
         }
         self.probing = false;
         self.result = Some(result);
+        self.contains = contains;
         cx.notify();
     }
 
@@ -544,7 +618,7 @@ mod tests {
 
     #[test]
     fn an_empty_field_asks_for_a_folder_and_disables_open() {
-        let spec = status_spec(DialogKind::Open, true, false, None, false);
+        let spec = status_spec(DialogKind::Open, true, false, None, None, false);
         assert_eq!(spec.kind, StatusKind::Empty);
         assert_eq!(spec.banner, None);
         assert_eq!(spec.primary, "Open");
@@ -555,7 +629,7 @@ mod tests {
     #[test]
     fn a_repository_root_keeps_the_previous_banner_while_probing() {
         let repo = repo();
-        let ready = status_spec(DialogKind::Open, false, false, Some(&repo), false);
+        let ready = status_spec(DialogKind::Open, false, false, Some(&repo), None, false);
         assert_eq!(
             (ready.kind, banner(&ready)),
             (
@@ -570,7 +644,7 @@ mod tests {
 
         // Typing again: the same banner stays, the button goes dead and the
         // footer says what is happening.
-        let probing = status_spec(DialogKind::Open, false, true, Some(&repo), false);
+        let probing = status_spec(DialogKind::Open, false, true, Some(&repo), None, false);
         assert_eq!(probing.kind, StatusKind::Probing);
         assert_eq!(probing.banner, ready.banner);
         assert_eq!(probing.primary, "Open");
@@ -583,7 +657,7 @@ mod tests {
         let nested = Ok(FolderProbe::Nested {
             root: PathBuf::from("/home/user/gitwarp"),
         });
-        let spec = status_spec(DialogKind::Open, false, false, Some(&nested), false);
+        let spec = status_spec(DialogKind::Open, false, false, Some(&nested), None, false);
         assert_eq!(spec.kind, StatusKind::Nested);
         assert_eq!(
             banner(&spec),
@@ -598,7 +672,7 @@ mod tests {
     #[test]
     fn a_plain_folder_initializes_and_needs_a_branch() {
         let plain = Ok(FolderProbe::Plain);
-        let ready = status_spec(DialogKind::Open, false, false, Some(&plain), false);
+        let ready = status_spec(DialogKind::Open, false, false, Some(&plain), None, false);
         assert_eq!(ready.kind, StatusKind::Plain);
         assert_eq!(
             banner(&ready),
@@ -609,7 +683,7 @@ mod tests {
             ("Initialize and open", true, None)
         );
 
-        let blank = status_spec(DialogKind::Open, false, false, Some(&plain), true);
+        let blank = status_spec(DialogKind::Open, false, false, Some(&plain), None, true);
         assert_eq!(blank.primary, "Initialize and open");
         assert!(!blank.enabled);
         assert_eq!(blank.hint.as_deref(), Some("Enter a default branch name"));
@@ -618,7 +692,7 @@ mod tests {
     #[test]
     fn a_missing_folder_reports_the_error_and_hints_at_browse() {
         let missing = Ok(FolderProbe::Missing);
-        let spec = status_spec(DialogKind::Open, false, false, Some(&missing), false);
+        let spec = status_spec(DialogKind::Open, false, false, Some(&missing), None, false);
         assert_eq!(spec.kind, StatusKind::Missing);
         assert_eq!(
             banner(&spec),
@@ -634,7 +708,7 @@ mod tests {
             message: "git rev-parse failed (exit 128)".into(),
             git_unavailable: false,
         });
-        let spec = status_spec(DialogKind::Open, false, false, Some(&failed), false);
+        let spec = status_spec(DialogKind::Open, false, false, Some(&failed), None, false);
         assert_eq!(spec.kind, StatusKind::Failed);
         assert_eq!(
             banner(&spec),
@@ -650,7 +724,7 @@ mod tests {
             message: "git was not found".into(),
             git_unavailable: true,
         });
-        let spec = status_spec(DialogKind::Open, false, false, Some(&failed), false);
+        let spec = status_spec(DialogKind::Open, false, false, Some(&failed), None, false);
         assert_eq!(spec.kind, StatusKind::GitUnavailable);
         assert_eq!(
             banner(&spec),
@@ -662,7 +736,14 @@ mod tests {
     #[test]
     fn the_initialize_dialog_offers_to_open_an_existing_repository() {
         let repo = repo();
-        let spec = status_spec(DialogKind::Initialize, false, false, Some(&repo), false);
+        let spec = status_spec(
+            DialogKind::Initialize,
+            false,
+            false,
+            Some(&repo),
+            None,
+            false,
+        );
         assert_eq!(spec.kind, StatusKind::Repo);
         assert_eq!(
             banner(&spec),
@@ -677,7 +758,14 @@ mod tests {
         let nested = Ok(FolderProbe::Nested {
             root: PathBuf::from("/home/user/gitwarp"),
         });
-        let spec = status_spec(DialogKind::Initialize, false, false, Some(&nested), false);
+        let spec = status_spec(
+            DialogKind::Initialize,
+            false,
+            false,
+            Some(&nested),
+            None,
+            false,
+        );
         assert_eq!(
             banner(&spec),
             Some((BannerKind::Warn, "This folder is already a repository"))
@@ -688,10 +776,98 @@ mod tests {
     #[test]
     fn the_initialize_dialog_accepts_a_missing_folder() {
         let missing = Ok(FolderProbe::Missing);
-        let spec = status_spec(DialogKind::Initialize, false, false, Some(&missing), false);
+        let spec = status_spec(
+            DialogKind::Initialize,
+            false,
+            false,
+            Some(&missing),
+            None,
+            false,
+        );
         assert_eq!(spec.kind, StatusKind::Plain);
         assert_eq!(spec.primary, "Initialize");
         assert!(spec.enabled);
         assert_eq!(spec.hint, None);
+    }
+
+    fn found(count: usize) -> RepoScan {
+        RepoScan {
+            root: PathBuf::from("/home/user/web-platform"),
+            repos: (0..count)
+                .map(|n| git_core::FoundRepo {
+                    path: PathBuf::from(format!("/home/user/web-platform/r{n}")),
+                    branch: Some("main".to_owned()),
+                })
+                .collect(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn a_plain_folder_with_repositories_offers_a_project_in_the_open_dialog() {
+        let plain = Ok(FolderProbe::Plain);
+        let spec = status_spec(DialogKind::Open, false, false, Some(&plain), Some(3), false);
+        assert_eq!(spec.kind, StatusKind::ContainsRepos);
+        assert_eq!(
+            banner(&spec),
+            Some((BannerKind::Info, "This folder contains 3 git repositories"))
+        );
+        assert_eq!(
+            (spec.primary.as_ref(), spec.enabled, spec.hint.as_deref()),
+            ("Open as project…", true, None),
+            "the initialize offer is replaced, and a blank branch does not matter"
+        );
+        let blank = status_spec(DialogKind::Open, false, false, Some(&plain), Some(1), true);
+        assert!(blank.enabled);
+        assert_eq!(
+            banner(&blank),
+            Some((BannerKind::Info, "This folder contains 1 git repository"))
+        );
+
+        // While the next probe runs the banner stays and the button goes dead.
+        let probing = status_spec(DialogKind::Open, false, true, Some(&plain), Some(3), false);
+        assert_eq!(probing.kind, StatusKind::Probing);
+        assert_eq!(probing.banner, spec.banner);
+        assert!(!probing.enabled);
+    }
+
+    #[test]
+    fn the_initialize_dialog_never_offers_a_project() {
+        let plain = Ok(FolderProbe::Plain);
+        let spec = status_spec(
+            DialogKind::Initialize,
+            false,
+            false,
+            Some(&plain),
+            Some(3),
+            false,
+        );
+        assert_eq!(spec.kind, StatusKind::Plain);
+        assert_eq!(spec.primary, "Initialize");
+    }
+
+    #[test]
+    fn the_banner_body_names_the_folder() {
+        let mut flow = InitFlow::new(Err(Arc::new(Error::PathNotFound {
+            path: PathBuf::from("/x"),
+        })));
+        flow.result = Some(Ok(FolderProbe::Plain));
+        assert_eq!(
+            banner_body(&flow, DialogKind::Open).as_deref(),
+            Some("You can initialize one here and open it.")
+        );
+        flow.contains = Some(found(2));
+        assert!(!flow.offers_init());
+        let body = banner_body(&flow, DialogKind::Open).unwrap();
+        assert!(
+            body.ends_with(
+                "web-platform is not a repository itself, but git repositories were found inside it."
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            banner_body(&flow, DialogKind::Initialize).as_deref(),
+            Some("You can initialize one here and open it.")
+        );
     }
 }

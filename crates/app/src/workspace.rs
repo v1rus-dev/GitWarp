@@ -45,6 +45,8 @@ actions!(
     [
         OpenRepositoryDialog,
         OpenCloneDialog,
+        NewProject,
+        OpenProject,
         OpenSettings,
         ShowAbout,
         ShowKeyboardShortcuts,
@@ -96,6 +98,8 @@ pub struct Workspace {
     /// The New project dialog opened from a project window's dropdown; on the
     /// welcome screen the welcome view owns it.
     project_dialog: Option<Entity<crate::new_project_dialog::NewProjectDialog>>,
+    /// The "This folder contains N git repositories" dialog.
+    open_folder_dialog: Option<Entity<crate::open_folder_project_dialog::OpenFolderProjectDialog>>,
     /// The Open-from-folder dialog was opened in a project window: what it
     /// opens replaces the project instead of going to a new window.
     leave_project_on_open: bool,
@@ -164,6 +168,7 @@ impl Workspace {
             dialog: None,
             clone_dialog: None,
             project_dialog: None,
+            open_folder_dialog: None,
             leave_project_on_open: false,
             credential: None,
             host_key: None,
@@ -272,6 +277,108 @@ impl Workspace {
         }
         self.project_dialog = Some(crate::new_project_dialog::open(
             cx.weak_entity(),
+            window,
+            cx,
+        ));
+    }
+
+    /// The File menu's "New project…": the welcome screen owns its dialog
+    /// state, every other window uses the workspace's.
+    pub fn new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Welcome(view) = &self.content {
+            view.update(cx, |view, cx| view.open_new_project_dialog(window, cx));
+            return;
+        }
+        self.open_new_project_dialog(window, cx);
+    }
+
+    /// "Open project…": asks for a folder and routes it (see
+    /// [`crate::open_folder_project_dialog::route_folder`]). An explicit way
+    /// out of a project: a repository replaces it.
+    pub fn open_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = crate::open_dialog::pick_folder(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = picked.await;
+            this.update_in(cx, |workspace, window, cx| match outcome {
+                crate::open_dialog::Browse::Picked(Some(path)) => {
+                    workspace.route_project_folder(path, window, cx)
+                }
+                crate::open_dialog::Browse::Picked(None)
+                | crate::open_dialog::Browse::Cancelled => {}
+                crate::open_dialog::Browse::Failed(message) => {
+                    crate::new_project_dialog::picker_failed(message, window, cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Classifies `path` off the UI thread and acts on the answer.
+    pub(crate) fn route_project_folder(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let git = self.git.clone();
+        let projects = crate::welcome_projects::with_projects(cx, |projects| projects.to_vec());
+        cx.spawn_in(window, async move |this, cx| {
+            let route = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::open_folder_project_dialog::classify_folder(git, &projects, &path)
+                })
+                .await;
+            this.update_in(cx, |workspace, window, cx| {
+                workspace.apply_folder_route(route, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_folder_route(
+        &mut self,
+        route: Result<crate::open_folder_project_dialog::FolderRoute, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::open_folder_project_dialog::FolderRoute;
+        match route {
+            Ok(FolderRoute::Project(id)) => self.open_project(&id, window, cx),
+            Ok(FolderRoute::Repository(root)) => self.leave_project_and_open(root, window, cx),
+            Ok(FolderRoute::Contains(scan)) => self.show_open_folder_project(scan, window, cx),
+            Ok(FolderRoute::Nothing) => {
+                ui::toast::show(
+                    ui::ToastKind::Info,
+                    ui::t!("projects.new.none_title"),
+                    window,
+                    cx,
+                );
+            }
+            Err(message) => {
+                ui::toast::show(ui::ToastKind::Error, message, window, cx);
+            }
+        }
+    }
+
+    /// Shows the "This folder contains N git repositories" dialog for `scan`;
+    /// an open one is left alone.
+    pub(crate) fn show_open_folder_project(
+        &mut self,
+        scan: crate::open_folder_project_dialog::RepoScan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = &self.open_folder_dialog {
+            if !dialog.read(cx).layer_gone(window, cx) {
+                return;
+            }
+        }
+        self.open_folder_dialog = Some(crate::open_folder_project_dialog::open(
+            cx.weak_entity(),
+            scan,
             window,
             cx,
         ));
@@ -622,6 +729,14 @@ impl Workspace {
             Content::Project(session) => Some(session.clone()),
             _ => None,
         }
+    }
+
+    /// The "This folder contains N git repositories" dialog, for its tests.
+    #[cfg(test)]
+    pub(crate) fn open_folder_dialog_for_test(
+        &self,
+    ) -> Option<Entity<crate::open_folder_project_dialog::OpenFolderProjectDialog>> {
+        self.open_folder_dialog.clone()
     }
 
     /// The welcome screen's view, for its tests.
@@ -1020,6 +1135,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenCloneDialog, window, cx| {
                 this.open_clone_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewProject, window, cx| {
+                this.new_project_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+                this.open_project_folder(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 // The palette searches the open repository; settings cover it.

@@ -1263,6 +1263,11 @@ impl WelcomeView {
         }
     }
 
+    /// Opens the New project dialog (File → New project…).
+    pub(crate) fn open_new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects.open_new_dialog(window, cx);
+    }
+
     /// Opens the Clone repository dialog; brings an existing one back if its
     /// layer was closed with Esc.
     pub(crate) fn open_clone_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

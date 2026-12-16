@@ -1424,7 +1424,7 @@ pub(crate) fn switcher_entries(
             .action(move |window, cx| {
                 project_workspace
                     .update(cx, |workspace, cx| {
-                        workspace.open_new_project_dialog(window, cx)
+                        workspace.open_project_folder(window, cx)
                     })
                     .ok();
             }),

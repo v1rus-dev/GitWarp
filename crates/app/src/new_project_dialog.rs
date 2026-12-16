@@ -781,7 +781,20 @@ fn build(state: &Entity<NewProjectDialog>, cx: &App) -> Dialog {
                 body = body.child(truncated_banner());
             }
             body = body
-                .child(pick_head(state, *count, &folder_label, colors))
+                .child(pick_head(
+                    ui::i18n::t_count(
+                        "projects.new.found",
+                        *count as u64,
+                        &[("folder", &folder_label)],
+                    ),
+                    {
+                        let state = state.clone();
+                        Rc::new(move |checked, cx: &mut App| {
+                            state.update(cx, |dialog, cx| dialog.set_all_checked(checked, cx));
+                        })
+                    },
+                    colors,
+                ))
                 .child(candidates_checklist(state, &dialog.candidates, colors));
             checklist_focus(&mut focus_order);
         }
@@ -912,25 +925,25 @@ fn truncated_banner() -> Banner {
     Banner::new(BannerKind::Warn, ui::t!("projects.new.truncated"))
 }
 
-/// "Found N repositories in folder" with Select all / Select none.
-fn pick_head(
-    state: &Entity<NewProjectDialog>,
-    count: usize,
-    folder: &str,
+/// Called with whether Select all (true) or Select none (false) was clicked.
+pub(crate) type SelectAllFn = Rc<dyn Fn(bool, &mut App)>;
+
+/// The head above a checklist: `label` with Select all / Select none.
+pub(crate) fn pick_head(
+    label: SharedString,
+    on_select: SelectAllFn,
     colors: ThemeColors,
 ) -> impl IntoElement {
-    let link = |id: &'static str, label: SharedString, checked: bool| {
-        let state = state.clone();
+    let link = |id: &'static str, text: SharedString, checked: bool| {
+        let on_select = on_select.clone();
         div()
             .id(id)
             .debug_selector(move || id.to_owned())
             .cursor_pointer()
             .text_color(colors.accent)
             .hover(|style| style.underline())
-            .on_click(move |_, _, cx| {
-                state.update(cx, |dialog, cx| dialog.set_all_checked(checked, cx));
-            })
-            .child(label)
+            .on_click(move |_, _, cx| on_select(checked, cx))
+            .child(text)
     };
     div()
         .flex()
@@ -945,11 +958,7 @@ fn pick_head(
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors.text)
-                .child(ui::i18n::t_count(
-                    "projects.new.found",
-                    count as u64,
-                    &[("folder", &folder)],
-                )),
+                .child(label),
         )
         .child(link(
             "proj-select-all",

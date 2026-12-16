@@ -36,6 +36,7 @@ mod network_ops;
 mod network_service;
 mod new_project_dialog;
 mod open_dialog;
+mod open_folder_project_dialog;
 mod palette;
 mod pr_logic;
 mod pr_panel;
