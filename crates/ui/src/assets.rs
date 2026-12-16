@@ -173,6 +173,10 @@ const FILES: &[(&str, &[u8])] = &[
         "icons/filter.svg",
         include_bytes!("../assets/icons/filter.svg"),
     ),
+    (
+        "icons/tasklist.svg",
+        include_bytes!("../assets/icons/tasklist.svg"),
+    ),
 ];
 
 /// The embedded asset source.

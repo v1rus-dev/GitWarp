@@ -4,14 +4,19 @@
 //! [`ProjectsState`] is a field of the welcome view; it re-reads the projects
 //! from the settings global and owns the dialogs opened from the section.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     div, px, transparent_black, App, AppContext, ClickEvent, Context, ElementId, Entity,
     FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window,
+    ParentElement, Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, WeakEntity, Window,
 };
+
+use git_core::Git;
 
 use ui::metrics::{FONT_MONO, FS_BASE, FS_LG, FS_SM, MONO, R_MD};
 use ui::theme::{ActiveTheme, ThemeColors};
@@ -23,6 +28,7 @@ use ui::{
 use crate::format::relative_time;
 use crate::history_view::unix_now;
 use crate::new_project_dialog::{field_shell, name_error_text, NewProjectDialog};
+use crate::project_status::{aggregate, Aggregate, ProjectStatus};
 use crate::projects::{
     project_where, remove_project, rename_project, validate_project_name, ProjectRecord,
     ProjectWhere,
@@ -59,14 +65,25 @@ pub(crate) struct ProjectsState {
     rename_dialog: Option<Entity<RenameDialog>>,
     /// The focus of the left column's New project… row.
     new_focus: FocusHandle,
+    /// The statuses behind the aggregate column, read for the rows on show
+    /// only and kept for as long as this Welcome screen lives.
+    status: Entity<ProjectStatus>,
+    /// Repositories already asked for.
+    requested: HashSet<PathBuf>,
+    /// The list's scroll, to tell which rows are on show.
+    scroll: ScrollHandle,
+    _status: Subscription,
 }
 
 impl ProjectsState {
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
         home: Option<PathBuf>,
+        git: Option<Arc<Git>>,
         cx: &mut Context<WelcomeView>,
     ) -> Self {
+        let status = cx.new(|_| ProjectStatus::new(git));
+        let observer = cx.observe(&status, |_, _, cx| cx.notify());
         let mut state = Self {
             projects: Vec::new(),
             workspace,
@@ -75,9 +92,53 @@ impl ProjectsState {
             new_dialog: None,
             rename_dialog: None,
             new_focus: cx.focus_handle().tab_stop(true),
+            status,
+            requested: HashSet::new(),
+            scroll: ScrollHandle::new(),
+            _status: observer,
         };
         state.sync(cx);
         state
+    }
+
+    /// The git handle changed: everything is read again once it shows.
+    pub(crate) fn set_git(&mut self, git: Option<Arc<Git>>, cx: &mut Context<WelcomeView>) {
+        self.status.update(cx, |status, _| status.set_git(git));
+        self.requested.clear();
+    }
+
+    /// Asks for the statuses of the repositories of the project rows on show
+    /// (the first rows, then the ones the list is scrolled to), those not
+    /// asked for yet. At most four reads run at a time.
+    pub(crate) fn request_visible(&mut self, cx: &mut Context<WelcomeView>) {
+        let first = (-f32::from(self.scroll.offset().y) / ROW_H).floor().max(0.) as usize;
+        let paths: Vec<PathBuf> = self
+            .projects
+            .iter()
+            .skip(first)
+            .take(ROWS_SHOWN as usize + 1)
+            .flat_map(|project| project.repos.iter().map(|repo| repo.path.clone()))
+            .filter(|path| self.requested.insert(path.clone()))
+            .collect();
+        if !paths.is_empty() {
+            self.status
+                .update(cx, |status, cx| status.refresh(paths, cx));
+        }
+    }
+
+    /// Window activation: what was asked for is read again, at most every 30 s.
+    pub(crate) fn refresh_on_activation(&mut self, cx: &mut Context<WelcomeView>) {
+        let paths: Vec<PathBuf> = self.requested.iter().cloned().collect();
+        let now = Instant::now();
+        self.status
+            .update(cx, |status, cx| status.refresh_throttled(paths, now, cx));
+    }
+
+    /// The aggregate of the project with `id`, once every repository of it was read.
+    #[cfg(test)]
+    pub(crate) fn aggregate_of(&self, id: &str, cx: &App) -> Option<Aggregate> {
+        let project = self.projects.iter().find(|project| project.id == id)?;
+        project_aggregate(project, self.status.read(cx))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -287,6 +348,7 @@ pub(crate) fn render_projects(
         .overflow_hidden();
     let panel = {
         let count = state.projects.len();
+        let scroll_view = view.clone();
         let mut rows = div()
             .id("projects-list")
             .debug_selector(|| "projects-list".to_owned())
@@ -294,11 +356,26 @@ pub(crate) fn render_projects(
             .flex()
             .flex_col()
             .max_h(px(ROW_H * ROWS_SHOWN))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&state.scroll)
+            // Rows scrolled into view get their statuses read (after the
+            // wheel was applied).
+            .on_scroll(move |_, window, cx| {
+                let view = scroll_view.clone();
+                window.defer(cx, move |_, cx| {
+                    view.update(cx, |view, cx| {
+                        view.projects.request_visible(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                });
+            });
+        let status = state.status.read(cx);
         for (index, project) in state.projects.iter().enumerate() {
             rows = rows.child(project_row(
                 index,
                 project,
+                project_aggregate(project, status),
                 index + 1 == count,
                 state.focus.get(index).cloned(),
                 state.home.as_deref(),
@@ -333,6 +410,7 @@ pub(crate) fn render_footnote(colors: ThemeColors) -> impl IntoElement {
 fn project_row(
     index: usize,
     project: &ProjectRecord,
+    aggregate: Option<Aggregate>,
     last: bool,
     focus: Option<FocusHandle>,
     home: Option<&std::path::Path>,
@@ -450,8 +528,7 @@ fn project_row(
                 &[],
             )),
     )
-    // The aggregate state of the repositories arrives with a later step.
-    .child(div().w(px(AGGREGATE_W)).flex_none())
+    .child(aggregate_cell(index, aggregate, colors))
     .child(
         div()
             .w(px(WHEN_W))
@@ -461,6 +538,109 @@ fn project_row(
             .text_right()
             .child(relative_time(now, project.last_opened)),
     )
+}
+
+/// What the aggregate column says about a project, once every repository of it
+/// was read; `None` while some answer is missing or none could be read.
+fn project_aggregate(project: &ProjectRecord, status: &ProjectStatus) -> Option<Aggregate> {
+    let statuses: Vec<&crate::project_status::RepoStatus> = project
+        .repos
+        .iter()
+        .map(|repo| status.status(&repo.path))
+        .collect::<Option<_>>()?;
+    statuses
+        .iter()
+        .any(|status| matches!(status, crate::project_status::RepoStatus::Ok(_)))
+        .then(|| aggregate(statuses))
+}
+
+/// The parts of the aggregate line: "3 with changes", "↓5 to pull", "↑1 to push",
+/// only the non-zero ones, each with its tooltip.
+pub(crate) fn aggregate_parts(
+    aggregate: &Aggregate,
+) -> Vec<(AggregatePart, SharedString, SharedString)> {
+    let mut parts = Vec::new();
+    if aggregate.with_changes > 0 {
+        parts.push((
+            AggregatePart::Changes,
+            ui::t!("projects.welcome.agg.changes", n = aggregate.with_changes),
+            ui::t!("projects.welcome.agg.changes_tip"),
+        ));
+    }
+    if aggregate.to_pull > 0 {
+        parts.push((
+            AggregatePart::Pull,
+            ui::t!("projects.welcome.agg.pull", n = aggregate.to_pull),
+            ui::t!("projects.welcome.agg.pull_tip"),
+        ));
+    }
+    if aggregate.to_push > 0 {
+        parts.push((
+            AggregatePart::Push,
+            ui::t!("projects.welcome.agg.push", n = aggregate.to_push),
+            ui::t!("projects.welcome.agg.push_tip"),
+        ));
+    }
+    parts
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AggregatePart {
+    Changes,
+    Pull,
+    Push,
+}
+
+/// The aggregate column of a project row.
+fn aggregate_cell(
+    index: usize,
+    aggregate: Option<Aggregate>,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    let cell = div()
+        .id(ElementId::named_usize("project-agg", index))
+        .debug_selector(move || format!("project-agg-{index}"))
+        .w(px(AGGREGATE_W))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(FS_SM)
+        .text_color(colors.muted);
+    let Some(aggregate) = aggregate else {
+        return cell;
+    };
+    if aggregate.is_clean() {
+        return cell
+            .child(Icon::new(IconName::Check).size(px(12.)).color(colors.muted))
+            .child(ui::t!("projects.welcome.agg.clean"));
+    }
+    let mut cell = cell;
+    for (position, (part, text, tip)) in aggregate_parts(&aggregate).into_iter().enumerate() {
+        let chip = div()
+            .id(ElementId::NamedInteger(
+                format!("project-agg-{index}").into(),
+                position as u64,
+            ))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .tooltip(Tooltip::text(tip));
+        cell = cell.child(match part {
+            AggregatePart::Changes => chip
+                .text_color(colors.warning)
+                .child(
+                    Icon::new(IconName::Edit)
+                        .size(px(12.))
+                        .color(colors.warning),
+                )
+                .child(text),
+            AggregatePart::Pull | AggregatePart::Push => chip.child(text),
+        });
+    }
+    cell
 }
 
 /// The Rename dialog's state.
@@ -840,6 +1020,89 @@ mod tests {
         let projects = stored(&mut cx);
         let renamed = projects.iter().find(|p| p.id == "p1").expect("same id");
         assert_eq!(renamed.name, "site");
+    }
+
+    fn commit_all(repo: &std::path::Path) {
+        std::fs::write(repo.join("a.txt"), "one").expect("write");
+        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "one"]] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success());
+        }
+    }
+
+    #[gpui::test]
+    fn the_aggregate_column_counts_the_dirty_repositories(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::TempRepo;
+        let (dirty, clean) = (TempRepo::new("agg-dirty"), TempRepo::new("agg-clean"));
+        commit_all(dirty.path());
+        commit_all(clean.path());
+        dirty.make_dirty();
+        let mut project = record("p1", "agg", 100);
+        project.repos = vec![
+            ProjectRepo {
+                path: dirty.path().to_path_buf(),
+            },
+            ProjectRepo {
+                path: clean.path().to_path_buf(),
+            },
+        ];
+        let mut cx = open_welcome(cx, vec![project]);
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        let aggregate = cx.update(|window, cx| {
+            welcome_view(window, cx)
+                .read(cx)
+                .projects
+                .aggregate_of("p1", cx)
+        });
+        let aggregate = aggregate.expect("both repositories were read");
+        assert_eq!(
+            aggregate,
+            Aggregate {
+                with_changes: 1,
+                to_pull: 0,
+                to_push: 0
+            }
+        );
+        let texts: Vec<String> = aggregate_parts(&aggregate)
+            .into_iter()
+            .map(|(_, text, _)| text.to_string())
+            .collect();
+        assert_eq!(texts, ["1 with changes"]);
+        assert!(cx.debug_bounds("project-agg-0").is_some());
+    }
+
+    #[test]
+    fn only_the_non_zero_parts_of_an_aggregate_are_listed() {
+        let texts = |aggregate: Aggregate| -> Vec<String> {
+            aggregate_parts(&aggregate)
+                .into_iter()
+                .map(|(_, text, _)| text.to_string())
+                .collect()
+        };
+        assert_eq!(
+            texts(Aggregate {
+                with_changes: 3,
+                to_pull: 5,
+                to_push: 1
+            }),
+            ["3 with changes", "↓5 to pull", "↑1 to push"]
+        );
+        assert_eq!(
+            texts(Aggregate {
+                with_changes: 0,
+                to_pull: 0,
+                to_push: 2
+            }),
+            ["↑2 to push"]
+        );
+        assert!(texts(Aggregate::default()).is_empty());
     }
 
     fn welcome_view(window: &Window, cx: &App) -> Entity<WelcomeView> {

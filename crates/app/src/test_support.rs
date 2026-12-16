@@ -62,6 +62,13 @@ impl TempRepo {
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Leaves local changes: `a.txt` (committed by the caller) is modified and
+    /// `new.txt` is untracked.
+    pub(crate) fn make_dirty(&self) {
+        std::fs::write(self.0.join("a.txt"), "changed").expect("modify a.txt");
+        std::fs::write(self.0.join("new.txt"), "new").expect("add new.txt");
+    }
 }
 
 impl Drop for TempRepo {

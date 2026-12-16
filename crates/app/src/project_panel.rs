@@ -13,9 +13,9 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, px, App, Bounds, ClickEvent, ElementId, EntityId, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window,
+    canvas, div, px, App, Bounds, ClickEvent, ElementId, Entity, EntityId, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
 use ui::menu::MenuHeader;
@@ -23,9 +23,12 @@ use ui::metrics::{FONT_MONO, FS_BASE, FS_SM, FS_XS, R_SM, R_XS};
 use ui::theme::ThemeColors;
 use ui::{Button, EmptyState, Icon, IconName, MenuEntry, MenuItem, Tooltip};
 
+use crate::project_overview::ProjectOverview;
+use crate::project_status::StatusSummary;
 use crate::projects::ProjectLayout;
 use crate::repo_view::TOOL_H;
 use crate::workspace::Workspace;
+use crate::worktree_glyphs::{ahead_behind_glyph, changes_glyph};
 
 /// How many repository rows the panel shows before it scrolls.
 const PANEL_ROWS: f32 = 6.;
@@ -39,6 +42,9 @@ pub(crate) type CallbackFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Opens a menu under the given bounds (the chip or the overflow button).
 pub(crate) type MenuFn = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
+
+/// Shows (`true`) or leaves (`false`) the project Overview; always deferred.
+pub(crate) type OverviewFn = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// The height of the tab strip and of its tabs.
 const STRIP_H: f32 = 30.;
@@ -71,6 +77,8 @@ pub(crate) struct PanelRow {
     pub missing: bool,
     /// The tab strip does not show a tab for it.
     pub hidden: bool,
+    /// Changes and ahead/behind, once the status reader answered.
+    pub summary: Option<StatusSummary>,
 }
 
 /// The snapshot of the project a repository view draws.
@@ -97,6 +105,10 @@ pub(crate) struct ProjectChrome {
     pub project_menu: MenuFn,
     /// Opens the strip's list of all repositories.
     pub overflow_menu: MenuFn,
+    /// The Overview replaces the repository's content in the centre.
+    pub overview_active: bool,
+    pub overview: Entity<ProjectOverview>,
+    pub set_overview: OverviewFn,
 }
 
 /// The window title of a project window.
@@ -190,11 +202,13 @@ pub(crate) fn panel(
             } else {
                 row.branch.clone()
             };
+            let current = row.path == chrome.current;
             repo_row(
                 index,
                 row,
                 branch,
-                row.path == chrome.current,
+                current,
+                current && !chrome.overview_active,
                 chrome.switch.clone(),
                 row_height,
                 colors,
@@ -214,13 +228,16 @@ pub(crate) fn panel(
     panel
 }
 
-/// One repository row: icon, name, the branch in mono, and an empty tail the
-/// status glyphs will fill.
+/// One repository row: icon, name, the branch in mono and the status glyphs.
+/// `current` is the repository the window is on (it keeps the accent bar);
+/// `selected` also paints the selection, which the Overview takes away.
+#[allow(clippy::too_many_arguments)]
 fn repo_row(
     index: usize,
     row: &PanelRow,
     branch: Option<SharedString>,
     current: bool,
+    selected: bool,
     switch: SwitchFn,
     row_height: Pixels,
     colors: ThemeColors,
@@ -237,7 +254,7 @@ fn repo_row(
     } else {
         row.path.display().to_string()
     };
-    let foreground = if current {
+    let foreground = if selected {
         colors.selection_fg
     } else if row.missing {
         colors.muted
@@ -246,7 +263,7 @@ fn repo_row(
     };
     let icon_color = if row.missing {
         colors.warning
-    } else if current {
+    } else if selected {
         colors.selection_fg
     } else {
         colors.muted
@@ -270,8 +287,9 @@ fn repo_row(
         .text_color(foreground)
         .tooltip(Tooltip::text(tooltip))
         .focusable()
+        .when(selected, |row| row.bg(colors.selection))
         .when(current, |row| {
-            row.bg(colors.selection).child(
+            row.child(
                 div()
                     .absolute()
                     .left(px(-4.))
@@ -282,7 +300,7 @@ fn repo_row(
                     .bg(colors.accent),
             )
         })
-        .when(!current, |row| {
+        .when(!selected, |row| {
             row.hover(move |style| style.bg(colors.hover))
         })
         .on_click(move |_, window, cx| switch(path.clone(), window, cx))
@@ -315,7 +333,7 @@ fn repo_row(
                 .truncate()
                 .font_family(FONT_MONO)
                 .text_size(FS_SM)
-                .text_color(if current {
+                .text_color(if selected {
                     colors.selection_sub
                 } else {
                     colors.muted
@@ -324,19 +342,98 @@ fn repo_row(
                     this.child(branch)
                 }),
         )
-        // The status glyphs (changes, ahead/behind) join here.
         .child(
+            status_glyphs(
+                "project-row-tail",
+                index,
+                row,
+                selected.then_some(colors.selection_fg),
+                false,
+                colors,
+            )
+            .ml_auto(),
+        )
+}
+
+/// The tooltip of the changes glyph.
+pub(crate) fn changes_tip(count: usize) -> SharedString {
+    ui::i18n::t_count("worktrees.glyph.changed", count as u64, &[])
+}
+
+/// The tooltip of the ahead/behind glyph: "2 to push, 4 to pull".
+pub(crate) fn sync_tip(ahead: usize, behind: usize) -> String {
+    let mut parts = Vec::new();
+    if ahead > 0 {
+        parts.push(ui::t!("projects.glyph.to_push", n = ahead).to_string());
+    }
+    if behind > 0 {
+        parts.push(ui::t!("projects.glyph.to_pull", n = behind).to_string());
+    }
+    parts.join(", ")
+}
+
+/// The status glyphs of a panel row or a tab: the warning for a missing
+/// folder, else changes (an edit icon, or a dot in a tab) and ahead/behind.
+/// Every glyph is an icon or a number with a tooltip in words. `recolor` puts
+/// them on the selection's foreground.
+fn status_glyphs(
+    prefix: &'static str,
+    index: usize,
+    row: &PanelRow,
+    recolor: Option<gpui::Hsla>,
+    dot: bool,
+    colors: ThemeColors,
+) -> gpui::Stateful<gpui::Div> {
+    let glyph_id = |part: &'static str| {
+        ElementId::NamedInteger(format!("{prefix}-{part}").into(), index as u64)
+    };
+    let tail = div()
+        .id(ElementId::NamedInteger(prefix.into(), index as u64))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.));
+    if row.missing {
+        return tail.child(
             div()
-                .id(ElementId::NamedInteger(
-                    "project-row-tail".into(),
-                    index as u64,
-                ))
-                .flex_none()
+                .id(glyph_id("gone"))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .ml_auto(),
+                .child(
+                    Icon::new(IconName::Warn)
+                        .size(px(12.))
+                        .color(recolor.unwrap_or(colors.warning)),
+                )
+                .tooltip(Tooltip::text(ui::t!("projects.panel.missing_tip"))),
+        );
+    }
+    let Some(summary) = row.summary else {
+        return tail;
+    };
+    tail.when(summary.changes > 0, |tail| {
+        tail.child(
+            changes_glyph(
+                glyph_id("changes"),
+                summary.changes,
+                dot,
+                recolor.unwrap_or(colors.warning),
+                changes_tip(summary.changes),
+            )
+            .debug_selector(move || format!("{prefix}-changes-{index}")),
         )
+    })
+    .when(summary.ahead > 0 || summary.behind > 0, |tail| {
+        tail.child(
+            ahead_behind_glyph(
+                glyph_id("sync"),
+                summary.ahead,
+                summary.behind,
+                recolor.unwrap_or(colors.muted),
+                sync_tip(summary.ahead, summary.behind),
+            )
+            .debug_selector(move || format!("{prefix}-sync-{index}")),
+        )
+    })
 }
 
 /// The tab strip under the titlebar: the project chip, then one tab per
@@ -643,18 +740,14 @@ fn tab(
                 .truncate()
                 .child(row.name.clone()),
         )
-        // The status glyphs (changes, ahead/behind) join here.
-        .child(
-            div()
-                .id(ElementId::NamedInteger(
-                    "project-tab-tail".into(),
-                    index as u64,
-                ))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.)),
-        )
+        .child(status_glyphs(
+            "project-tab-tail",
+            index,
+            row,
+            None,
+            true,
+            colors,
+        ))
         .child(close)
 }
 
@@ -667,6 +760,12 @@ pub(crate) fn chip_entries(
     let mut entries = vec![MenuEntry::Header(MenuHeader::new(chrome.name.clone()))];
     entries.extend(repo_entries(chrome, current_branch, false));
     entries.push(MenuEntry::Separator);
+    let set_overview = chrome.set_overview.clone();
+    entries.push(MenuEntry::Item(
+        MenuItem::new(ui::t!("projects.menu.open_overview"))
+            .icon(IconName::Tasklist)
+            .action(move |window, cx| set_overview(true, window, cx)),
+    ));
     let workspace = workspace.clone();
     entries.push(MenuEntry::Item(
         MenuItem::new(ui::t!("projects.menu.close_project"))
@@ -688,6 +787,29 @@ pub(crate) fn overflow_entries(
     current_branch: Option<SharedString>,
 ) -> Vec<MenuEntry> {
     repo_entries(chrome, current_branch, true)
+}
+
+/// The dropdown hint of a repository: "branch · 3 changed · ↑2 · ↓1", or
+/// "folder missing".
+fn row_hint(row: &PanelRow, branch: Option<SharedString>) -> Option<SharedString> {
+    let mut parts: Vec<String> = Vec::new();
+    if row.missing {
+        parts.push(ui::t!("projects.hint.missing").to_string());
+    } else {
+        parts.extend(branch.map(|branch| branch.to_string()));
+        if let Some(summary) = row.summary {
+            if summary.changes > 0 {
+                parts.push(ui::t!("projects.hint.changed", n = summary.changes).to_string());
+            }
+            if summary.ahead > 0 {
+                parts.push(format!("↑{}", summary.ahead));
+            }
+            if summary.behind > 0 {
+                parts.push(format!("↓{}", summary.behind));
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
 
 /// One menu item per repository. With `mark_hidden`, a hidden repository gets
@@ -726,8 +848,8 @@ fn repo_entries(
                 .action(move |window, cx| switch(path.clone(), window, cx));
             if mark_hidden && row.hidden {
                 item = item.hint(ui::t!("projects.tabs.hidden_hint"));
-            } else if let Some(branch) = branch.filter(|_| !row.missing) {
-                item = item.hint(branch);
+            } else if let Some(hint) = row_hint(row, branch) {
+                item = item.hint(hint);
             }
             MenuEntry::Item(item)
         })
@@ -842,8 +964,8 @@ pub(crate) fn switcher_entries(
                 IconName::Repo
             })
             .action(move |window, cx| switch(path.clone(), window, cx));
-        if let Some(branch) = branch.filter(|_| !row.missing) {
-            item = item.hint(branch);
+        if let Some(hint) = row_hint(row, branch) {
+            item = item.hint(hint);
         }
         entries.push(MenuEntry::Item(item));
     }

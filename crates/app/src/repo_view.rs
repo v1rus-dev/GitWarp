@@ -647,12 +647,28 @@ pub struct RepositoryView {
     /// titlebar button show; `None` for a repository opened on its own. The
     /// session pushes it on every switch and record change.
     project: Option<ProjectChrome>,
+    /// Counts the reloads of History and Changes that changed what they show;
+    /// the project session watches it to refresh this repository's status.
+    reloads: u64,
+    /// What the last counted reload looked like.
+    reload_stamp: Option<ReloadStamp>,
     /// Whether the file watcher may start. A view of a project window waits
     /// until it has stayed active for [`WATCH_SETTLE`], so switching quickly
     /// through the repositories does not walk every work tree.
     watch_settled: bool,
     /// The wait before [`Self::watch_settled`] turns true.
     watch_settle: Option<Task<()>>,
+}
+
+/// What History and Changes show, as far as a project's status cares: HEAD
+/// and refs read again, the commits loaded, the changed files counted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReloadStamp {
+    meta_version: u64,
+    commits: usize,
+    history_loading: bool,
+    dirty: usize,
+    changes_loading: bool,
 }
 
 /// How long a project's repository stays active before its watcher starts.
@@ -1001,6 +1017,7 @@ impl RepositoryView {
                 this.hosting_sync(PrTrigger::Focus, cx);
             }
             this.sync_details(selected, cx);
+            this.note_reload(cx);
             // The branch filter clears the history's search from inside the
             // list (chip, row menu); the field must not keep the dead query.
             if history.read(cx).search_query().is_empty() && !this.search.read(cx).text().is_empty()
@@ -1043,6 +1060,7 @@ impl RepositoryView {
                 .update(cx, |history, _| history.set_operation(operation));
             // Changes finishing its own work releases held watcher signals.
             this.retry_watch_flush(cx);
+            this.note_reload(cx);
             cx.notify();
         });
         let worktrees_model =
@@ -1238,6 +1256,8 @@ impl RepositoryView {
             ci_timer: None,
             active: true,
             project: None,
+            reloads: 0,
+            reload_stamp: None,
             watch_settled: true,
             watch_settle: None,
         };
@@ -1281,6 +1301,35 @@ impl RepositoryView {
             self.schedule_watcher(cx);
         }
         cx.notify();
+    }
+
+    /// Counts a reload of History or Changes that changed something visible.
+    fn note_reload(&mut self, cx: &App) {
+        let history = self.history.read(cx);
+        let changes = self.changes.read(cx);
+        let stamp = ReloadStamp {
+            meta_version: history.meta_version(),
+            commits: history.commit_count(),
+            history_loading: history.is_loading(),
+            dirty: changes.dirty_count(),
+            changes_loading: changes.is_loading(),
+        };
+        if self.reload_stamp != Some(stamp) {
+            self.reload_stamp = Some(stamp);
+            self.reloads += 1;
+        }
+    }
+
+    /// How many reloads of History or Changes changed what they show so far.
+    pub(crate) fn reload_count(&self) -> u64 {
+        self.reloads
+    }
+
+    /// Whether the project's Overview is what the centre shows.
+    fn overview_shown(&self) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|chrome| chrome.overview_active)
     }
 
     /// The branch HEAD points at, once the history has read it.
@@ -1444,6 +1493,18 @@ impl RepositoryView {
             ci_timer: self.ci_timer.is_some(),
             check_generation: self.check_generation,
         }
+    }
+
+    /// Reads the Changes view's status again, as a work tree change does.
+    #[cfg(test)]
+    pub(crate) fn reload_changes_for_test(&mut self, cx: &mut Context<Self>) {
+        self.changes.update(cx, |changes, cx| changes.refresh(cx));
+    }
+
+    /// The centre view and the file selected in Changes.
+    #[cfg(test)]
+    pub(crate) fn centre_for_test(&self, cx: &App) -> (ViewMode, Option<String>) {
+        (self.view, self.changes.read(cx).selected_path_for_test())
     }
 
     #[cfg(test)]
@@ -1831,6 +1892,15 @@ impl RepositoryView {
 
     /// Switches the centre pane and moves the keyboard to the new content.
     fn set_view(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        // Any of the repository's own views takes the centre back from the
+        // project's Overview (asked for, not done: the session owns that state).
+        if let Some(chrome) = self
+            .project
+            .as_ref()
+            .filter(|chrome| chrome.overview_active)
+        {
+            (chrome.set_overview.clone())(false, window, cx);
+        }
         if self.view == mode {
             // Re-opening the Worktrees page is also a request for fresh
             // numbers; the other views keep their loaded state.
@@ -2024,6 +2094,17 @@ impl RepositoryView {
     /// Switches to Local changes, as the toolbar's segment does.
     pub(crate) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_view(ViewMode::Changes, window, cx);
+    }
+
+    /// Switches to History (the project Overview's double click).
+    pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(ViewMode::History, window, cx);
+    }
+
+    /// Selects the changed file at `path` in the Changes view, once it is read.
+    pub(crate) fn select_changed_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.changes
+            .update(cx, |changes, cx| changes.select_path(path, cx));
     }
 
     /// The history view, for the search's focus hand-off, the welcome screen's
@@ -5552,6 +5633,21 @@ impl RepositoryView {
                 None => tooltip,
             }
         };
+        let overview_shown = self.overview_shown();
+        let overview_row = self.project.as_ref().map(|chrome| {
+            let set_overview = chrome.set_overview.clone();
+            let active = chrome.overview_active;
+            view_nav_row(
+                "view-nav-overview",
+                IconName::Tasklist,
+                ui::t!("projects.overview.row"),
+                active,
+                Some(Tooltip::new(ui::t!("projects.overview.row_tip"))),
+                None,
+                colors,
+                move |_, window, cx| set_overview(!active, window, cx),
+            )
+        });
         div()
             .w_full()
             .flex_none()
@@ -5561,11 +5657,12 @@ impl RepositoryView {
             .px(px(6.))
             .pt(px(10.))
             .pb(px(4.))
+            .children(overview_row)
             .child(view_nav_row(
                 "view-nav-history",
                 IconName::Lanes,
                 ui::t!("repo.toolbar.view_history"),
-                self.view == ViewMode::History,
+                self.view == ViewMode::History && !overview_shown,
                 None,
                 None,
                 colors,
@@ -5575,7 +5672,7 @@ impl RepositoryView {
                 "view-nav-changes",
                 IconName::Edit,
                 ui::t!("repo.toolbar.view_changes"),
-                self.view == ViewMode::Changes,
+                self.view == ViewMode::Changes && !overview_shown,
                 Some(Tooltip::new(ui::t!("repo.toolbar.local_changes"))),
                 self.change_counters(cx),
                 colors,
@@ -5585,7 +5682,7 @@ impl RepositoryView {
                 "view-nav-worktrees",
                 IconName::Worktree,
                 ui::t!("repo.toolbar.view_worktrees"),
-                self.view == ViewMode::Worktrees,
+                self.view == ViewMode::Worktrees && !overview_shown,
                 Some(worktrees_tip),
                 None,
                 colors,
@@ -6884,7 +6981,17 @@ impl RepositoryView {
             });
         }
 
-        if self.view == ViewMode::Changes {
+        if let Some(chrome) = self
+            .project
+            .as_ref()
+            .filter(|chrome| chrome.overview_active)
+        {
+            bar = bar.child(div().flex_1());
+            bar = bar.child(crate::project_overview::status_text(
+                chrome.rows.len(),
+                &chrome.name,
+            ));
+        } else if self.view == ViewMode::Changes {
             let changes = self.changes.read(cx);
             if changes.is_loading() {
                 bar = bar.child(
@@ -6984,7 +7091,7 @@ impl RepositoryView {
         // The details dock toggle (like Fork's) sits to the right of the git
         // version. The dock belongs to History only, so it shows there; it
         // highlights while the panel is hidden.
-        if self.view == ViewMode::History {
+        if self.view == ViewMode::History && !self.overview_shown() {
             let view = cx.entity();
             let hidden = !self.details_open;
             let color = if hidden { colors.accent } else { colors.muted };
@@ -7788,7 +7895,8 @@ impl Render for RepositoryView {
         });
         // The local-changes view has its own diff pane; the commit details
         // dock belongs to history only. The worktrees page fills the centre.
-        let details_open = self.details_open && self.view == ViewMode::History;
+        let overview_shown = self.overview_shown();
+        let details_open = self.details_open && self.view == ViewMode::History && !overview_shown;
         let dock = self.dock;
         let splitter =
             details_open.then(|| self.render_details_splitter(details_width, details_limit, cx));
@@ -7813,7 +7921,13 @@ impl Render for RepositoryView {
                 .update(cx, |history, cx| history.set_day_filter(None, cx));
         }
 
+        let overview = self
+            .project
+            .as_ref()
+            .filter(|chrome| chrome.overview_active)
+            .map(|chrome| chrome.overview.clone());
         let content = match self.view {
+            _ if overview.is_some() => overview.expect("checked above").into_any_element(),
             ViewMode::History => div()
                 .size_full()
                 .flex()
@@ -8528,7 +8642,7 @@ fn meta_row(label: SharedString, value: impl IntoElement, colors: ThemeColors) -
 /// One row of the sidebar's view nav: icon + label, bold with an accent bar
 /// when active, and an optional trailing element (the change counters).
 #[allow(clippy::too_many_arguments)]
-fn view_nav_row(
+pub(crate) fn view_nav_row(
     id: &'static str,
     icon: IconName,
     label: SharedString,

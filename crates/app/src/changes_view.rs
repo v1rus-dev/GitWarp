@@ -233,6 +233,8 @@ pub struct ChangesView {
     selection: Option<Selection>,
     diff: DiffState,
     diff_generation: u64,
+    /// A path the next loaded status should select (see [`Self::select_path`]).
+    wanted: Option<String>,
     /// Picked `(hunk, line)` pairs for line-level staging.
     picked: HashSet<(usize, usize)>,
     pick_anchor: Option<(usize, usize)>,
@@ -314,6 +316,7 @@ impl ChangesView {
             selection: None,
             diff: DiffState::Empty,
             diff_generation: 0,
+            wanted: None,
             picked: HashSet::new(),
             pick_anchor: None,
             confirming_discard: None,
@@ -506,7 +509,8 @@ impl ChangesView {
         result: Result<Snapshot, String>,
         cx: &mut Context<Self>,
     ) {
-        if generation == self.generation {
+        // A wanted path needs the full path through `set_status`.
+        if generation == self.generation && self.wanted.is_none() {
             if let (Ok(snapshot), StatusState::Loaded(shown)) = (&result, &self.state) {
                 if **shown == snapshot.status
                     && self.operation == snapshot.operation
@@ -550,17 +554,10 @@ impl ChangesView {
                 return;
             }
         };
-        let selection = previous
-            .and_then(|(side, path)| {
-                // The file may have moved to another list (resolved, staged).
-                let others = SIDES.into_iter().filter(|other| *other != side);
-                std::iter::once(side).chain(others).find_map(|side| {
-                    files_of(&status, side)
-                        .iter()
-                        .position(|file| file.path == path)
-                        .map(|index| Selection { side, index })
-                })
-            })
+        let wanted = self.wanted.take();
+        let selection = wanted
+            .and_then(|path| locate(&status, Side::Unstaged, &path))
+            .or_else(|| previous.and_then(|(side, path)| locate(&status, side, &path)))
             .or_else(|| {
                 SIDES.into_iter().find_map(|side| {
                     (!files_of(&status, side).is_empty()).then_some(Selection { side, index: 0 })
@@ -610,6 +607,29 @@ impl ChangesView {
             }
         }
         self.merge = merge;
+    }
+
+    /// Selects the file at `path` (relative to the repository). A status being
+    /// read, or the next one, applies it when the file is in it; a path that is
+    /// not among the changes leaves the selection as it is.
+    pub(crate) fn select_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let found = self
+            .status()
+            .and_then(|status| locate(status, Side::Unstaged, path));
+        // `status()` is only there once loaded, so a hit needs no later status.
+        match found {
+            Some(found) => {
+                self.wanted = None;
+                self.select(found.side, found.index, cx);
+            }
+            None => self.wanted = Some(path.to_owned()),
+        }
+    }
+
+    /// The selected file's path, for tests.
+    #[cfg(test)]
+    pub(crate) fn selected_path_for_test(&self) -> Option<String> {
+        self.selection_path().map(|(_, path)| path)
     }
 
     /// Moves the file selection through both lists with the arrow keys.
@@ -2724,6 +2744,18 @@ fn read_diff(
 /// The lists top to bottom, as the arrow keys walk them.
 const SIDES: [Side; 3] = [Side::Conflicted, Side::Unstaged, Side::Staged];
 
+/// Where `path` is listed, looking at `preferred` first (a file can move to
+/// another list, e.g. when it is staged).
+fn locate(status: &WorkingStatus, preferred: Side, path: &str) -> Option<Selection> {
+    let others = SIDES.into_iter().filter(|other| *other != preferred);
+    std::iter::once(preferred).chain(others).find_map(|side| {
+        files_of(status, side)
+            .iter()
+            .position(|file| file.path == path)
+            .map(|index| Selection { side, index })
+    })
+}
+
 fn files_of(status: &WorkingStatus, side: Side) -> &[WorkingFile] {
     match side {
         Side::Conflicted => &status.conflicted,
@@ -3156,6 +3188,29 @@ mod tests {
             untracked: true,
         };
         assert_eq!(status_letter(&file), '?');
+    }
+
+    #[test]
+    fn locate_prefers_a_side_and_falls_back_to_the_others() {
+        let status = WorkingStatus {
+            staged: vec![working_file("b.txt", ChangeKind::Added, false)],
+            unstaged: vec![
+                working_file("a.txt", ChangeKind::Modified, false),
+                working_file("b.txt", ChangeKind::Modified, false),
+            ],
+            ..WorkingStatus::default()
+        };
+        let at = |side, index| Some(Selection { side, index });
+        assert_eq!(
+            locate(&status, Side::Unstaged, "b.txt"),
+            at(Side::Unstaged, 1)
+        );
+        assert_eq!(locate(&status, Side::Staged, "b.txt"), at(Side::Staged, 0));
+        assert_eq!(
+            locate(&status, Side::Staged, "a.txt"),
+            at(Side::Unstaged, 0)
+        );
+        assert_eq!(locate(&status, Side::Unstaged, "gone.txt"), None);
     }
 
     #[test]

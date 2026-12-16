@@ -18,12 +18,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, point, px, size, App, AppContext, Bounds, Context, Entity, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, WeakEntity, Window,
+    Subscription, Task, WeakEntity, Window,
 };
 
 use git_core::{Error, Git};
@@ -31,10 +32,14 @@ use ui::metrics::{FONT_UI, FS_BASE, FS_SM, R_SM, STATUS};
 use ui::theme::ActiveTheme;
 use ui::{menu, toast, Button, Icon, IconName, ToastKind, Tooltip};
 
-use crate::project_panel::{
-    self, project_window_title, strip_title, CallbackFn, MenuFn, PanelRow, ProjectChrome, SwitchFn,
-    TabsState,
+use crate::project_overview::{
+    OpenFileFn, OpenHistoryFn, OverviewData, OverviewRepo, ProjectOverview,
 };
+use crate::project_panel::{
+    self, project_window_title, strip_title, CallbackFn, MenuFn, OverviewFn, PanelRow,
+    ProjectChrome, SwitchFn, TabsState,
+};
+use crate::project_status::{ProjectStatus, RepoStatus};
 use crate::projects::{self, HideTab, ProjectLayout, ProjectRecord, RemoveRepoError};
 use crate::repo_view::RepositoryView;
 use crate::workspace::{
@@ -44,6 +49,19 @@ use crate::workspace::{
 
 /// The most repositories of a project that stay built at once.
 pub(crate) const MAX_LIVE_VIEWS: usize = 8;
+
+/// How long after a Changes or History reload the shown repository's status
+/// is read again (a burst of reloads costs one read).
+const REFRESH_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// What to show once a repository is the shown one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenTarget {
+    /// The repository's History.
+    History,
+    /// Its Changes view with this file (relative to the repository) selected.
+    File(String),
+}
 
 /// What the window shows.
 enum Active {
@@ -87,6 +105,10 @@ struct LiveView {
     view: Entity<RepositoryView>,
     /// From the session's counter: bigger is more recent.
     last_used: u64,
+    /// The view's reload counter as last seen, to tell a Changes or History
+    /// reload from any other redraw.
+    seen_reloads: u64,
+    _observer: Subscription,
 }
 
 pub(crate) struct ProjectSession {
@@ -109,6 +131,17 @@ pub(crate) struct ProjectSession {
     workspace: WeakEntity<Workspace>,
     /// The titlebar button's bounds while the missing-folder state shows its own.
     repo_bounds: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
+    /// Branch, changes and ahead/behind of every repository.
+    status: Entity<ProjectStatus>,
+    overview: Entity<ProjectOverview>,
+    /// The Overview takes the centre instead of the shown repository.
+    overview_active: bool,
+    /// Something to show as soon as that repository is the shown one.
+    pending_open: Option<(PathBuf, OpenTarget)>,
+    /// The debounced status reads, one per repository.
+    refresh_tasks: HashMap<PathBuf, Task<()>>,
+    _status: Subscription,
+    _activation: Subscription,
     _settings: Subscription,
 }
 
@@ -127,6 +160,17 @@ impl ProjectSession {
         });
         let target = record.open_target().map(Path::to_path_buf);
         let paths: Vec<PathBuf> = record.repos.iter().map(|repo| repo.path.clone()).collect();
+        let status = cx.new(|_| ProjectStatus::new(git.as_ref().ok().cloned()));
+        let overview = cx.new(|cx| ProjectOverview::new(status.clone(), cx));
+        let status_observer = cx.observe(&status, |this, _, cx| {
+            this.push_chrome(cx);
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_on_activation(cx);
+            }
+        });
         let this = Self {
             record,
             views: Vec::new(),
@@ -141,6 +185,13 @@ impl ProjectSession {
             git,
             workspace,
             repo_bounds: Rc::new(Cell::new(None)),
+            status,
+            overview,
+            overview_active: false,
+            pending_open: None,
+            refresh_tasks: HashMap::new(),
+            _status: status_observer,
+            _activation: activation,
             _settings: settings,
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -158,6 +209,7 @@ impl ProjectSession {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.probes = probes;
+                this.refresh_status(this.repo_paths(), cx);
                 match target {
                     Some(target) => this.activate(target, window, cx),
                     None => cx.notify(),
@@ -172,6 +224,57 @@ impl ProjectSession {
     /// Whether `path` is one of the project's repositories.
     pub(crate) fn has_repo(&self, path: &Path) -> bool {
         self.record.repos.iter().any(|repo| repo.path == path)
+    }
+
+    fn repo_paths(&self) -> Vec<PathBuf> {
+        self.record
+            .repos
+            .iter()
+            .map(|repo| repo.path.clone())
+            .collect()
+    }
+
+    /// Reads these repositories' statuses again (in the background).
+    fn refresh_status(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.status
+            .update(cx, |status, cx| status.refresh(paths, cx));
+    }
+
+    /// Window activation: every repository again, at most every 30 seconds.
+    fn refresh_on_activation(&mut self, cx: &mut Context<Self>) {
+        let paths = self.repo_paths();
+        let now = Instant::now();
+        self.status
+            .update(cx, |status, cx| status.refresh_throttled(paths, now, cx));
+    }
+
+    /// A built view redrew. When it is the shown one and its Changes or
+    /// History reloaded since the last look, its status is read again after a
+    /// pause (a redraw alone never starts a read: reading answers by redrawing).
+    fn view_notified(&mut self, view: Entity<RepositoryView>, cx: &mut Context<Self>) {
+        let reloads = view.read(cx).reload_count();
+        let Some(live) = self
+            .views
+            .iter_mut()
+            .find(|live| live.view.entity_id() == view.entity_id())
+        else {
+            return;
+        };
+        if live.seen_reloads == reloads {
+            return;
+        }
+        live.seen_reloads = reloads;
+        let path = live.path.clone();
+        if !matches!(&self.active, Active::Repo(current) if *current == path) {
+            return;
+        }
+        let read = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_DEBOUNCE).await;
+            this.update(cx, |this, cx| this.refresh_status(vec![read], cx))
+                .ok();
+        });
+        self.refresh_tasks.insert(path, task);
     }
 
     /// The shown repository's view; `None` while nothing is shown or the
@@ -218,10 +321,101 @@ impl ProjectSession {
         if ui::overlay::layer_count(window, cx) > 0 || !self.has_repo(&path) {
             return;
         }
+        self.pending_open = None;
+        // Picking a repository leaves the Overview, also the one on show.
+        if self.overview_active {
+            self.overview_active = false;
+            self.push_chrome(cx);
+            cx.notify();
+        }
         if matches!(&self.active, Active::Repo(current) if *current == path) {
             return;
         }
         self.begin_switch(path, window, cx);
+    }
+
+    /// Asks to show `target` of the repository at `path` (deferred, like
+    /// [`Self::request_switch`]): a double click on an Overview row, a click on
+    /// a changed file.
+    pub(crate) fn request_open(
+        session: &WeakEntity<Self>,
+        path: PathBuf,
+        target: OpenTarget,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let session = session.clone();
+        window.defer(cx, move |window, cx| {
+            session
+                .update(cx, |session, cx| {
+                    session.open_requested(path, target, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    fn open_requested(
+        &mut self,
+        path: PathBuf,
+        target: OpenTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ui::overlay::layer_count(window, cx) > 0 || !self.has_repo(&path) {
+            return;
+        }
+        self.overview_active = false;
+        self.pending_open = Some((path.clone(), target));
+        if matches!(&self.active, Active::Repo(current) if *current == path) {
+            self.push_chrome(cx);
+            self.apply_pending_open(&path, window, cx);
+            cx.notify();
+        } else {
+            self.begin_switch(path, window, cx);
+        }
+    }
+
+    /// Shows what [`Self::request_open`] asked for, when `path` is the shown
+    /// repository.
+    fn apply_pending_open(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, target)) = self.pending_open.take_if(|(pending, _)| pending == path) else {
+            return;
+        };
+        let Some(view) = self.live(path).map(|live| live.view.clone()) else {
+            return;
+        };
+        view.update(cx, |view, cx| match target {
+            OpenTarget::History => view.show_history(window, cx),
+            OpenTarget::File(file) => {
+                view.show_changes(window, cx);
+                view.select_changed_path(&file, cx);
+            }
+        });
+    }
+
+    /// Asks to show (`true`) or leave (`false`) the Overview. Deferred: the
+    /// request comes from inside the shown view's handlers.
+    pub(crate) fn request_overview(
+        session: &WeakEntity<Self>,
+        active: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let session = session.clone();
+        window.defer(cx, move |_, cx| {
+            session
+                .update(cx, |session, cx| session.set_overview(active, cx))
+                .ok();
+        });
+    }
+
+    fn set_overview(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.overview_active == active {
+            return;
+        }
+        self.overview_active = active;
+        self.push_chrome(cx);
+        cx.notify();
     }
 
     /// Shows `path` at once when its view is built; else looks at the folder
@@ -258,10 +452,13 @@ impl ProjectSession {
     fn activate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Active::Repo(old) = &self.active {
             if *old != path {
-                if let Some(live) = self.live(old) {
+                let old = old.clone();
+                if let Some(live) = self.live(&old) {
                     let view = live.view.clone();
                     view.update(cx, |view, cx| view.park(window, cx));
                 }
+                // What was done in the repository while it was shown.
+                self.refresh_status(vec![old], cx);
             }
         }
         let missing = self.probes.get(&path).is_some_and(|probe| probe.missing);
@@ -285,10 +482,13 @@ impl ProjectSession {
                     // Repositories of a project do not go to Recent.
                     let view =
                         cx.new(|cx| RepositoryView::new(opened, git, workspace, false, window, cx));
+                    let observer = cx.observe(&view, |this, view, cx| this.view_notified(view, cx));
                     self.views.push(LiveView {
                         path: path.clone(),
                         view: view.clone(),
                         last_used: tick,
+                        seen_reloads: view.read(cx).reload_count(),
+                        _observer: observer,
                     });
                     view
                 }
@@ -296,6 +496,7 @@ impl ProjectSession {
             self.active = Active::Repo(path.clone());
             self.push_chrome(cx);
             view.update(cx, |view, cx| view.resume(window, cx));
+            self.apply_pending_open(&path, window, cx);
             self.evict(cx);
             let focus = view.read(cx).focus_handle();
             window.focus(&focus, cx);
@@ -351,12 +552,15 @@ impl ProjectSession {
                     .live(&repo.path)
                     .and_then(|live| live.view.read(cx).current_branch(cx));
                 let branch = live_branch.or_else(|| probe.and_then(|probe| probe.branch.clone()));
+                let status = self.status.read(cx).status(&repo.path);
                 PanelRow {
                     path: repo.path.clone(),
                     name: repo_name(&repo.path),
                     branch: branch.map(SharedString::from),
-                    missing: probe.is_some_and(|probe| probe.missing),
+                    missing: probe.is_some_and(|probe| probe.missing)
+                        || matches!(status, Some(RepoStatus::Missing)),
                     hidden: self.record.hidden_tabs.contains(&repo.path),
+                    summary: status.and_then(RepoStatus::summary),
                 }
             })
             .collect();
@@ -392,6 +596,10 @@ impl ProjectSession {
                 })
                 .ok();
         });
+        let overview_weak = weak.clone();
+        let set_overview: OverviewFn = Rc::new(move |active, window, cx| {
+            ProjectSession::request_overview(&overview_weak, active, window, cx);
+        });
         let overflow_weak = weak;
         let overflow_menu: MenuFn = Rc::new(move |anchor, window, cx| {
             overflow_weak
@@ -417,6 +625,43 @@ impl ProjectSession {
             show_tab,
             project_menu,
             overflow_menu,
+            overview_active: self.overview_active,
+            overview: self.overview.clone(),
+            set_overview,
+        }
+    }
+
+    /// What the Overview lists, with the callbacks that act on the session.
+    fn overview_data(&self, cx: &mut Context<Self>) -> OverviewData {
+        let weak = cx.weak_entity();
+        let history_weak = weak.clone();
+        let open_history: OpenHistoryFn = Rc::new(move |path, window, cx| {
+            ProjectSession::request_open(&history_weak, path, OpenTarget::History, window, cx);
+        });
+        let open_file: OpenFileFn = Rc::new(move |path, file, window, cx| {
+            ProjectSession::request_open(&weak, path, OpenTarget::File(file), window, cx);
+        });
+        let home = crate::format::home_dir();
+        let place = match projects::project_where(&self.record, home.as_deref()) {
+            projects::ProjectWhere::Folder(folder) => folder.into(),
+            projects::ProjectWhere::Locations(n) => {
+                ui::i18n::t_count("projects.welcome.locations", n as u64, &[])
+            }
+        };
+        OverviewData {
+            name: self.record.name.clone().into(),
+            place,
+            repos: self
+                .record
+                .repos
+                .iter()
+                .map(|repo| OverviewRepo {
+                    path: repo.path.clone(),
+                    name: repo_name(&repo.path),
+                })
+                .collect(),
+            open_history,
+            open_file,
         }
     }
 
@@ -435,6 +680,9 @@ impl ProjectSession {
             }
         }
         let chrome = self.chrome(cx);
+        let data = self.overview_data(cx);
+        self.overview
+            .update(cx, |overview, cx| overview.set_data(data, cx));
         let views: Vec<Entity<RepositoryView>> =
             self.views.iter().map(|live| live.view.clone()).collect();
         for view in views {
@@ -504,6 +752,7 @@ impl ProjectSession {
         for path in &removed {
             self.probes.remove(path);
         }
+        self.status.update(cx, |status, _| status.forget(&removed));
         if active_removed {
             self.active = Active::Pending;
             if let Some(target) = self.record.open_target().map(Path::to_path_buf) {
@@ -537,11 +786,14 @@ impl ProjectSession {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                let mut found = Vec::new();
                 for (path, probe) in probes {
                     if this.has_repo(&path) {
-                        this.probes.insert(path, probe);
+                        this.probes.insert(path.clone(), probe);
+                        found.push(path);
                     }
                 }
+                this.refresh_status(found, cx);
                 this.push_chrome(cx);
                 cx.notify();
             })
@@ -570,6 +822,9 @@ impl ProjectSession {
         cx: &mut Context<Self>,
     ) {
         self.git = git;
+        let handle = self.git.as_ref().ok().cloned();
+        self.status.update(cx, |status, _| status.set_git(handle));
+        self.refresh_status(self.repo_paths(), cx);
         let target = self
             .current_path()
             .map(Path::to_path_buf)
@@ -625,6 +880,10 @@ impl ProjectSession {
     /// Ctrl+Tab (`forward`) / Ctrl+Shift+Tab: the next repository of the
     /// project. The tab strip skips hidden tabs; the panel lists everything.
     pub(crate) fn cycle(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The Overview is not a repository to cycle through.
+        if self.overview_active {
+            return;
+        }
         let Some(current) = self.current_path() else {
             return;
         };
@@ -820,25 +1079,26 @@ impl ProjectSession {
             .bg(colors.sidebar)
             .border_r_1()
             .border_color(colors.border)
+            .child(self.overview_nav_row(&chrome, colors))
             .child(project_panel::panel(
                 &chrome,
                 None,
                 cx.theme().row_height,
                 colors,
             ));
-        let main = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(project_panel::missing_state(
-                name.clone(),
-                &path,
-                on_remove,
-                colors,
-            ));
+        let main = div().flex_1().min_w_0().h_full().flex();
+        let main = if self.overview_active {
+            main.child(self.overview.clone())
+        } else {
+            main.items_center()
+                .justify_center()
+                .child(project_panel::missing_state(
+                    name.clone(),
+                    &path,
+                    on_remove,
+                    colors,
+                ))
+        };
         div()
             .id("project-missing")
             .size_full()
@@ -865,6 +1125,33 @@ impl ProjectSession {
             .child(status)
     }
 
+    /// The Overview row above the panel of the missing-folder state, as the
+    /// view nav of a repository view has it.
+    fn overview_nav_row(
+        &self,
+        chrome: &ProjectChrome,
+        colors: ui::theme::ThemeColors,
+    ) -> impl IntoElement {
+        let active = chrome.overview_active;
+        let set_overview = chrome.set_overview.clone();
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(6.))
+            .pt(px(10.))
+            .pb(px(4.))
+            .child(crate::repo_view::view_nav_row(
+                "view-nav-overview",
+                IconName::Tasklist,
+                ui::t!("projects.overview.row"),
+                active,
+                Some(Tooltip::new(ui::t!("projects.overview.row_tip"))),
+                None,
+                colors,
+                move |_, window, cx| set_overview(!active, window, cx),
+            ))
+    }
+
     /// Lets tests pick a small cap.
     #[cfg(test)]
     pub(crate) fn set_max_live_for_test(&mut self, max: usize) {
@@ -881,6 +1168,23 @@ impl ProjectSession {
     #[cfg(test)]
     pub(crate) fn view_for_test(&self, path: &Path) -> Option<Entity<RepositoryView>> {
         self.live(path).map(|live| live.view.clone())
+    }
+
+    /// Whether the Overview takes the centre.
+    #[cfg(test)]
+    pub(crate) fn overview_active_for_test(&self) -> bool {
+        self.overview_active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overview_for_test(&self) -> Entity<ProjectOverview> {
+        self.overview.clone()
+    }
+
+    /// What the status reader last found at `path`.
+    #[cfg(test)]
+    pub(crate) fn status_for_test(&self, path: &Path, cx: &App) -> Option<RepoStatus> {
+        self.status.read(cx).status(path).cloned()
     }
 
     /// Whether the window shows the missing-folder state.
@@ -1703,5 +2007,220 @@ mod tests {
             .cx
             .update(|_, cx| cx.global::<crate::AppSettings>().settings.project_layout);
         assert_eq!(stored, ProjectLayout::Tabs);
+    }
+
+    /// Clicks the element drawn under `selector`, then lets the effects run.
+    fn click(win: &mut Window, selector: &'static str) {
+        let bounds = win
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not on screen"));
+        win.cx
+            .simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(win);
+    }
+
+    fn settle(win: &mut Window) {
+        for _ in 0..4 {
+            win.cx.run_until_parked();
+        }
+    }
+
+    fn changes_of(win: &mut Window, path: &Path) -> Option<usize> {
+        let path = path.to_path_buf();
+        win.cx.update(|_, cx| {
+            win.session
+                .read(cx)
+                .status_for_test(&path, cx)
+                .and_then(|status| status.summary())
+                .map(|summary| summary.changes)
+        })
+    }
+
+    #[gpui::test]
+    fn panel_rows_show_the_changes_glyph_of_a_dirty_repository(cx: &mut TestAppContext) {
+        let (a, b) = (repo("glyph-a"), repo("glyph-b"));
+        a.make_dirty();
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        assert_eq!(changes_of(&mut win, a.path()), Some(2));
+        assert_eq!(changes_of(&mut win, b.path()), Some(0));
+        assert!(win.cx.debug_bounds("project-row-tail-changes-0").is_some());
+        assert!(
+            win.cx.debug_bounds("project-row-tail-changes-1").is_none(),
+            "a clean repository has no glyph"
+        );
+    }
+
+    #[gpui::test]
+    fn tabs_show_the_changes_glyph_too(cx: &mut TestAppContext) {
+        let (a, b) = (repo("tabglyph-a"), repo("tabglyph-b"));
+        b.make_dirty();
+        let mut win = open(&[&a, &b], cx);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        settle(&mut win);
+        assert!(win.cx.debug_bounds("project-tab-tail-changes-1").is_some());
+        assert!(win.cx.debug_bounds("project-tab-tail-changes-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_missing_folder_reads_as_missing(cx: &mut TestAppContext) {
+        let b = repo("miss-b");
+        let missing = std::env::temp_dir().join(format!("gitwarp-miss-st-{}", std::process::id()));
+        let mut win = open_paths(&[missing.clone(), b.path().to_path_buf()], cx);
+        settle(&mut win);
+        let status = win
+            .cx
+            .update(|_, cx| win.session.read(cx).status_for_test(&missing, cx));
+        assert_eq!(status, Some(RepoStatus::Missing));
+    }
+
+    #[gpui::test]
+    fn the_overview_row_toggles_the_overview_and_history_leaves_it(cx: &mut TestAppContext) {
+        let (a, b) = (repo("ov-a"), repo("ov-b"));
+        let mut win = open(&[&a, &b], cx);
+        assert!(win.cx.debug_bounds("project-overview").is_none());
+        click(&mut win, "view-nav-overview");
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        assert!(win.cx.debug_bounds("project-overview").is_some());
+        assert!(win.cx.debug_bounds("overview-row-1").is_some());
+        // The same row leaves it again.
+        click(&mut win, "view-nav-overview");
+        assert!(!win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        click(&mut win, "view-nav-overview");
+        click(&mut win, "view-nav-history");
+        assert!(!win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        assert!(win.cx.debug_bounds("project-overview").is_none());
+        // Picking a repository in the panel leaves it as well.
+        click(&mut win, "view-nav-overview");
+        click(&mut win, "project-row-1");
+        assert!(!win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+    }
+
+    #[gpui::test]
+    fn a_file_click_lands_on_the_changes_of_its_repository(cx: &mut TestAppContext) {
+        let (a, b) = (repo("file-a"), repo("file-b"));
+        a.make_dirty();
+        b.make_dirty();
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        click(&mut win, "view-nav-overview");
+        // B's second file is the untracked new.txt.
+        click(&mut win, "overview-file-1-1");
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+        assert!(!win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        let view = win.active().expect("B is shown");
+        let (mode, selected) = view.read_with(&win.cx, |view, cx| view.centre_for_test(cx));
+        assert_eq!(mode, crate::repo_view::ViewMode::Changes);
+        assert_eq!(selected.as_deref(), Some("new.txt"));
+    }
+
+    #[gpui::test]
+    fn a_double_click_on_a_row_opens_that_repositorys_history(cx: &mut TestAppContext) {
+        let (a, b) = (repo("dbl-a"), repo("dbl-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        click(&mut win, "view-nav-changes");
+        click(&mut win, "view-nav-overview");
+        let row = win.cx.debug_bounds("overview-row-1").expect("B's row");
+        win.cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: row.center(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        win.cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: row.center(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        });
+        settle(&mut win);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        win.cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: row.center(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        win.cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: row.center(),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+        });
+        settle(&mut win);
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+        assert!(!win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+        let view = win.active().expect("B is shown");
+        let (mode, _) = view.read_with(&win.cx, |view, cx| view.centre_for_test(cx));
+        assert_eq!(mode, crate::repo_view::ViewMode::History);
+    }
+
+    #[gpui::test]
+    fn switching_away_reads_the_repository_again(cx: &mut TestAppContext) {
+        let (a, b) = (repo("refresh-a"), repo("refresh-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        assert_eq!(changes_of(&mut win, a.path()), Some(0));
+        // Work happens in A while it is shown; the status only learns of it
+        // when A is left.
+        a.make_dirty();
+        win.switch(b.path());
+        settle(&mut win);
+        assert_eq!(changes_of(&mut win, a.path()), Some(2));
+    }
+
+    #[gpui::test]
+    fn a_reload_of_the_shown_view_refreshes_its_status_after_a_pause(cx: &mut TestAppContext) {
+        let (a, b) = (repo("debounce-a"), repo("debounce-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        a.make_dirty();
+        let view = win.active().expect("A is shown");
+        // The Changes view reads the work tree again, as the file watcher makes it.
+        view.update(&mut win.cx, |view, cx| view.reload_changes_for_test(cx));
+        settle(&mut win);
+        win.cx.executor().advance_clock(Duration::from_millis(1100));
+        settle(&mut win);
+        assert_eq!(changes_of(&mut win, a.path()), Some(2));
+    }
+
+    #[gpui::test]
+    fn a_click_selects_a_row_and_a_group_header_folds_its_files(cx: &mut TestAppContext) {
+        let (a, b) = (repo("sel-a"), repo("sel-b"));
+        a.make_dirty();
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        click(&mut win, "view-nav-overview");
+        let overview = win.session.read_with(&win.cx, |s, _| s.overview_for_test());
+        click(&mut win, "overview-row-1");
+        assert_eq!(
+            overview.read_with(&win.cx, |o, _| o.selected_for_test().cloned()),
+            Some(b.path().to_path_buf())
+        );
+        assert!(win.cx.debug_bounds("overview-file-0-0").is_some());
+        click(&mut win, "overview-group-0");
+        assert!(overview.read_with(&win.cx, |o, _| o.is_closed_for_test(a.path())));
+        assert!(win.cx.debug_bounds("overview-file-0-0").is_none());
+        click(&mut win, "overview-group-0");
+        assert!(win.cx.debug_bounds("overview-file-0-0").is_some());
     }
 }

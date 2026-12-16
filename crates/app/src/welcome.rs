@@ -182,6 +182,7 @@ impl WelcomeView {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reprobe_all(window, cx);
+                this.projects.refresh_on_activation(cx);
             }
         });
         let settings = cx.observe_global::<crate::AppSettings>(|this, cx| {
@@ -192,7 +193,12 @@ impl WelcomeView {
             }
         });
         let home = home_dir();
-        let projects = ProjectsState::new(workspace.clone(), home.clone(), cx);
+        let projects = ProjectsState::new(
+            workspace.clone(),
+            home.clone(),
+            git.as_ref().ok().cloned(),
+            cx,
+        );
         Self {
             git,
             workspace,
@@ -235,6 +241,7 @@ impl WelcomeView {
     /// Adopts a newly resolved git (after a Retry) and repaints the label.
     pub fn set_git(&mut self, git: Result<Arc<Git>, Arc<Error>>, cx: &mut Context<Self>) {
         self.git = git.clone();
+        self.projects.set_git(git.as_ref().ok().cloned(), cx);
         self.activity
             .update(cx, |activity, cx| activity.set_git(git, cx));
         cx.notify();
@@ -1353,6 +1360,7 @@ impl Render for WelcomeView {
             .update(cx, |activity, cx| activity.set_enabled(show_activity, cx));
         self.sync_activity(cx);
         self.ensure_states(window, cx);
+        self.projects.request_visible(cx);
 
         let client = inline_window_controls(window);
         let colors = cx.theme().colors;
