@@ -55,7 +55,9 @@ actions!(
         CloseWindow,
         MinimizeWindow,
         ZoomWindow,
-        CloseRepository
+        CloseRepository,
+        NextProjectRepo,
+        PrevProjectRepo
     ]
 );
 
@@ -377,6 +379,14 @@ impl Workspace {
     }
 
     /// Switches back to the welcome screen.
+    /// Ctrl+Tab and friends: the next or previous repository of the open
+    /// project. Outside a project window nothing happens.
+    fn cycle_project_repo(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Project(session) = &self.content {
+            session.update(cx, |session, cx| session.cycle(forward, window, cx));
+        }
+    }
+
     pub fn show_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Project(_)) {
             Self::forget_last_project(cx);
@@ -1046,6 +1056,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
                 window.zoom_window();
+            }))
+            .on_action(cx.listener(|this, _: &NextProjectRepo, window, cx| {
+                this.cycle_project_repo(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevProjectRepo, window, cx| {
+                this.cycle_project_repo(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseRepository, window, cx| {
                 if matches!(this.content, Content::Repository(_) | Content::Project(_)) {

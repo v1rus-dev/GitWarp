@@ -32,9 +32,10 @@ use ui::theme::ActiveTheme;
 use ui::{menu, toast, Button, Icon, IconName, ToastKind, Tooltip};
 
 use crate::project_panel::{
-    self, project_window_title, strip_title, CallbackFn, PanelRow, ProjectChrome, SwitchFn,
+    self, project_window_title, strip_title, CallbackFn, MenuFn, PanelRow, ProjectChrome, SwitchFn,
+    TabsState,
 };
-use crate::projects::{self, ProjectRecord, RemoveRepoError};
+use crate::projects::{self, HideTab, ProjectLayout, ProjectRecord, RemoveRepoError};
 use crate::repo_view::RepositoryView;
 use crate::workspace::{
     git_label, git_tooltip, inline_window_controls, repo_name, title_strip, titlebar_end,
@@ -73,6 +74,13 @@ fn probe(path: &Path) -> Probe {
     }
 }
 
+/// The layout setting now.
+fn current_layout(cx: &App) -> ProjectLayout {
+    cx.try_global::<crate::AppSettings>()
+        .map(|state| state.settings.project_layout)
+        .unwrap_or_default()
+}
+
 /// A built repository view and when it was shown last.
 struct LiveView {
     path: PathBuf,
@@ -87,6 +95,10 @@ pub(crate) struct ProjectSession {
     views: Vec<LiveView>,
     active: Active,
     panel_collapsed: bool,
+    /// The layout setting as last seen, to notice a live change.
+    layout: ProjectLayout,
+    /// Scroll and measurements of the tab strip, kept across snapshots.
+    tabs: TabsState,
     max_live: usize,
     /// Bumped per switch request, so only the newest folder check is applied.
     generation: u64,
@@ -120,6 +132,8 @@ impl ProjectSession {
             views: Vec::new(),
             active: Active::Pending,
             panel_collapsed: false,
+            layout: current_layout(cx),
+            tabs: TabsState::default(),
             max_live: MAX_LIVE_VIEWS,
             generation: 0,
             tick: 0,
@@ -342,6 +356,7 @@ impl ProjectSession {
                     name: repo_name(&repo.path),
                     branch: branch.map(SharedString::from),
                     missing: probe.is_some_and(|probe| probe.missing),
+                    hidden: self.record.hidden_tabs.contains(&repo.path),
                 }
             })
             .collect();
@@ -350,8 +365,39 @@ impl ProjectSession {
         let switch: SwitchFn = Rc::new(move |path, window, cx| {
             ProjectSession::request_switch(&switch_weak, path, window, cx);
         });
-        let toggle_collapsed: CallbackFn = Rc::new(move |_, cx| {
-            weak.update(cx, |session, cx| session.toggle_collapsed(cx))
+        let toggle_collapsed: CallbackFn = Rc::new({
+            let weak = weak.clone();
+            move |_, cx| {
+                weak.update(cx, |session, cx| session.toggle_collapsed(cx))
+                    .ok();
+            }
+        });
+        let hide_weak = weak.clone();
+        let hide_tab: SwitchFn = Rc::new(move |path, window, cx| {
+            hide_weak
+                .update(cx, |session, cx| session.hide_tab(path, window, cx))
+                .ok();
+        });
+        let show_weak = weak.clone();
+        let show_tab: SwitchFn = Rc::new(move |path, window, cx| {
+            show_weak
+                .update(cx, |session, cx| session.show_tab(path, window, cx))
+                .ok();
+        });
+        let project_weak = weak.clone();
+        let project_menu: MenuFn = Rc::new(move |anchor, window, cx| {
+            project_weak
+                .update(cx, |session, cx| {
+                    session.open_project_menu(anchor, window, cx)
+                })
+                .ok();
+        });
+        let overflow_weak = weak;
+        let overflow_menu: MenuFn = Rc::new(move |anchor, window, cx| {
+            overflow_weak
+                .update(cx, |session, cx| {
+                    session.open_overflow_menu(anchor, window, cx)
+                })
                 .ok();
         });
         ProjectChrome {
@@ -365,11 +411,29 @@ impl ProjectSession {
             collapsed: self.panel_collapsed,
             switch,
             toggle_collapsed,
+            layout: self.layout,
+            tabs: self.tabs.clone(),
+            hide_tab,
+            show_tab,
+            project_menu,
+            overflow_menu,
         }
     }
 
     /// Hands every built view the current project snapshot.
     fn push_chrome(&mut self, cx: &mut Context<Self>) {
+        // The tab of the shown repository scrolls into view once the strip
+        // lays out.
+        if let Some(path) = self.current_path() {
+            let visible = self
+                .record
+                .repos
+                .iter()
+                .filter(|repo| !self.record.hidden_tabs.contains(&repo.path));
+            if let Some(index) = visible.into_iter().position(|repo| repo.path == path) {
+                self.tabs.scroll.scroll_to_item(index);
+            }
+        }
         let chrome = self.chrome(cx);
         let views: Vec<Entity<RepositoryView>> =
             self.views.iter().map(|live| live.view.clone()).collect();
@@ -396,7 +460,17 @@ impl ProjectSession {
             self.project_deleted(window, cx);
             return;
         };
+        // The layout setting and the hidden tabs change what is drawn, not
+        // which views exist: no view is rebuilt for them.
+        let layout = current_layout(cx);
+        let layout_changed = layout != self.layout;
+        self.layout = layout;
+        let tabs_changed = stored.hidden_tabs != self.record.hidden_tabs;
         if stored == self.record {
+            if layout_changed {
+                self.push_chrome(cx);
+                cx.notify();
+            }
             return;
         }
         let shown_changed = stored.name != self.record.name
@@ -417,6 +491,10 @@ impl ProjectSession {
             .collect();
         self.record = stored;
         if !shown_changed {
+            if layout_changed || tabs_changed {
+                self.push_chrome(cx);
+                cx.notify();
+            }
             return;
         }
         let active_removed = self
@@ -503,6 +581,96 @@ impl ProjectSession {
             self.begin_switch(target, window, cx);
         }
         cx.notify();
+    }
+
+    /// Hides the tab of `path` (the repository stays in the project). The
+    /// settings change redraws the strip; no view is rebuilt.
+    fn hide_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.record.id.clone();
+        let mut outcome = None;
+        crate::update_settings(cx, |settings| {
+            outcome = Some(projects::hide_tab(&mut settings.projects, &id, &path));
+        });
+        match outcome {
+            Some(HideTab::Hidden) => {
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!("projects.tabs.hidden_toast", name = repo_name(&path)),
+                    window,
+                    cx,
+                );
+            }
+            Some(HideTab::LastVisible) => {
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!("projects.tabs.last_visible"),
+                    window,
+                    cx,
+                );
+            }
+            Some(HideTab::Ignored) | None => {}
+        }
+    }
+
+    /// Shows the tab of `path` again and opens the repository.
+    fn show_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.record.id.clone();
+        let shown = path.clone();
+        crate::update_settings(cx, |settings| {
+            projects::show_tab(&mut settings.projects, &id, &shown);
+        });
+        Self::request_switch(&cx.weak_entity(), path, window, cx);
+    }
+
+    /// Ctrl+Tab (`forward`) / Ctrl+Shift+Tab: the next repository of the
+    /// project. The tab strip skips hidden tabs; the panel lists everything.
+    pub(crate) fn cycle(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.current_path() else {
+            return;
+        };
+        let hidden: &[PathBuf] = match self.layout {
+            ProjectLayout::Tabs => &self.record.hidden_tabs,
+            ProjectLayout::Panel => &[],
+        };
+        let Some(next) = projects::next_repo(&self.record.repos, hidden, current, forward) else {
+            return;
+        };
+        if next != current {
+            Self::request_switch(&cx.weak_entity(), next, window, cx);
+        }
+    }
+
+    /// The chip's menu of the tab strip.
+    fn open_project_menu(
+        &mut self,
+        anchor: Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chrome = self.chrome(cx);
+        let branch = self.current_branch(cx);
+        let entries = project_panel::chip_entries(&chrome, branch, &self.workspace);
+        menu::open_dropdown(anchor, entries, window, cx);
+    }
+
+    /// The overflow button's list of all repositories.
+    fn open_overflow_menu(
+        &mut self,
+        anchor: Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chrome = self.chrome(cx);
+        let branch = self.current_branch(cx);
+        let entries = project_panel::overflow_entries(&chrome, branch);
+        menu::open_dropdown(anchor, entries, window, cx);
+    }
+
+    /// The shown repository's branch, when its view knows it.
+    fn current_branch(&self, cx: &App) -> Option<SharedString> {
+        self.active_view()
+            .and_then(|view| view.read(cx).current_branch(cx))
+            .map(SharedString::from)
     }
 
     /// Opens the repository dropdown: the shown view's own, or the session's
@@ -641,6 +809,8 @@ impl ProjectSession {
                 .update(cx, |session, cx| session.remove_missing(window, cx))
                 .ok();
         });
+        let tabs_layout = chrome.layout == ProjectLayout::Tabs;
+        let strip = tabs_layout.then(|| project_panel::tabs_strip(&chrome, cx.entity_id(), colors));
         let sidebar = div()
             .w(px(crate::settings::SIDEBAR_WIDTH_DEFAULT))
             .flex_none()
@@ -682,13 +852,14 @@ impl ProjectSession {
                 column.child(title_strip(strip_title(&chrome.name, &name), cx))
             })
             .child(bar)
+            .children(strip)
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .child(sidebar)
+                    .when(!tabs_layout, |body| body.child(sidebar))
                     .child(main),
             )
             .child(status)
@@ -1266,5 +1437,271 @@ mod tests {
         win.cx.run_until_parked();
         win.cx.run_until_parked();
         assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+    }
+
+    /// Sets the layout setting.
+    fn set_layout(win: &mut Window, layout: ProjectLayout) {
+        win.cx.update(|_, cx| {
+            crate::update_settings(cx, |settings| settings.project_layout = layout)
+        });
+        win.cx.run_until_parked();
+        win.cx.run_until_parked();
+    }
+
+    /// Hides the tab of `path` through the settings, as the strip does.
+    fn hide(win: &mut Window, path: &Path) -> projects::HideTab {
+        let (id, path) = (win.id.clone(), path.to_path_buf());
+        let mut outcome = None;
+        win.cx.update(|_, cx| {
+            crate::update_settings(cx, |settings| {
+                outcome = Some(projects::hide_tab(&mut settings.projects, &id, &path));
+            })
+        });
+        win.cx.run_until_parked();
+        win.cx.run_until_parked();
+        outcome.expect("the settings closure ran")
+    }
+
+    fn dispatch_cycle(win: &mut Window, forward: bool) {
+        win.cx.update(|window, cx| {
+            if forward {
+                window.dispatch_action(Box::new(crate::workspace::NextProjectRepo), cx)
+            } else {
+                window.dispatch_action(Box::new(crate::workspace::PrevProjectRepo), cx)
+            }
+        });
+        win.cx.run_until_parked();
+        win.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_layout_setting_switches_the_panel_and_the_strip_live(cx: &mut TestAppContext) {
+        let (a, b) = (repo("lay-a"), repo("lay-b"));
+        let mut win = open(&[&a, &b], cx);
+        assert!(win.cx.debug_bounds("project-panel").is_some());
+        assert!(win.cx.debug_bounds("project-tabs").is_none());
+        let before = win.active().expect("A is shown").entity_id();
+
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert!(win.cx.debug_bounds("project-panel").is_none());
+        assert!(win.cx.debug_bounds("project-tabs").is_some());
+        assert!(win.cx.debug_bounds("project-tab-0").is_some());
+        assert!(win.cx.debug_bounds("project-tab-1").is_some());
+        assert_eq!(
+            win.active().expect("A is still shown").entity_id(),
+            before,
+            "a layout change must not rebuild the view"
+        );
+
+        set_layout(&mut win, ProjectLayout::Panel);
+        assert!(win.cx.debug_bounds("project-panel").is_some());
+        assert!(win.cx.debug_bounds("project-tabs").is_none());
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_tab_switches_and_the_close_button_hides_it(cx: &mut TestAppContext) {
+        let (a, b) = (repo("tab-a"), repo("tab-b"));
+        let mut win = open(&[&a, &b], cx);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        let second = win.cx.debug_bounds("project-tab-1").expect("tab B");
+        win.cx
+            .simulate_click(second.center(), gpui::Modifiers::default());
+        win.cx.run_until_parked();
+        win.cx.run_until_parked();
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+
+        // The active tab shows its close button: hiding A leaves B alone.
+        let first = win.cx.debug_bounds("project-tab-0").expect("tab A");
+        win.cx
+            .simulate_mouse_move(first.center(), None, gpui::Modifiers::default());
+        let close = win
+            .cx
+            .debug_bounds("project-tab-close-0")
+            .expect("A's close button");
+        win.cx
+            .simulate_click(close.center(), gpui::Modifiers::default());
+        win.cx.run_until_parked();
+        win.cx.run_until_parked();
+        assert!(win.cx.debug_bounds("project-tab-1").is_none());
+        assert!(win.cx.debug_bounds("project-tab-0").is_some());
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+        assert!(win.cx.debug_bounds("project-tabs-overflow").is_some());
+        let hidden = win.cx.update(|_, cx| {
+            crate::welcome_projects::with_projects(cx, |projects| projects[0].hidden_tabs.clone())
+        });
+        assert_eq!(hidden, vec![a.path().to_path_buf()]);
+    }
+
+    #[gpui::test]
+    fn a_middle_click_hides_a_tab(cx: &mut TestAppContext) {
+        let (a, b) = (repo("mid-a"), repo("mid-b"));
+        let mut win = open(&[&a, &b], cx);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        let second = win.cx.debug_bounds("project-tab-1").expect("tab B");
+        let position = second.center();
+        win.cx
+            .simulate_mouse_move(position, None, gpui::Modifiers::default());
+        win.cx.simulate_mouse_down(
+            position,
+            gpui::MouseButton::Middle,
+            gpui::Modifiers::default(),
+        );
+        win.cx.simulate_mouse_up(
+            position,
+            gpui::MouseButton::Middle,
+            gpui::Modifiers::default(),
+        );
+        win.cx.run_until_parked();
+        win.cx.run_until_parked();
+        assert!(
+            win.cx.debug_bounds("project-tab-1").is_none(),
+            "the middle click did not hide the tab"
+        );
+        assert_eq!(win.active_path(), Some(a.path().to_path_buf()));
+    }
+
+    #[gpui::test]
+    fn hiding_the_last_visible_tab_is_refused(cx: &mut TestAppContext) {
+        let (a, b) = (repo("last-a"), repo("last-b"));
+        let mut win = open(&[&a, &b], cx);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert_eq!(hide(&mut win, a.path()), projects::HideTab::Hidden);
+        assert_eq!(hide(&mut win, b.path()), projects::HideTab::LastVisible);
+        assert!(win.cx.debug_bounds("project-tab-0").is_some());
+        assert!(win.cx.debug_bounds("project-tab-1").is_none());
+    }
+
+    #[gpui::test]
+    fn ctrl_tab_cycles_the_visible_repositories(cx: &mut TestAppContext) {
+        let (a, b, c) = (repo("cyc-a"), repo("cyc-b"), repo("cyc-c"));
+        let mut win = open(&[&a, &b, &c], cx);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert_eq!(hide(&mut win, b.path()), projects::HideTab::Hidden);
+
+        dispatch_cycle(&mut win, true);
+        assert_eq!(win.active_path(), Some(c.path().to_path_buf()));
+        dispatch_cycle(&mut win, true);
+        assert_eq!(win.active_path(), Some(a.path().to_path_buf()));
+        dispatch_cycle(&mut win, false);
+        assert_eq!(win.active_path(), Some(c.path().to_path_buf()));
+    }
+
+    #[gpui::test]
+    fn the_panel_layout_cycles_every_repository(cx: &mut TestAppContext) {
+        let (a, b, c) = (repo("cycp-a"), repo("cycp-b"), repo("cycp-c"));
+        let mut win = open(&[&a, &b, &c], cx);
+        assert_eq!(hide(&mut win, b.path()), projects::HideTab::Hidden);
+        dispatch_cycle(&mut win, true);
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+        dispatch_cycle(&mut win, false);
+        dispatch_cycle(&mut win, false);
+        assert_eq!(win.active_path(), Some(c.path().to_path_buf()));
+    }
+
+    #[gpui::test]
+    fn cycling_outside_a_project_does_nothing(cx: &mut TestAppContext) {
+        let a = repo("cyc-none");
+        cx.update(ui::init).expect("ui::init");
+        let (mut cx, workspace) = test_support::open_workspace(test_support::git(), cx);
+        let path = a.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(path, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::workspace::NextProjectRepo), cx)
+        });
+        cx.run_until_parked();
+        assert!(workspace.read_with(&cx, |w, _| w.repository_for_test().is_some()));
+    }
+
+    #[gpui::test]
+    fn hiding_a_tab_keeps_the_views_and_the_active_repository(cx: &mut TestAppContext) {
+        let (a, b) = (repo("keepv-a"), repo("keepv-b"));
+        let mut win = open(&[&a, &b], cx);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        win.switch(b.path());
+        let view_a = win.view(a.path()).expect("A is parked");
+        let view_b = win.view(b.path()).expect("B is shown");
+
+        // The shown repository's own tab goes: it stays shown.
+        assert_eq!(hide(&mut win, b.path()), projects::HideTab::Hidden);
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+        assert_eq!(
+            win.view(a.path()).map(|view| view.entity_id()),
+            Some(view_a.entity_id())
+        );
+        assert_eq!(
+            win.view(b.path()).map(|view| view.entity_id()),
+            Some(view_b.entity_id())
+        );
+        assert_eq!(
+            win.active().map(|view| view.entity_id()),
+            Some(view_b.entity_id())
+        );
+        assert!(win.cx.debug_bounds("project-tab-1").is_none());
+    }
+
+    #[gpui::test]
+    fn the_missing_state_follows_the_layout(cx: &mut TestAppContext) {
+        let b = repo("misl-b");
+        let missing = std::env::temp_dir().join(format!("gitwarp-misl-{}", std::process::id()));
+        let mut win = open_paths(&[missing, b.path().to_path_buf()], cx);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.shows_missing_for_test()));
+        assert!(win.cx.debug_bounds("project-panel").is_some());
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert!(win.cx.debug_bounds("project-panel").is_none());
+        assert!(win.cx.debug_bounds("project-tabs").is_some());
+        assert!(win.cx.debug_bounds("project-remove-missing").is_some());
+        set_layout(&mut win, ProjectLayout::Panel);
+        assert!(win.cx.debug_bounds("project-panel").is_some());
+    }
+
+    #[gpui::test]
+    fn the_appearance_page_stores_the_layout(cx: &mut TestAppContext) {
+        let (a, b) = (repo("app-a"), repo("app-b"));
+        let mut win = open(&[&a, &b], cx);
+        win.cx.update(|window, cx| {
+            win.workspace.update(cx, |workspace, cx| {
+                workspace.open_settings_at(crate::settings_ui::Page::Appearance, window, cx)
+            })
+        });
+        win.cx.run_until_parked();
+        assert!(
+            win.cx
+                .debug_bounds("settings-project-layout-segment-1")
+                .is_some(),
+            "the Repository switcher row has a Tabs segment"
+        );
+        assert!(win
+            .cx
+            .debug_bounds("settings-project-layout-segment-0")
+            .is_some());
+        // The group sits below the fold of the test window: scroll the page.
+        win.cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(gpui::px(600.), gpui::px(300.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-400.))),
+            ..Default::default()
+        });
+        win.cx.run_until_parked();
+        let tabs = win
+            .cx
+            .debug_bounds("settings-project-layout-segment-1")
+            .expect("the Tabs segment is still laid out");
+        assert!(
+            tabs.bottom() < gpui::px(620.),
+            "scrolled into view: {tabs:?}"
+        );
+        win.cx
+            .simulate_click(tabs.center(), gpui::Modifiers::default());
+        win.cx.run_until_parked();
+        let stored = win
+            .cx
+            .update(|_, cx| cx.global::<crate::AppSettings>().settings.project_layout);
+        assert_eq!(stored, ProjectLayout::Tabs);
     }
 }

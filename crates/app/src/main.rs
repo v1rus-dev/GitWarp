@@ -458,6 +458,11 @@ fn main() {
                 ui::actions::key_binding(cx, "secondary-w", workspace::CloseWindow, None),
                 ui::actions::key_binding(cx, "secondary-shift-w", workspace::CloseRepository, None),
                 ui::actions::key_binding(cx, "f5", repo_view::Refresh, None),
+                // Fixed keys of a project window (not on the Keybindings page).
+                KeyBinding::new("ctrl-tab", workspace::NextProjectRepo, None),
+                KeyBinding::new("ctrl-pagedown", workspace::NextProjectRepo, None),
+                KeyBinding::new("ctrl-shift-tab", workspace::PrevProjectRepo, None),
+                KeyBinding::new("ctrl-pageup", workspace::PrevProjectRepo, None),
             ];
             cx.bind_keys(shortcuts);
             cx.on_action(|_: &Quit, cx| cx.quit());

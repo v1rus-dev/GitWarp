@@ -13,16 +13,17 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, px, App, Bounds, ClickEvent, ElementId, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
-    Styled, WeakEntity, Window,
+    canvas, div, px, App, Bounds, ClickEvent, ElementId, EntityId, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
 use ui::menu::MenuHeader;
-use ui::metrics::{FONT_MONO, FS_BASE, FS_SM, FS_XS, R_SM};
+use ui::metrics::{FONT_MONO, FS_BASE, FS_SM, FS_XS, R_SM, R_XS};
 use ui::theme::ThemeColors;
 use ui::{Button, EmptyState, Icon, IconName, MenuEntry, MenuItem, Tooltip};
 
+use crate::projects::ProjectLayout;
 use crate::repo_view::TOOL_H;
 use crate::workspace::Workspace;
 
@@ -36,6 +37,29 @@ pub(crate) type SwitchFn = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 /// A parameterless callback into the session.
 pub(crate) type CallbackFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Opens a menu under the given bounds (the chip or the overflow button).
+pub(crate) type MenuFn = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
+
+/// The height of the tab strip and of its tabs.
+const STRIP_H: f32 = 30.;
+/// The overflow button and the gap before it: the width the tab row loses
+/// when the button appears.
+const OVERFLOW_BTN_W: f32 = 24.;
+/// A tab's name never gets wider than this.
+const TAB_NAME_MAX: f32 = 220.;
+
+/// What the tab strip keeps between frames. Built once by the session and
+/// shared by every snapshot, so scrolling and measuring survive re-renders.
+#[derive(Clone, Default)]
+pub(crate) struct TabsState {
+    /// The tab row's scroll position; its children are the visible tabs.
+    pub scroll: ScrollHandle,
+    /// The tabs are wider than the row (measured while painting).
+    pub overflow: Rc<Cell<bool>>,
+    pub chip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub overflow_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
 /// One repository of the project, as the panel and the dropdown list it.
 #[derive(Clone)]
 pub(crate) struct PanelRow {
@@ -45,6 +69,8 @@ pub(crate) struct PanelRow {
     pub branch: Option<SharedString>,
     /// The folder is gone.
     pub missing: bool,
+    /// The tab strip does not show a tab for it.
+    pub hidden: bool,
 }
 
 /// The snapshot of the project a repository view draws.
@@ -60,6 +86,17 @@ pub(crate) struct ProjectChrome {
     pub collapsed: bool,
     pub switch: SwitchFn,
     pub toggle_collapsed: CallbackFn,
+    /// Where the repositories are shown: the sidebar panel or the tab strip.
+    pub layout: ProjectLayout,
+    pub tabs: TabsState,
+    /// Hides a repository's tab.
+    pub hide_tab: SwitchFn,
+    /// Shows a hidden repository's tab again and opens the repository.
+    pub show_tab: SwitchFn,
+    /// Opens the strip's project menu (the chip).
+    pub project_menu: MenuFn,
+    /// Opens the strip's list of all repositories.
+    pub overflow_menu: MenuFn,
 }
 
 /// The window title of a project window.
@@ -300,6 +337,401 @@ fn repo_row(
                 .gap(px(6.))
                 .ml_auto(),
         )
+}
+
+/// The tab strip under the titlebar: the project chip, then one tab per
+/// repository that is not hidden (the row scrolls sideways when they do not
+/// fit), the overflow list when needed, and the shortcut hint.
+///
+/// `owner` is the view that draws the strip: it is asked to redraw when the
+/// measured overflow changes.
+pub(crate) fn tabs_strip(
+    chrome: &ProjectChrome,
+    owner: EntityId,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    let state = chrome.tabs.clone();
+    let any_hidden = chrome.rows.iter().any(|row| row.hidden);
+    let show_overflow = state.overflow.get() || any_hidden;
+
+    let chip = {
+        let menu = chrome.project_menu.clone();
+        let bounds = state.chip_bounds.clone();
+        let read = state.chip_bounds.clone();
+        div()
+            .id("project-chip")
+            .debug_selector(|| "project-chip".to_owned())
+            .relative()
+            .h(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .pr(px(6.))
+            .border_1()
+            .border_color(colors.border_strong)
+            .rounded(R_SM)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors.text)
+            .cursor_pointer()
+            .hover(move |style| style.bg(colors.hover))
+            .tooltip(Tooltip::text(ui::t!("projects.tabs.menu_tip")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                if let Some(anchor) = read.get() {
+                    menu(anchor, window, cx);
+                }
+            })
+            .child(Icon::new(IconName::Box).size(px(14.)).color(colors.muted))
+            .child(div().max_w(px(180.)).truncate().child(chrome.name.clone()))
+            .child(Icon::new(IconName::ChevD).size(px(12.)).color(colors.muted))
+            .child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |_, painted, _, _| bounds.set(Some(painted)),
+                )
+                .absolute()
+                .inset_0(),
+            )
+    };
+    let separator = div()
+        .w(px(1.))
+        .h(px(16.))
+        .flex_none()
+        .mx(px(2.))
+        .bg(colors.border);
+
+    let visible: Vec<&PanelRow> = chrome.rows.iter().filter(|row| !row.hidden).collect();
+    let tabs = visible
+        .iter()
+        .enumerate()
+        .map(|(index, row)| tab(index, row, row.path == chrome.current, chrome, colors));
+    let row = div()
+        .id("project-tab-row")
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_stretch()
+        .overflow_x_scroll()
+        .track_scroll(&state.scroll)
+        .children(tabs);
+
+    let overflow = show_overflow.then(|| {
+        let menu = chrome.overflow_menu.clone();
+        let bounds = state.overflow_bounds.clone();
+        let read = state.overflow_bounds.clone();
+        div()
+            .id("project-tabs-overflow")
+            .debug_selector(|| "project-tabs-overflow".to_owned())
+            .relative()
+            .w(px(22.))
+            .h(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(R_SM)
+            .cursor_pointer()
+            .hover(move |style| style.bg(colors.hover))
+            .tooltip(Tooltip::text(ui::t!("projects.tabs.overflow_tip")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                if let Some(anchor) = read.get() {
+                    menu(anchor, window, cx);
+                }
+            })
+            .child(Icon::new(IconName::ChevD).size(px(12.)).color(colors.muted))
+            .child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |_, painted, _, _| bounds.set(Some(painted)),
+                )
+                .absolute()
+                .inset_0(),
+            )
+    });
+
+    let hint = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .overflow_hidden()
+        .text_size(FS_XS)
+        .text_color(colors.muted)
+        .child(
+            div()
+                .flex_none()
+                .h(px(16.))
+                .px(px(5.))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(colors.border_strong)
+                .rounded(R_XS)
+                .font_family(FONT_MONO)
+                .child(ui::t!("projects.tabs.hint_keys")),
+        )
+        .child(div().truncate().child(ui::t!("projects.tabs.hint")));
+
+    // The overflow is measured as painted: the width of all tabs against the
+    // row, counting the button's own width when it is shown (otherwise the
+    // button would appear and disappear by turns near the limit).
+    let last_index = visible.len().saturating_sub(1);
+    let measure = {
+        let scroll = state.scroll.clone();
+        let flag = state.overflow.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, _, cx| {
+                let (Some(first), Some(last)) = (
+                    scroll.bounds_for_item(0),
+                    scroll.bounds_for_item(last_index),
+                ) else {
+                    return;
+                };
+                let content = last.right() - first.left();
+                let viewport = scroll.bounds().size.width;
+                let shown = flag.get() || any_hidden;
+                let button = if shown { px(OVERFLOW_BTN_W) } else { px(0.) };
+                let over = content > viewport + button;
+                if flag.replace(over) != over {
+                    cx.notify(owner);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    };
+
+    div()
+        .id("project-tabs")
+        .debug_selector(|| "project-tabs".to_owned())
+        .relative()
+        .w_full()
+        .h(px(STRIP_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .px(px(6.))
+        .bg(colors.surface)
+        .border_b_1()
+        .border_color(colors.border)
+        .text_size(FS_BASE)
+        .child(chip)
+        .child(separator)
+        .child(row)
+        .children(overflow)
+        .child(div().flex_1())
+        .child(hint)
+        .child(measure)
+}
+
+/// One tab: icon, name, the (empty) tail the status glyphs will fill, and the
+/// hide button. Middle-click hides it too.
+fn tab(
+    index: usize,
+    row: &PanelRow,
+    active: bool,
+    chrome: &ProjectChrome,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    let group = SharedString::from(format!("project-tab-{index}"));
+    let tooltip = if row.missing {
+        format!(
+            "{}\n{}",
+            row.path.display(),
+            ui::t!("projects.panel.missing_tip")
+        )
+    } else {
+        row.path.display().to_string()
+    };
+    let icon_color = if row.missing {
+        colors.warning
+    } else if active {
+        colors.accent
+    } else {
+        colors.muted
+    };
+    let switch = chrome.switch.clone();
+    let hide_middle = chrome.hide_tab.clone();
+    let hide_button = chrome.hide_tab.clone();
+    let (switch_path, middle_path, button_path) =
+        (row.path.clone(), row.path.clone(), row.path.clone());
+
+    let close = div()
+        .id(ElementId::NamedInteger(
+            "project-tab-close".into(),
+            index as u64,
+        ))
+        .debug_selector(move || format!("project-tab-close-{index}"))
+        .w(px(16.))
+        .h(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(R_XS)
+        .cursor_pointer()
+        .text_color(colors.muted)
+        .when(!active, |close| {
+            close
+                .invisible()
+                .group_hover(group.clone(), |style| style.visible())
+        })
+        .hover(move |style| style.bg(colors.active).text_color(colors.text))
+        .tooltip(Tooltip::text(ui::t!("projects.tabs.hide_tip")))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            hide_button(button_path.clone(), window, cx);
+        })
+        .child(Icon::new(IconName::X).size(px(10.)).color(colors.muted));
+
+    div()
+        .id(ElementId::NamedInteger("project-tab".into(), index as u64))
+        .debug_selector(move || format!("project-tab-{index}"))
+        .group(group)
+        .relative()
+        .h(px(STRIP_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .border_r_1()
+        .when(index == 0, |tab| tab.border_l_1())
+        .border_color(colors.border)
+        .cursor_pointer()
+        .text_color(if active { colors.text } else { colors.muted })
+        .when(active, |tab| {
+            tab.bg(colors.bg).font_weight(FontWeight::BOLD).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .bg(colors.accent),
+            )
+        })
+        .when(!active, |tab| {
+            tab.hover(move |style| style.bg(colors.hover).text_color(colors.text))
+        })
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(move |_, window, cx| switch(switch_path.clone(), window, cx))
+        .on_aux_click(move |event, window, cx| {
+            if event.is_middle_click() {
+                hide_middle(middle_path.clone(), window, cx);
+            }
+        })
+        .child(
+            Icon::new(if row.missing {
+                IconName::Warn
+            } else {
+                IconName::Repo
+            })
+            .size(px(12.))
+            .color(icon_color),
+        )
+        .child(
+            div()
+                .max_w(px(TAB_NAME_MAX))
+                .truncate()
+                .child(row.name.clone()),
+        )
+        // The status glyphs (changes, ahead/behind) join here.
+        .child(
+            div()
+                .id(ElementId::NamedInteger(
+                    "project-tab-tail".into(),
+                    index as u64,
+                ))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.)),
+        )
+        .child(close)
+}
+
+/// The chip's menu: the project's repositories, then Close project.
+pub(crate) fn chip_entries(
+    chrome: &ProjectChrome,
+    current_branch: Option<SharedString>,
+    workspace: &WeakEntity<Workspace>,
+) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::Header(MenuHeader::new(chrome.name.clone()))];
+    entries.extend(repo_entries(chrome, current_branch, false));
+    entries.push(MenuEntry::Separator);
+    let workspace = workspace.clone();
+    entries.push(MenuEntry::Item(
+        MenuItem::new(ui::t!("projects.menu.close_project"))
+            .icon(IconName::X)
+            .shortcut(ui::kbd::platform_label("Ctrl+Shift+W"))
+            .action(move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| workspace.show_welcome(window, cx))
+                    .ok();
+            }),
+    ));
+    entries
+}
+
+/// The overflow button's menu: every repository of the project; a hidden one
+/// says so and is shown again (and opened) when picked.
+pub(crate) fn overflow_entries(
+    chrome: &ProjectChrome,
+    current_branch: Option<SharedString>,
+) -> Vec<MenuEntry> {
+    repo_entries(chrome, current_branch, true)
+}
+
+/// One menu item per repository. With `mark_hidden`, a hidden repository gets
+/// the Eye icon and "hidden · show in tabs" instead of its branch.
+fn repo_entries(
+    chrome: &ProjectChrome,
+    current_branch: Option<SharedString>,
+    mark_hidden: bool,
+) -> Vec<MenuEntry> {
+    chrome
+        .rows
+        .iter()
+        .map(|row| {
+            let current = row.path == chrome.current;
+            let branch = if current {
+                current_branch.clone().or_else(|| row.branch.clone())
+            } else {
+                row.branch.clone()
+            };
+            let switch = if mark_hidden && row.hidden {
+                chrome.show_tab.clone()
+            } else {
+                chrome.switch.clone()
+            };
+            let path = row.path.clone();
+            let mut item = MenuItem::new(row.name.clone())
+                .icon(if current {
+                    IconName::Check
+                } else if mark_hidden && row.hidden {
+                    IconName::Eye
+                } else if row.missing {
+                    IconName::Warn
+                } else {
+                    IconName::Repo
+                })
+                .action(move |window, cx| switch(path.clone(), window, cx));
+            if mark_hidden && row.hidden {
+                item = item.hint(ui::t!("projects.tabs.hidden_hint"));
+            } else if let Some(branch) = branch.filter(|_| !row.missing) {
+                item = item.hint(branch);
+            }
+            MenuEntry::Item(item)
+        })
+        .collect()
 }
 
 /// The titlebar's repository button of a project window: Box icon, the

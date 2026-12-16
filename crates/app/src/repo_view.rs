@@ -51,6 +51,7 @@ use crate::palette::{self, Command};
 use crate::pr_logic::{self, PrTarget};
 use crate::pr_panel::{PrEvent, PrModel, PrPanel};
 use crate::project_panel::{self, ProjectChrome};
+use crate::projects::ProjectLayout;
 use crate::ref_dialog::{self, RefDialog, RefDialogContext, RefDialogKind, RemoteEdit};
 use crate::ref_ops::{CommitCard, RefAction};
 use crate::remote_accounts::{self, AccountAction, RemoteResolution};
@@ -5642,14 +5643,18 @@ impl RepositoryView {
         let worktrees_mode = self.view == ViewMode::Worktrees;
         let panel = worktrees_mode.then(|| self.worktree_panel(cx));
         // A project window starts the sidebar with its repositories.
-        let project_panel = self.project.as_ref().map(|chrome| {
-            project_panel::panel(
-                chrome,
-                self.current_branch(cx).map(SharedString::from),
-                cx.theme().row_height,
-                colors,
-            )
-        });
+        let project_panel = self
+            .project
+            .as_ref()
+            .filter(|chrome| chrome.layout == ProjectLayout::Panel)
+            .map(|chrome| {
+                project_panel::panel(
+                    chrome,
+                    self.current_branch(cx).map(SharedString::from),
+                    cx.theme().row_height,
+                    colors,
+                )
+            });
         // The Repository / PRs tabs exist while a remote can take requests;
         // the PRs tab replaces the filter and the tree.
         self.sync_pr_targets(cx);
@@ -7790,6 +7795,13 @@ impl Render for RepositoryView {
         let panel = details_open
             .then(|| self.render_details(details_width, width - sidebar_width - 5., cx));
         let status = self.render_status_bar(cx);
+        // A project in the Tabs layout has its repositories under the toolbar
+        // instead of the sidebar panel.
+        let tab_strip = self
+            .project
+            .as_ref()
+            .filter(|chrome| chrome.layout == ProjectLayout::Tabs)
+            .map(|chrome| project_panel::tabs_strip(chrome, cx.entity_id(), colors));
 
         // The strip is off with the Settings switch; its day filter would
         // otherwise leave History narrowed with no visible reason.
@@ -7899,6 +7911,7 @@ impl Render for RepositoryView {
                 column.child(title_strip(title, cx))
             })
             .child(toolbar)
+            .children(tab_strip)
             .child(body)
             .child(status)
     }

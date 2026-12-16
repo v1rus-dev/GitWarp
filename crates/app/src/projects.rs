@@ -268,6 +268,81 @@ pub fn remove_repo(
     Ok(())
 }
 
+/// What hiding a tab did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideTab {
+    Hidden,
+    /// The strip keeps at least one tab: nothing changed.
+    LastVisible,
+    /// Not a repository of the project (or the project is unknown), or already
+    /// hidden: nothing changed.
+    Ignored,
+}
+
+/// Hides the tab of `repo` in the project `id`; the repository stays in the
+/// project. The last visible tab is never hidden.
+pub fn hide_tab(projects: &mut [ProjectRecord], id: &str, repo: &Path) -> HideTab {
+    let Some(project) = projects.iter_mut().find(|project| project.id == id) else {
+        return HideTab::Ignored;
+    };
+    if !project.repos.iter().any(|r| r.path == repo)
+        || project.hidden_tabs.iter().any(|p| p == repo)
+    {
+        return HideTab::Ignored;
+    }
+    let visible = project
+        .repos
+        .iter()
+        .filter(|r| !project.hidden_tabs.contains(&r.path))
+        .count();
+    if visible < 2 {
+        return HideTab::LastVisible;
+    }
+    project.hidden_tabs.push(repo.to_path_buf());
+    HideTab::Hidden
+}
+
+/// Shows the tab of `repo` again. Returns whether it was hidden.
+pub fn show_tab(projects: &mut [ProjectRecord], id: &str, repo: &Path) -> bool {
+    let Some(project) = projects.iter_mut().find(|project| project.id == id) else {
+        return false;
+    };
+    let before = project.hidden_tabs.len();
+    project.hidden_tabs.retain(|path| path != repo);
+    project.hidden_tabs.len() != before
+}
+
+/// The repository Ctrl+Tab (`forward`) or Ctrl+Shift+Tab goes to from
+/// `current`: the next one in the project's order that is not in `hidden`,
+/// wrapping around. A `current` that is hidden (or not listed) still gives a
+/// starting point. A lone repository gives itself; no repositories, `None`.
+pub fn next_repo(
+    repos: &[ProjectRepo],
+    hidden: &[PathBuf],
+    current: &Path,
+    forward: bool,
+) -> Option<PathBuf> {
+    let count = repos.len();
+    let start = repos.iter().position(|repo| repo.path == current);
+    for step in 1..=count {
+        let index = match (start, forward) {
+            (Some(start), true) => (start + step) % count,
+            (Some(start), false) => (start + count - step % count) % count,
+            (None, true) => step - 1,
+            (None, false) => count - step,
+        };
+        let path = &repos[index].path;
+        if !hidden.contains(path) {
+            return Some(path.clone());
+        }
+    }
+    // Everything is hidden: stay.
+    repos
+        .iter()
+        .find(|r| r.path == current)
+        .map(|r| r.path.clone())
+}
+
 /// The project that was made from exactly this scanned `folder`.
 pub fn project_for_folder<'a>(
     projects: &'a [ProjectRecord],
@@ -708,5 +783,87 @@ mod tests {
             Err(RemoveRepoError::LastRepo)
         );
         assert_eq!(projects[0].repos.len(), 1);
+    }
+
+    fn repos(names: &[&str]) -> Vec<ProjectRepo> {
+        names
+            .iter()
+            .map(|name| ProjectRepo {
+                path: PathBuf::from(name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn next_repo_wraps_and_skips_hidden_tabs() {
+        let all = repos(&["/r/a", "/r/b", "/r/c"]);
+        let none: Vec<PathBuf> = Vec::new();
+        let next = |hidden: &[PathBuf], current: &str, forward: bool| {
+            next_repo(&all, hidden, Path::new(current), forward)
+        };
+        assert_eq!(next(&none, "/r/a", true), Some(PathBuf::from("/r/b")));
+        assert_eq!(next(&none, "/r/c", true), Some(PathBuf::from("/r/a")));
+        assert_eq!(next(&none, "/r/a", false), Some(PathBuf::from("/r/c")));
+        assert_eq!(next(&none, "/r/b", false), Some(PathBuf::from("/r/a")));
+        let hidden = paths(&["/r/b"]);
+        assert_eq!(next(&hidden, "/r/a", true), Some(PathBuf::from("/r/c")));
+        assert_eq!(next(&hidden, "/r/c", false), Some(PathBuf::from("/r/a")));
+        // The shown repository is hidden: the move starts from its place.
+        assert_eq!(next(&hidden, "/r/b", true), Some(PathBuf::from("/r/c")));
+        assert_eq!(next(&hidden, "/r/b", false), Some(PathBuf::from("/r/a")));
+        // A path that is not in the project starts at the edge.
+        assert_eq!(next(&none, "/r/zzz", true), Some(PathBuf::from("/r/a")));
+        assert_eq!(next(&none, "/r/zzz", false), Some(PathBuf::from("/r/c")));
+    }
+
+    #[test]
+    fn next_repo_of_a_lone_or_empty_project() {
+        let none: Vec<PathBuf> = Vec::new();
+        let one = repos(&["/r/a"]);
+        assert_eq!(
+            next_repo(&one, &none, Path::new("/r/a"), true),
+            Some(PathBuf::from("/r/a"))
+        );
+        assert_eq!(
+            next_repo(&one, &none, Path::new("/r/a"), false),
+            Some(PathBuf::from("/r/a"))
+        );
+        assert_eq!(next_repo(&[], &none, Path::new("/r/a"), true), None);
+    }
+
+    #[test]
+    fn hiding_a_tab_refuses_the_last_visible_one_and_show_restores_it() {
+        let mut projects = vec![project("p1", "web")];
+        projects[0].repos.push(ProjectRepo {
+            path: PathBuf::from("/r/b"),
+        });
+        let (a, b) = (Path::new("/r/a"), Path::new("/r/b"));
+        assert_eq!(hide_tab(&mut projects, "p1", a), HideTab::Hidden);
+        assert_eq!(projects[0].hidden_tabs, paths(&["/r/a"]));
+        assert_eq!(hide_tab(&mut projects, "p1", a), HideTab::Ignored);
+        assert_eq!(hide_tab(&mut projects, "p1", b), HideTab::LastVisible);
+        assert_eq!(projects[0].hidden_tabs, paths(&["/r/a"]));
+        assert!(show_tab(&mut projects, "p1", a));
+        assert!(projects[0].hidden_tabs.is_empty());
+        assert!(!show_tab(&mut projects, "p1", a));
+        assert_eq!(hide_tab(&mut projects, "p1", b), HideTab::Hidden);
+    }
+
+    #[test]
+    fn hiding_a_path_outside_the_project_does_nothing() {
+        let mut projects = vec![project("p1", "web")];
+        projects[0].repos.push(ProjectRepo {
+            path: PathBuf::from("/r/b"),
+        });
+        assert_eq!(
+            hide_tab(&mut projects, "p1", Path::new("/r/zzz")),
+            HideTab::Ignored
+        );
+        assert_eq!(
+            hide_tab(&mut projects, "nope", Path::new("/r/a")),
+            HideTab::Ignored
+        );
+        assert!(projects[0].hidden_tabs.is_empty());
+        assert!(!show_tab(&mut projects, "nope", Path::new("/r/a")));
     }
 }
