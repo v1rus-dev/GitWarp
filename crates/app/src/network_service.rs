@@ -83,6 +83,9 @@ pub struct CredentialPrompt {
     pub prompt: String,
     /// `Some(text)` to answer, `None` to cancel.
     pub reply: Sender<Option<String>>,
+    /// The repository of the job that asks, when the job names one (a bulk
+    /// operation over a project), so the dialog can say whom it is for.
+    pub repo: Option<String>,
 }
 
 impl CredentialPrompt {
@@ -108,15 +111,26 @@ pub struct HostKeyRequest {
     pub status: HostKeyStatus,
     /// `true` trusts (or replaces) the key; `false` aborts the operation.
     pub reply: Sender<bool>,
+    /// The repository of the job that asks, when the job names one.
+    pub repo: Option<String>,
 }
 
 /// A clone of the request channel, usable from a background worker.
 #[derive(Clone)]
 pub struct HostKeyAsker {
     tx: Sender<HostKeyRequest>,
+    repo: Option<String>,
 }
 
 impl HostKeyAsker {
+    /// The same asker, naming `repo` in the questions it sends.
+    pub fn for_repo(&self, repo: impl Into<String>) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            repo: Some(repo.into()),
+        }
+    }
+
     /// Asks the UI and waits. A missing or closed UI, or a cancelled
     /// operation, means "do not connect".
     pub fn ask(&self, target: SshTarget, status: HostKeyStatus, cancel: &CancelToken) -> bool {
@@ -127,6 +141,7 @@ impl HostKeyAsker {
                 target,
                 status,
                 reply,
+                repo: self.repo.clone(),
             })
             .is_err()
         {
@@ -149,7 +164,7 @@ impl HostKeyAsker {
     /// no UI): every question is answered "no".
     pub fn unavailable() -> Self {
         let (tx, _rx) = mpsc::channel();
-        Self { tx }
+        Self { tx, repo: None }
     }
 }
 
@@ -230,7 +245,11 @@ impl Drop for JobGuard {
     }
 }
 
-type Jobs = Arc<Mutex<HashMap<u128, Arc<JobAuth>>>>;
+/// A registered job: what it may answer and, for a job that names its
+/// repository, which one (shown in the prompts it raises).
+type RegisteredJob = (Arc<JobAuth>, Option<String>);
+
+type Jobs = Arc<Mutex<HashMap<u128, RegisteredJob>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
@@ -403,7 +422,23 @@ impl NetworkService {
     /// hold it until the job ended. Without accounts, or without the askpass
     /// listener, this is [`NetworkService::context`] and there is no guard.
     pub fn job_context(&self, auth: JobAuth) -> (NetworkContext, Option<JobGuard>) {
-        let Some(askpass) = self.askpass.as_ref().filter(|_| !auth.accounts.is_empty()) else {
+        self.job_context_for(auth, None)
+    }
+
+    /// [`Self::job_context`] for a job that names its repository: a prompt it
+    /// raises carries `repo`, so the dialog says whom it is for. Such a job is
+    /// registered even without accounts, because the prompt's origin is known
+    /// from the job id the askpass helper sends.
+    pub fn job_context_for(
+        &self,
+        auth: JobAuth,
+        repo: Option<String>,
+    ) -> (NetworkContext, Option<JobGuard>) {
+        let Some(askpass) = self
+            .askpass
+            .as_ref()
+            .filter(|_| !auth.accounts.is_empty() || repo.is_some())
+        else {
             return (self.context(auth.interactive), None);
         };
         let mut config: Vec<String> = auth
@@ -433,9 +468,10 @@ impl NetworkService {
             id,
             jobs: askpass.jobs.clone(),
         };
+        let registered = (Arc::new(auth), repo);
         match askpass.jobs.lock() {
-            Ok(mut jobs) => jobs.insert(id, Arc::new(auth)),
-            Err(poisoned) => poisoned.into_inner().insert(id, Arc::new(auth)),
+            Ok(mut jobs) => jobs.insert(id, registered),
+            Err(poisoned) => poisoned.into_inner().insert(id, registered),
         };
         (
             NetworkContext::with_env(env).with_git_config(config),
@@ -446,6 +482,7 @@ impl NetworkService {
     pub fn host_keys(&self) -> HostKeyAsker {
         HostKeyAsker {
             tx: self.host_key_tx.clone(),
+            repo: None,
         }
     }
 
@@ -595,16 +632,18 @@ fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: Sender<CredentialP
     }
     let prompt = String::from_utf8_lossy(&prompt).into_owned();
 
+    let mut repo = None;
     if let Some(id) = job {
         let registered = match jobs.lock() {
             Ok(jobs) => jobs.get(&id).cloned(),
             Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
         };
         // A job that already ended has nothing left to ask.
-        let Some(registered) = registered else {
+        let Some((registered, job_repo)) = registered else {
             let _ = writeln!(stream, "CANCEL");
             return;
         };
+        repo = job_repo;
         let auth = &registered;
         let answer = parse_prompt(&prompt).and_then(|parsed| account_answer(auth, &parsed));
         if let Some(answer) = answer {
@@ -622,7 +661,14 @@ fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: Sender<CredentialP
     }
 
     let (reply, answer) = mpsc::channel();
-    if tx.send(CredentialPrompt { prompt, reply }).is_err() {
+    if tx
+        .send(CredentialPrompt {
+            prompt,
+            reply,
+            repo,
+        })
+        .is_err()
+    {
         return;
     }
     match answer.recv_timeout(PROMPT_TIMEOUT) {
@@ -803,6 +849,7 @@ mod tests {
         let prompt = |text: &str| CredentialPrompt {
             prompt: text.to_owned(),
             reply: mpsc::channel().0,
+            repo: None,
         };
         assert!(prompt("Password for 'https://a@b': ").secret());
         assert_eq!(prompt("Password for 'https://a@b': ").label(), "Password");
@@ -856,6 +903,46 @@ mod tests {
         assert_eq!(prompt.prompt, "Password for 'https://mira@evil.test': ");
         prompt.reply.send(Some("typed".to_owned())).unwrap();
         assert_eq!(helper.join().unwrap().as_deref(), Some("typed"));
+    }
+
+    /// A bulk job names its repository: the prompt it raises carries the name,
+    /// also when the job has no account, and a plain job names none.
+    #[test]
+    fn a_prompt_names_the_repository_of_a_job_that_has_one() {
+        let service = NetworkService::start();
+        let (addr, token) = endpoint(&service);
+        let no_accounts = JobAuth {
+            interactive: true,
+            accounts: HashMap::new(),
+            store: None,
+        };
+        let (context, _guard) = service.job_context_for(no_accounts, Some("api".to_owned()));
+        let helper = ask(
+            addr,
+            &token,
+            Some(job_id(&context)),
+            "Password for 'https://mira@other.test': ",
+        );
+        let prompt = loop {
+            if let Some(prompt) = service.try_recv_credential() {
+                break prompt;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(prompt.repo.as_deref(), Some("api"));
+        prompt.reply.send(None).unwrap();
+        assert_eq!(helper.join().unwrap(), None);
+
+        let helper = ask(addr, &token, None, "Password for 'https://x.test': ");
+        let plain = loop {
+            if let Some(prompt) = service.try_recv_credential() {
+                break prompt;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(plain.repo, None);
+        plain.reply.send(None).unwrap();
+        helper.join().unwrap();
     }
 
     #[test]

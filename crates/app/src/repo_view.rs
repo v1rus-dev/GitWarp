@@ -578,6 +578,9 @@ pub struct RepositoryView {
     background_fetch_task: Option<Task<()>>,
     /// A background fetch is in flight; the next tick skips while it runs.
     background_fetch_running: bool,
+    /// The project's bulk Fetch / Pull / Push works on this repository: the
+    /// watcher holds its flushes, like for the view's own network job.
+    bulk_running: bool,
     /// What the repository looked like when the views were last known to be
     /// current; `None` until the first read. See [`Fingerprint`].
     fingerprint: Option<Fingerprint>,
@@ -1228,6 +1231,7 @@ impl RepositoryView {
             last_fetch: None,
             background_fetch_task: None,
             background_fetch_running: false,
+            bulk_running: false,
             fingerprint: None,
             fingerprint_generation: 0,
             baseline_in_flight: false,
@@ -1409,7 +1413,11 @@ impl RepositoryView {
             return;
         }
         self.active = true;
-        if self.ref_action_running || self.network.is_some() || self.background_fetch_running {
+        if self.ref_action_running
+            || self.network.is_some()
+            || self.background_fetch_running
+            || self.bulk_running
+        {
             // The running job re-baselines when it ends and then runs the check.
             self.check_wanted = true;
         } else {
@@ -1466,6 +1474,7 @@ impl RepositoryView {
         self.network.is_none()
             && !self.ref_action_running
             && !self.background_fetch_running
+            && !self.bulk_running
             && !self.changes.read(cx).is_busy()
             && self.ref_dialog.is_none()
             && self.merge_dialog.is_none()
@@ -1554,8 +1563,10 @@ impl RepositoryView {
     /// still being read the check waits for it, so the app's own change is not
     /// mistaken for an outside one.
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
-        let app_busy =
-            self.ref_action_running || self.network.is_some() || self.background_fetch_running;
+        let app_busy = self.ref_action_running
+            || self.network.is_some()
+            || self.background_fetch_running
+            || self.bulk_running;
         match check_start(app_busy, self.baseline_in_flight) {
             CheckStart::Skip => return,
             CheckStart::Defer => {
@@ -1755,7 +1766,28 @@ impl RepositoryView {
         self.ref_action_running
             || self.network.is_some()
             || self.background_fetch_running
+            || self.bulk_running
             || self.changes.read(cx).is_busy()
+    }
+
+    /// Whether something is changing the repository or talking to a remote
+    /// for it: a bulk run skips such a repository instead of starting a
+    /// second job in it.
+    pub(crate) fn network_busy(&self, cx: &App) -> bool {
+        self.operation_running(cx)
+    }
+
+    /// Marks the repository as being worked on by the project's bulk run (or
+    /// not any more, when the held watcher flush is retried).
+    pub(crate) fn set_bulk_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        if self.bulk_running == running {
+            return;
+        }
+        self.bulk_running = running;
+        if !running {
+            self.retry_watch_flush(cx);
+        }
+        cx.notify();
     }
 
     /// Applies the pending kinds. Held (kept pending) while an operation runs:
@@ -3725,6 +3757,7 @@ impl RepositoryView {
         if !self.active
             || !background_fetch_enabled(cx)
             || self.network.is_some()
+            || self.bulk_running
             || self.background_fetch_running
         {
             return;
@@ -3826,6 +3859,15 @@ impl RepositoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bulk_running {
+            toast::show(
+                ui::ToastKind::Warn,
+                ui::t!("projects.bulk.skip.busy"),
+                window,
+                cx,
+            );
+            return;
+        }
         if self.network.is_some() {
             if then_push {
                 toast::show(ui::ToastKind::Warn, ui::t!("sidebar.prs.busy"), window, cx);
@@ -3981,18 +4023,23 @@ impl RepositoryView {
             self.retry_watch_flush(cx);
             match result {
                 Ok(outcome) if !outcome.targets.is_empty() => {
+                    if outcome.targets.iter().all(|t| t.result.is_ok()) {
+                        self.report_network_ok(window, cx);
+                    }
                     self.show_push_result(&outcome, meta, window, cx);
                     if outcome.targets.iter().any(|t| t.result.is_ok()) {
                         self.reload_after_network(cx);
                     }
                 }
                 Ok(_) if matches!(run.job, Job::FetchPullRequest { .. }) => {
+                    self.report_network_ok(window, cx);
                     self.reload_after_network(cx);
                     if let Job::FetchPullRequest { branch, number, .. } = run.job {
                         self.checkout_pr_branch(branch.clone(), *number, window, cx);
                     }
                 }
                 Ok(outcome) => {
+                    self.report_network_ok(window, cx);
                     toast::show(
                         ui::ToastKind::Ok,
                         self.job_toast_text(run.job.done_message(&outcome)),
@@ -4012,6 +4059,14 @@ impl RepositoryView {
         }
         cx.notify();
         false
+    }
+
+    /// Tells the project that a network job of this repository succeeded (the
+    /// project clears the repository's failed glyph; asked for, not done).
+    fn report_network_ok(&self, window: &mut Window, cx: &mut App) {
+        if let Some(chrome) = &self.project {
+            (chrome.network_ok.clone())(self.root.clone(), window, cx);
+        }
     }
 
     /// The remotes `job` contacts and the accounts git may answer with.
@@ -4496,7 +4551,7 @@ impl RepositoryView {
         cx.notify();
     }
 
-    fn fetch_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn fetch_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_network_job(
             Job::Fetch(FetchOptions {
                 remote: None,
@@ -5446,7 +5501,7 @@ impl RepositoryView {
             stash_button = stash_button.counter(Counter::new(stash_count.to_string()));
         }
 
-        let busy = self.network.is_some();
+        let busy = self.network.is_some() || self.bulk_running;
         let fetch = {
             let view = cx.entity();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -6979,6 +7034,14 @@ impl RepositoryView {
                 Some(value) => ui::Progress::new("network-status-progress", value),
                 None => ui::Progress::new("network-status-progress", 0.).indeterminate(),
             });
+        }
+
+        if let Some((run, cancel)) = self
+            .project
+            .as_ref()
+            .and_then(|chrome| Some((chrome.bulk.active?, chrome.cancel_bulk.clone())))
+        {
+            bar = bar.child(crate::project_panel::bulk_progress(run, cancel, colors));
         }
 
         if let Some(chrome) = self

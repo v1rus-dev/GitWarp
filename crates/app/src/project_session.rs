@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, point, px, size, App, AppContext, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    IntoElement, ParentElement, Point, Render, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Task, WeakEntity, Window,
 };
 
@@ -32,12 +32,13 @@ use ui::metrics::{FONT_UI, FS_BASE, FS_SM, R_SM, STATUS};
 use ui::theme::ActiveTheme;
 use ui::{menu, toast, Button, Icon, IconName, ToastKind, Tooltip};
 
+use crate::project_bulk::{self, BulkKind, Finish, Prepared, ProjectBulk, RepoOutcome};
 use crate::project_overview::{
     OpenFileFn, OpenHistoryFn, OverviewData, OverviewRepo, ProjectOverview,
 };
 use crate::project_panel::{
-    self, project_window_title, strip_title, CallbackFn, MenuFn, OverviewFn, PanelRow,
-    ProjectChrome, SwitchFn, TabsState,
+    self, project_window_title, strip_title, BulkFn, CallbackFn, MenuFn, OverviewFn, PanelRow,
+    ProjectChrome, RepoActionFn, RepoMenuFn, SwitchFn, TabsState,
 };
 use crate::project_status::{ProjectStatus, RepoStatus};
 use crate::projects::{self, HideTab, ProjectLayout, ProjectRecord, RemoveRepoError};
@@ -140,6 +141,11 @@ pub(crate) struct ProjectSession {
     pending_open: Option<(PathBuf, OpenTarget)>,
     /// The debounced status reads, one per repository.
     refresh_tasks: HashMap<PathBuf, Task<()>>,
+    /// Fetch / Pull / Push over the repositories: the run and its results.
+    bulk: ProjectBulk,
+    /// Repositories whose last bulk run failed, with the job and the reason
+    /// (their panel glyph); gone with the session.
+    failures: HashMap<PathBuf, (BulkKind, String)>,
     _status: Subscription,
     _activation: Subscription,
     _settings: Subscription,
@@ -190,6 +196,8 @@ impl ProjectSession {
             overview_active: false,
             pending_open: None,
             refresh_tasks: HashMap::new(),
+            bulk: ProjectBulk::default(),
+            failures: HashMap::new(),
             _status: status_observer,
             _activation: activation,
             _settings: settings,
@@ -542,6 +550,7 @@ impl ProjectSession {
 
     /// What the views and the missing-folder state draw.
     fn chrome(&self, cx: &mut Context<Self>) -> ProjectChrome {
+        let bulk = self.bulk.view();
         let rows = self
             .record
             .repos
@@ -561,6 +570,11 @@ impl ProjectSession {
                         || matches!(status, Some(RepoStatus::Missing)),
                     hidden: self.record.hidden_tabs.contains(&repo.path),
                     summary: status.and_then(RepoStatus::summary),
+                    running: bulk.is_running(&repo.path),
+                    failed: self
+                        .failures
+                        .get(&repo.path)
+                        .map(|(kind, msg)| kind.last_failed(msg)),
                 }
             })
             .collect();
@@ -575,6 +589,15 @@ impl ProjectSession {
                 weak.update(cx, |session, cx| session.toggle_collapsed(cx))
                     .ok();
             }
+        });
+        let ok_weak = weak.clone();
+        let network_ok: SwitchFn = Rc::new(move |path, window, cx| {
+            let session = ok_weak.clone();
+            window.defer(cx, move |_, cx| {
+                session
+                    .update(cx, |session, cx| session.clear_failure(&path, cx))
+                    .ok();
+            });
         });
         let hide_weak = weak.clone();
         let hide_tab: SwitchFn = Rc::new(move |path, window, cx| {
@@ -600,7 +623,7 @@ impl ProjectSession {
         let set_overview: OverviewFn = Rc::new(move |active, window, cx| {
             ProjectSession::request_overview(&overview_weak, active, window, cx);
         });
-        let overflow_weak = weak;
+        let overflow_weak = weak.clone();
         let overflow_menu: MenuFn = Rc::new(move |anchor, window, cx| {
             overflow_weak
                 .update(cx, |session, cx| {
@@ -623,12 +646,39 @@ impl ProjectSession {
             tabs: self.tabs.clone(),
             hide_tab,
             show_tab,
+            network_ok,
             project_menu,
             overflow_menu,
             overview_active: self.overview_active,
             overview: self.overview.clone(),
             set_overview,
+            bulk,
+            run_bulk: self.run_bulk_fn(cx),
+            cancel_bulk: Rc::new({
+                let weak = weak.clone();
+                move |window, cx| ProjectSession::request_cancel_bulk(&weak, window, cx)
+            }),
+            repo_menu: self.repo_menu_fn(cx),
         }
+    }
+
+    /// Starts a bulk run (deferred: the Overview calls it from its own update).
+    fn run_bulk_fn(&self, cx: &mut Context<Self>) -> BulkFn {
+        let weak = cx.weak_entity();
+        Rc::new(move |kind, ids, window, cx| {
+            ProjectSession::request_bulk(&weak, kind, ids, window, cx);
+        })
+    }
+
+    /// Opens the Fetch / Pull / Push menu of a repository at the pointer.
+    fn repo_menu_fn(&self, cx: &mut Context<Self>) -> RepoMenuFn {
+        let weak = cx.weak_entity();
+        Rc::new(move |path, position, window, cx| {
+            weak.update(cx, |session, cx| {
+                session.open_repo_menu(path, position, window, cx)
+            })
+            .ok();
+        })
     }
 
     /// What the Overview lists, with the callbacks that act on the session.
@@ -638,8 +688,11 @@ impl ProjectSession {
         let open_history: OpenHistoryFn = Rc::new(move |path, window, cx| {
             ProjectSession::request_open(&history_weak, path, OpenTarget::History, window, cx);
         });
-        let open_file: OpenFileFn = Rc::new(move |path, file, window, cx| {
-            ProjectSession::request_open(&weak, path, OpenTarget::File(file), window, cx);
+        let open_file: OpenFileFn = Rc::new({
+            let weak = weak.clone();
+            move |path, file, window, cx| {
+                ProjectSession::request_open(&weak, path, OpenTarget::File(file), window, cx);
+            }
         });
         let home = crate::format::home_dir();
         let place = match projects::project_where(&self.record, home.as_deref()) {
@@ -662,6 +715,9 @@ impl ProjectSession {
                 .collect(),
             open_history,
             open_file,
+            bulk: self.bulk.view(),
+            run_bulk: self.run_bulk_fn(cx),
+            repo_menu: self.repo_menu_fn(cx),
         }
     }
 
@@ -897,6 +953,352 @@ impl ProjectSession {
         if next != current {
             Self::request_switch(&cx.weak_entity(), next, window, cx);
         }
+    }
+
+    /* ------------------------------ bulk operations ------------------------------ */
+
+    /// Asks to run `kind` over `ids` (`None`: every repository whose folder
+    /// exists). Deferred: the Overview asks from inside its own update.
+    fn request_bulk(
+        session: &WeakEntity<Self>,
+        kind: BulkKind,
+        ids: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let session = session.clone();
+        window.defer(cx, move |window, cx| {
+            session
+                .update(cx, |session, cx| session.start_bulk(kind, ids, window, cx))
+                .ok();
+        });
+    }
+
+    /// Asks to stop the run in progress (deferred, like the other requests).
+    fn request_cancel_bulk(session: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        let session = session.clone();
+        window.defer(cx, move |window, cx| {
+            session
+                .update(cx, |session, cx| session.cancel_bulk(window, cx))
+                .ok();
+        });
+    }
+
+    /// A context menu item on one repository (deferred).
+    fn request_repo_action(
+        session: &WeakEntity<Self>,
+        kind: BulkKind,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let session = session.clone();
+        window.defer(cx, move |window, cx| {
+            session
+                .update(cx, |session, cx| {
+                    session.repo_action(kind, path, window, cx)
+                })
+                .ok();
+        });
+    }
+
+    /// Whether the folder of `path` is gone, as far as is known.
+    fn repo_is_missing(&self, path: &Path, cx: &App) -> bool {
+        self.probes.get(path).is_some_and(|probe| probe.missing)
+            || matches!(self.status.read(cx).status(path), Some(RepoStatus::Missing))
+    }
+
+    /// The Fetch / Pull / Push menu of a repository. A missing folder has none
+    /// (the rest of the menu comes with the project actions).
+    fn open_repo_menu(
+        &mut self,
+        path: PathBuf,
+        position: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repo_is_missing(&path, cx) {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let run: RepoActionFn = Rc::new(move |kind, path, window, cx| {
+            ProjectSession::request_repo_action(&weak, kind, path, window, cx);
+        });
+        let entries = project_panel::repo_menu_entries(&path, self.bulk.is_busy(), run);
+        menu::open_context_menu(position, entries, window, cx);
+    }
+
+    /// Fetch, Pull or Push of one repository. The shown repository does it
+    /// through its own toolbar action (with the full prompts and results);
+    /// any other goes through a run of one.
+    fn repo_action(
+        &mut self,
+        kind: BulkKind,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = matches!(&self.active, Active::Repo(active) if *active == path);
+        if let (true, Some(view)) = (shown, self.active_view()) {
+            view.update(cx, |view, cx| match kind {
+                BulkKind::Fetch => view.fetch_remotes(window, cx),
+                BulkKind::Pull => view.pull_branch(window, cx),
+                BulkKind::Push => view.push_branch(window, cx),
+            });
+            return;
+        }
+        self.start_bulk(kind, Some(vec![path]), window, cx);
+    }
+
+    /// Starts a run over `ids` (`None`: every repository with a folder). Does
+    /// nothing while a run goes.
+    fn start_bulk(
+        &mut self,
+        kind: BulkKind,
+        ids: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bulk.is_busy() {
+            toast::show(
+                ToastKind::Warn,
+                ui::t!("projects.bulk.skip.busy"),
+                window,
+                cx,
+            );
+            return;
+        }
+        let git = match &self.git {
+            Ok(git) => git.clone(),
+            Err(error) => {
+                toast::show(ToastKind::Error, error.to_string(), window, cx);
+                return;
+            }
+        };
+        let ids: Vec<PathBuf> = self
+            .record
+            .repos
+            .iter()
+            .map(|repo| repo.path.clone())
+            .filter(|path| ids.as_ref().is_none_or(|ids| ids.contains(path)))
+            .filter(|path| !self.repo_is_missing(path, cx))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let generation = self.bulk.begin(kind, ids, git);
+        self.pump_bulk(generation, window, cx);
+    }
+
+    /// Starts the repositories whose turn it is and tells the views.
+    fn pump_bulk(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(path) = self.bulk.next_start() {
+            self.bulk_start_repo(path, generation, window, cx);
+        }
+        self.push_chrome(cx);
+        cx.notify();
+    }
+
+    /// Works on one repository: reads it, decides whether anything is to be
+    /// done, runs the job on the background executor and records the outcome.
+    /// Its live view is marked busy meanwhile, so the watcher holds its flush.
+    fn bulk_start_repo(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(kind), Some(git), Some(cancel)) =
+            (self.bulk.kind(), self.bulk.git(), self.bulk.cancel_token())
+        else {
+            return;
+        };
+        let view = self.live(&path).map(|live| live.view.clone());
+        let busy = view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).network_busy(cx));
+        if let Some(view) = &view {
+            view.update(cx, |view, cx| view.set_bulk_running(true, cx));
+        }
+        let name = repo_name(&path);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = if busy {
+                RepoOutcome::Skipped(ui::t!("projects.bulk.skip.busy").to_string())
+            } else {
+                let read = {
+                    let (git, path) = (git.clone(), path.clone());
+                    cx.background_executor()
+                        .spawn(async move { project_bulk::read_facts(git, &path) })
+                        .await
+                };
+                match read {
+                    Err(error) => project_bulk::classify(kind, &Err(error), None),
+                    Ok(facts) => {
+                        let prepared = cx.update(|_, cx| {
+                            project_bulk::prepare(
+                                kind,
+                                &facts,
+                                git,
+                                path.clone(),
+                                &name,
+                                cancel,
+                                cx,
+                            )
+                        });
+                        match prepared {
+                            Ok(Prepared::Done(outcome)) => outcome,
+                            Ok(Prepared::Run(input)) => {
+                                cx.background_executor()
+                                    .spawn(async move { project_bulk::run_blocking(*input) })
+                                    .await
+                            }
+                            // The window is gone.
+                            Err(_) => return,
+                        }
+                    }
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.bulk_repo_done(path, generation, outcome, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A repository's job ended: records it, refreshes what it changed and
+    /// either starts the next repositories or, with the last one, tells the
+    /// user how the run went.
+    /// A later job on `path` succeeded: its failed glyph goes.
+    fn clear_failure(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.failures.remove(path).is_some() {
+            self.push_chrome(cx);
+            cx.notify();
+        }
+    }
+
+    fn bulk_repo_done(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        outcome: RepoOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = matches!(outcome, RepoOutcome::Ok(_));
+        let kind = self.bulk.kind();
+        let recorded = outcome.clone();
+        let finish = self.bulk.finish_repo(generation, &path, outcome);
+        if matches!(finish, Finish::Stale) {
+            return;
+        }
+        match (recorded, kind) {
+            (RepoOutcome::Failed(msg), Some(kind)) => {
+                self.failures.insert(path.clone(), (kind, msg));
+            }
+            (RepoOutcome::Ok(_) | RepoOutcome::UpToDate(_), _) => {
+                self.failures.remove(&path);
+            }
+            _ => {}
+        }
+        if let Some(view) = self.live(&path).map(|live| live.view.clone()) {
+            view.update(cx, |view, cx| {
+                view.set_bulk_running(false, cx);
+                if changed {
+                    view.reload_after_network(cx);
+                }
+            });
+        }
+        self.refresh_status(vec![path], cx);
+        match finish {
+            Finish::More => self.pump_bulk(generation, window, cx),
+            Finish::Done(last) => {
+                self.push_chrome(cx);
+                cx.notify();
+                let rows: Vec<(SharedString, RepoOutcome)> = last
+                    .results
+                    .iter()
+                    .map(|(path, outcome)| (repo_name(path), outcome.clone()))
+                    .collect();
+                self.show_bulk_result(last.kind, &rows, window, cx);
+            }
+            Finish::Stale => {}
+        }
+    }
+
+    /// The toast that ends a run: one line for one repository, else the
+    /// summary with a Details button.
+    fn show_bulk_result(
+        &mut self,
+        kind: BulkKind,
+        rows: &[(SharedString, RepoOutcome)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(result) = project_bulk::finish_toast(kind, rows) else {
+            return;
+        };
+        if !result.details {
+            toast::show(result.kind, result.text, window, cx);
+            return;
+        }
+        let weak = cx.weak_entity();
+        let body = ui::ToastBody {
+            action: Some(ui::ToastAction::new(
+                ui::t!("projects.bulk.details"),
+                move |window, cx| {
+                    weak.update(cx, |session, cx| session.open_bulk_details(window, cx))
+                        .ok();
+                },
+            )),
+            ..Default::default()
+        };
+        toast::show_with(result.kind, result.text, Some(body), window, cx);
+    }
+
+    /// Cancel: repositories not started never run, the running jobs are told
+    /// to stop and their repositories end with no state.
+    fn cancel_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cancelled) = self.bulk.cancel() else {
+            return;
+        };
+        for path in &cancelled.running {
+            if let Some(view) = self.live(path).map(|live| live.view.clone()) {
+                // A job that was cut short may have moved refs.
+                view.update(cx, |view, cx| {
+                    view.set_bulk_running(false, cx);
+                    view.reload_after_network(cx);
+                });
+            }
+        }
+        self.refresh_status(cancelled.running.clone(), cx);
+        toast::show(
+            ToastKind::Info,
+            ui::t!("projects.bulk.cancelled", what = cancelled.kind.noun()),
+            window,
+            cx,
+        );
+        self.push_chrome(cx);
+        cx.notify();
+    }
+
+    /// The Details dialog of the last finished run.
+    fn open_bulk_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self.bulk.last_run().cloned() else {
+            return;
+        };
+        let rows: Vec<(SharedString, RepoOutcome)> = last
+            .results
+            .iter()
+            .map(|(path, outcome)| (repo_name(path), outcome.clone()))
+            .collect();
+        let failed = project_bulk::retry_failed(&last.results);
+        let (weak, kind) = (cx.weak_entity(), last.kind);
+        let retry: CallbackFn = Rc::new(move |window, cx| {
+            ProjectSession::request_bulk(&weak, kind, Some(failed.clone()), window, cx);
+        });
+        crate::bulk_details_dialog::open(kind, rows, retry, window, cx);
     }
 
     /// The chip's menu of the tab strip.
@@ -1179,6 +1581,18 @@ impl ProjectSession {
     #[cfg(test)]
     pub(crate) fn overview_for_test(&self) -> Entity<ProjectOverview> {
         self.overview.clone()
+    }
+
+    /// The bulk run in progress and the states of the last ones.
+    #[cfg(test)]
+    pub(crate) fn bulk_view_for_test(&self) -> project_bulk::BulkView {
+        self.bulk.view()
+    }
+
+    /// The last finished bulk run.
+    #[cfg(test)]
+    pub(crate) fn last_bulk_for_test(&self) -> Option<project_bulk::LastRun> {
+        self.bulk.last_run().cloned()
     }
 
     /// What the status reader last found at `path`.
@@ -2222,5 +2636,225 @@ mod tests {
         assert!(win.cx.debug_bounds("overview-file-0-0").is_none());
         click(&mut win, "overview-group-0");
         assert!(win.cx.debug_bounds("overview-file-0-0").is_some());
+    }
+
+    /// A repository with a remote it tracks.
+    fn tracked(name: &str) -> (TempRepo, test_support::BareRemote) {
+        let repo = repo(name);
+        let remote = test_support::BareRemote::new(name);
+        repo.track(&remote);
+        (repo, remote)
+    }
+
+    fn start_bulk_run(win: &mut Window, kind: BulkKind, ids: Option<Vec<PathBuf>>) {
+        let weak = win.session.downgrade();
+        win.cx
+            .update(|window, cx| ProjectSession::request_bulk(&weak, kind, ids, window, cx));
+    }
+
+    fn toast_texts(win: &mut Window) -> Vec<String> {
+        win.cx.update(|window, cx| {
+            toast::toasts(window, cx)
+                .into_iter()
+                .map(|toast| toast.message.to_string())
+                .collect()
+        })
+    }
+
+    fn bulk_view(win: &mut Window) -> project_bulk::BulkView {
+        win.session
+            .read_with(&win.cx, |s, _| s.bulk_view_for_test())
+    }
+
+    #[gpui::test]
+    fn cancelling_a_run_clears_the_running_states_and_says_so(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, _rb)) = (tracked("cancel-a"), tracked("cancel-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        start_bulk_run(&mut win, BulkKind::Pull, None);
+        let view = bulk_view(&mut win);
+        let run = view.active.expect("the run started");
+        assert_eq!((run.kind, run.total), (BulkKind::Pull, 2));
+        for path in [a.path(), b.path()] {
+            assert_eq!(
+                view.cells.get(path),
+                Some(&project_bulk::CellState::Running(BulkKind::Pull))
+            );
+        }
+        let shown = win.active().expect("A is shown");
+        assert!(
+            shown.read_with(&win.cx, |view, cx| view.network_busy(cx)),
+            "the repository being processed is marked busy"
+        );
+
+        let weak = win.session.downgrade();
+        win.cx
+            .update(|window, cx| ProjectSession::request_cancel_bulk(&weak, window, cx));
+        let view = bulk_view(&mut win);
+        assert!(view.active.is_none());
+        assert!(view.cells.is_empty(), "no repository keeps a running state");
+        assert!(!shown.read_with(&win.cx, |view, cx| view.network_busy(cx)));
+        assert!(toast_texts(&mut win).contains(&"Pull cancelled".to_owned()));
+
+        // What the cancelled jobs report afterwards is ignored.
+        settle(&mut win);
+        assert!(bulk_view(&mut win).cells.is_empty());
+        let texts = toast_texts(&mut win);
+        assert_eq!(
+            texts.iter().filter(|text| text.contains("Pull")).count(),
+            1,
+            "only the cancelled toast: {texts:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_selection_changes_the_labels_of_the_bulk_buttons(cx: &mut TestAppContext) {
+        let (a, b) = (repo("label-a"), repo("label-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        let overview = win.session.read_with(&win.cx, |s, _| s.overview_for_test());
+        let labels = |win: &mut Window| {
+            overview.read_with(&win.cx, |overview, cx| overview.button_labels_for_test(cx))
+        };
+        assert_eq!(labels(&mut win), ["Fetch all", "Pull all", "Push all"]);
+        let toggle = |win: &mut Window, path: &Path| {
+            let path = path.to_path_buf();
+            overview.update(&mut win.cx, |overview, cx| {
+                overview.toggle_checked_for_test(&path, cx)
+            });
+        };
+        toggle(&mut win, a.path());
+        assert_eq!(
+            labels(&mut win),
+            ["Fetch 1 selected", "Pull 1 selected", "Push 1 selected"]
+        );
+        // Everything checked is no subset: back to "all".
+        toggle(&mut win, b.path());
+        assert_eq!(labels(&mut win), ["Fetch all", "Pull all", "Push all"]);
+        assert_eq!(
+            overview.read_with(&win.cx, |o, _| o.checked_for_test()),
+            [a.path().to_path_buf(), b.path().to_path_buf()]
+        );
+    }
+
+    #[gpui::test]
+    fn a_run_of_one_parked_repository_ends_with_its_name_and_message(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, _rb)) = (tracked("one-a"), tracked("one-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        start_bulk_run(
+            &mut win,
+            BulkKind::Fetch,
+            Some(vec![b.path().to_path_buf()]),
+        );
+        settle(&mut win);
+        let name = repo_name(b.path());
+        assert!(
+            toast_texts(&mut win).contains(&format!("{name}: Up to date")),
+            "{:?}",
+            toast_texts(&mut win)
+        );
+        let view = bulk_view(&mut win);
+        assert!(view.active.is_none());
+        assert_eq!(
+            view.cells.get(b.path()),
+            Some(&project_bulk::CellState::Done(RepoOutcome::UpToDate(
+                "Up to date".to_owned()
+            )))
+        );
+        assert!(!view.cells.contains_key(a.path()), "A took no part");
+        let shown = win.active().expect("A is shown");
+        assert!(!shown.read_with(&win.cx, |view, cx| view.network_busy(cx)));
+    }
+
+    #[gpui::test]
+    fn retry_failed_runs_only_the_failed_repositories(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, rb)) = (tracked("retry-a"), tracked("retry-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        // B's remote vanishes: pulling it fails, A's pull is up to date.
+        let moved = rb.path().with_extension("moved");
+        std::fs::rename(rb.path(), &moved).unwrap();
+        start_bulk_run(&mut win, BulkKind::Pull, None);
+        settle(&mut win);
+        let last = win
+            .session
+            .read_with(&win.cx, |s, _| s.last_bulk_for_test())
+            .expect("the run ended");
+        assert_eq!(last.ids, [a.path().to_path_buf(), b.path().to_path_buf()]);
+        assert_eq!(
+            project_bulk::retry_failed(&last.results),
+            [b.path().to_path_buf()]
+        );
+        let texts = toast_texts(&mut win);
+        assert!(
+            texts.contains(&"Pulled 0 of 2 · 1 up to date · 0 skipped · 1 failed".to_owned()),
+            "{texts:?}"
+        );
+        let has_details = win.cx.update(|window, cx| {
+            toast::toasts(window, cx).iter().any(|toast| {
+                toast
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.action.as_ref())
+                    .is_some_and(|action| action.label == "Details")
+            })
+        });
+        assert!(has_details, "the summary toast offers Details");
+        // The failed repository (not the other one) carries the error glyph.
+        assert!(win.cx.debug_bounds("project-row-tail-failed-1").is_some());
+        assert!(win.cx.debug_bounds("project-row-tail-failed-0").is_none());
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert!(win.cx.debug_bounds("project-tab-tail-failed-1").is_some());
+        set_layout(&mut win, ProjectLayout::Panel);
+
+        // The remote is back; retrying touches B alone.
+        std::fs::rename(&moved, rb.path()).unwrap();
+        let a_before = bulk_view(&mut win).cells.get(a.path()).cloned();
+        start_bulk_run(
+            &mut win,
+            BulkKind::Pull,
+            Some(project_bulk::retry_failed(&last.results)),
+        );
+        settle(&mut win);
+        let again = win
+            .session
+            .read_with(&win.cx, |s, _| s.last_bulk_for_test())
+            .expect("the retry ended");
+        assert_eq!(again.ids, [b.path().to_path_buf()]);
+        assert!(!again.results[0].1.is_failed());
+        assert!(
+            win.cx.debug_bounds("project-row-tail-failed-1").is_none(),
+            "a later successful run clears the glyph"
+        );
+        assert_eq!(bulk_view(&mut win).cells.get(a.path()).cloned(), a_before);
+    }
+
+    #[gpui::test]
+    fn a_second_run_is_refused_while_one_goes(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, _rb)) = (tracked("busy2-a"), tracked("busy2-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        start_bulk_run(&mut win, BulkKind::Fetch, None);
+        start_bulk_run(&mut win, BulkKind::Pull, None);
+        assert_eq!(
+            bulk_view(&mut win).active.map(|run| run.kind),
+            Some(BulkKind::Fetch)
+        );
+        assert!(toast_texts(&mut win).contains(&"Another operation is running".to_owned()));
+        settle(&mut win);
+        assert!(bulk_view(&mut win).active.is_none());
+    }
+
+    #[gpui::test]
+    fn the_panel_header_has_fetch_all_and_pull_all(cx: &mut TestAppContext) {
+        let (a, b) = (repo("hdr-a"), repo("hdr-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        assert!(win.cx.debug_bounds("project-panel-fetch-all").is_some());
+        assert!(win.cx.debug_bounds("project-panel-pull-all").is_some());
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert!(win.cx.debug_bounds("project-tabs-fetch-all").is_some());
+        assert!(win.cx.debug_bounds("project-tabs-pull-all").is_some());
     }
 }

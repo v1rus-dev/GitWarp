@@ -600,12 +600,13 @@ fn aggregate_cell(
     let cell = div()
         .id(ElementId::named_usize("project-agg", index))
         .debug_selector(move || format!("project-agg-{index}"))
-        .w(px(AGGREGATE_W))
+        // As wide as its words, never narrower than the design's column: the
+        // name column (the only one that truncates) gives way first.
+        .min_w(px(AGGREGATE_W))
         .flex_none()
         .flex()
         .items_center()
         .gap(px(8.))
-        .overflow_hidden()
         .whitespace_nowrap()
         .text_size(FS_SM)
         .text_color(colors.muted);

@@ -4,8 +4,9 @@
 //!
 //! It is a session-level view: the [`ProjectSession`](crate::project_session::ProjectSession)
 //! owns the entity and the repository views show it in their centre while it
-//! is active. The numbers come from [`ProjectStatus`]; the Fetch / Pull / Push
-//! buttons and the select column come with the bulk operations.
+//! is active. The numbers come from [`ProjectStatus`]; the select column and
+//! the Fetch / Pull / Push buttons start bulk runs, whose states fill the
+//! State column.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -15,17 +16,18 @@ use std::time::UNIX_EPOCH;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
 use ui::metrics::{FONT_MONO, FS_LG, FS_MD, FS_SM, FS_XS, R_MD};
 use ui::theme::{ActiveTheme, ThemeColors};
-use ui::{Icon, IconName, ScrollArea, Tooltip};
+use ui::{Button, Checkbox, Icon, IconName, ScrollArea, Tooltip};
 
 use crate::format::relative_time;
 use crate::history_view::unix_now;
-use crate::project_panel::{changes_tip, sync_tip};
+use crate::project_bulk::{spinning_icon, BulkKind, BulkView, CellState, RepoOutcome};
+use crate::project_panel::{changes_tip, sync_tip, BulkFn, RepoMenuFn};
 use crate::project_status::{ProjectStatus, RepoInfo, RepoStatus};
 use crate::worktree_glyphs::{ahead_behind_glyph, changes_glyph};
 
@@ -34,6 +36,8 @@ const CHANGES_W: f32 = 72.;
 const SYNC_W: f32 = 64.;
 const FETCH_W: f32 = 84.;
 const STATE_W: f32 = 200.;
+/// The select column.
+const CHECK_W: f32 = 18.;
 /// The file rows of the changes list are indented under the group header.
 const FILE_INDENT: f32 = 36.;
 
@@ -58,6 +62,10 @@ pub(crate) struct OverviewData {
     pub repos: Vec<OverviewRepo>,
     pub open_history: OpenHistoryFn,
     pub open_file: OpenFileFn,
+    /// The bulk run in progress and the states of the last ones.
+    pub bulk: BulkView,
+    pub run_bulk: BulkFn,
+    pub repo_menu: RepoMenuFn,
 }
 
 pub(crate) struct ProjectOverview {
@@ -65,6 +73,9 @@ pub(crate) struct ProjectOverview {
     status: Entity<ProjectStatus>,
     /// The clicked row (a plain click selects, a double click opens).
     selected: Option<PathBuf>,
+    /// The repositories whose checkbox is on: what a bulk run is limited to
+    /// when it is a proper subset of the project.
+    checked: HashSet<PathBuf>,
     /// The groups of the changes list that are folded.
     closed: HashSet<PathBuf>,
     scroll: ScrollHandle,
@@ -78,6 +89,7 @@ impl ProjectOverview {
             data: None,
             status,
             selected: None,
+            checked: HashSet::new(),
             closed: HashSet::new(),
             scroll: ScrollHandle::new(),
             _status: observer,
@@ -91,8 +103,86 @@ impl ProjectOverview {
                 self.selected = None;
             }
         }
+        self.checked
+            .retain(|path| data.repos.iter().any(|repo| repo.path == *path));
         self.data = Some(data);
         cx.notify();
+    }
+
+    /// The checked repositories, in the table's order.
+    #[cfg(test)]
+    pub(crate) fn checked_for_test(&self) -> Vec<PathBuf> {
+        self.data
+            .iter()
+            .flat_map(|data| data.repos.iter())
+            .filter(|repo| self.checked.contains(&repo.path))
+            .map(|repo| repo.path.clone())
+            .collect()
+    }
+
+    /// Checks (or unchecks) a repository, as its checkbox does.
+    #[cfg(test)]
+    pub(crate) fn toggle_checked_for_test(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_checked(path, cx);
+    }
+
+    fn toggle_checked(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if !self.checked.remove(path) {
+            self.checked.insert(path.to_path_buf());
+        }
+        cx.notify();
+    }
+
+    /// The header checkbox: everything runnable on, or everything off when it
+    /// already was.
+    fn toggle_all(&mut self, runnable: &[PathBuf], cx: &mut Context<Self>) {
+        let all = !runnable.is_empty() && runnable.iter().all(|path| self.checked.contains(path));
+        self.checked.clear();
+        if !all {
+            self.checked.extend(runnable.iter().cloned());
+        }
+        cx.notify();
+    }
+
+    /// The labels of the three bulk buttons as they read now, for tests.
+    #[cfg(test)]
+    pub(crate) fn button_labels_for_test(&self, cx: &App) -> Vec<String> {
+        let Some(data) = self.data.as_ref() else {
+            return Vec::new();
+        };
+        let runnable = self.runnable(data, self.status.read(cx));
+        let (selected, _) = self.selection(&runnable);
+        [BulkKind::Fetch, BulkKind::Pull, BulkKind::Push]
+            .map(|kind| kind.button_label(selected).to_string())
+            .to_vec()
+    }
+
+    /// The repositories a run can take: those whose folder is not missing.
+    fn runnable(&self, data: &OverviewData, status: &ProjectStatus) -> Vec<PathBuf> {
+        data.repos
+            .iter()
+            .filter(|repo| !matches!(status.status(&repo.path), Some(RepoStatus::Missing)))
+            .map(|repo| repo.path.clone())
+            .collect()
+    }
+
+    /// `(Some(n), ids)` when the checked repositories are a non-empty proper
+    /// subset of `runnable` (the run is limited to them), else `(None, [])`.
+    fn selection(&self, runnable: &[PathBuf]) -> (Option<usize>, Vec<PathBuf>) {
+        let chosen: Vec<PathBuf> = runnable
+            .iter()
+            .filter(|path| self.checked.contains(*path))
+            .cloned()
+            .collect();
+        if chosen.is_empty() || chosen.len() == runnable.len() {
+            (None, Vec::new())
+        } else {
+            (Some(chosen.len()), chosen)
+        }
     }
 
     #[cfg(test)]
@@ -174,6 +264,28 @@ impl Render for ProjectOverview {
         };
         let now = unix_now();
         let status = self.status.read(cx);
+        let runnable = self.runnable(&data, status);
+        let (selected_count, selected_ids) = self.selection(&runnable);
+        let busy = data.bulk.busy();
+        let buttons = [BulkKind::Fetch, BulkKind::Pull, BulkKind::Push].map(|kind| {
+            let run = data.run_bulk.clone();
+            let ids = selected_count.map(|_| selected_ids.clone());
+            let id = match kind {
+                BulkKind::Fetch => "overview-fetch-all",
+                BulkKind::Pull => "overview-pull-all",
+                BulkKind::Push => "overview-push-all",
+            };
+            let button = Button::new(id)
+                .icon(kind.icon())
+                .label(kind.button_label(selected_count))
+                .disabled(busy)
+                .on_click(move |_, window, cx| run(kind, ids.clone(), window, cx));
+            div().debug_selector(move || id.to_owned()).child(if busy {
+                button.tooltip(ui::t!("projects.bulk.skip.busy"))
+            } else {
+                button
+            })
+        });
 
         let header = div()
             .flex()
@@ -207,8 +319,8 @@ impl Render for ProjectOverview {
                             )),
                     ),
             )
-            // The Fetch / Pull / Push buttons join here.
-            .child(div().flex_1());
+            .child(div().flex_1())
+            .child(div().flex().items_center().gap(px(8.)).children(buttons));
 
         let head_cell = |label: SharedString| {
             div()
@@ -230,6 +342,24 @@ impl Render for ProjectOverview {
             .bg(colors.sidebar)
             .text_size(FS_XS)
             .text_color(colors.muted)
+            .child({
+                let all =
+                    !runnable.is_empty() && runnable.iter().all(|path| self.checked.contains(path));
+                let some = runnable.iter().any(|path| self.checked.contains(path));
+                let weak = cx.weak_entity();
+                let toggle_runnable = runnable.clone();
+                check_cell(
+                    "overview-select-all",
+                    ui::t!("projects.bulk.select_all"),
+                    all,
+                    some && !all,
+                    runnable.is_empty(),
+                    move |_, cx| {
+                        weak.update(cx, |this, cx| this.toggle_all(&toggle_runnable, cx))
+                            .ok();
+                    },
+                )
+            })
             .child(
                 flexible(div(), 0.8, 70.)
                     .child(head_cell(ui::t!("projects.overview.col.repository"))),
@@ -281,10 +411,29 @@ impl Render for ProjectOverview {
                     cx.notify();
                 }
             });
+            let missing = matches!(status.status(&repo.path), Some(RepoStatus::Missing));
+            let check = {
+                let weak = cx.weak_entity();
+                let path = repo.path.clone();
+                check_cell(
+                    format!("overview-check-{index}"),
+                    ui::t!("projects.bulk.select_row", name = repo.name.clone()),
+                    self.checked.contains(&repo.path),
+                    false,
+                    missing,
+                    move |_, cx| {
+                        weak.update(cx, |this, cx| this.toggle_checked(&path, cx))
+                            .ok();
+                    },
+                )
+            };
             table = table.child(repo_row(
                 index,
                 repo,
                 status.status(&repo.path),
+                data.bulk.cells.get(&repo.path),
+                check,
+                data.repo_menu.clone(),
                 selected,
                 index + 1 == count,
                 row_height,
@@ -496,6 +645,9 @@ fn repo_row(
     index: usize,
     repo: &OverviewRepo,
     status: Option<&RepoStatus>,
+    cell: Option<&CellState>,
+    check: impl IntoElement,
+    repo_menu: RepoMenuFn,
     selected: bool,
     last: bool,
     height: gpui::Pixels,
@@ -509,6 +661,7 @@ fn repo_row(
         _ => None,
     };
     let muted_row = missing || matches!(status, Some(RepoStatus::NotARepository));
+    let menu_path = repo.path.clone();
 
     let name = flexible(div(), 0.8, 70.)
         .flex()
@@ -600,13 +753,11 @@ fn repo_row(
         None => commit_cell.child(dash(colors)),
     };
 
-    let state = fixed(div(), STATE_W)
-        .id(ElementId::named_usize("overview-state", index))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .text_size(FS_SM);
+    let state = state_base(index);
     let state = match status {
+        // What the last bulk run did wins over the plain state, except for a
+        // folder that is gone.
+        _ if cell.is_some() && !missing => run_state(state, index, cell, colors),
         Some(RepoStatus::Ok(_)) => state
             .child(
                 Icon::new(IconName::Check)
@@ -654,6 +805,12 @@ fn repo_row(
         })
         .tooltip(Tooltip::text(tip))
         .on_click(on_click)
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            if !missing {
+                repo_menu(menu_path.clone(), event.position, window, cx);
+            }
+        })
+        .child(check)
         .child(name)
         .child(branch)
         .child(changes)
@@ -661,6 +818,85 @@ fn repo_row(
         .child(fetch)
         .child(commit)
         .child(state)
+}
+
+/// The empty State cell of row `index`.
+fn state_base(index: usize) -> Stateful<Div> {
+    fixed(div(), STATE_W)
+        .id(ElementId::named_usize("overview-state", index))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(FS_SM)
+}
+
+/// The State cell of a repository that took part in a bulk run: "Pulling…"
+/// with a turning icon while it runs, then what became of it. The text of a
+/// skip and of a failure is also the tooltip (the cell may cut it short).
+fn run_state(
+    state: Stateful<Div>,
+    index: usize,
+    cell: Option<&CellState>,
+    colors: ThemeColors,
+) -> Stateful<Div> {
+    let text = |text: String| div().min_w_0().truncate().child(text);
+    let icon = |name: IconName, color: Hsla| Icon::new(name).size(px(12.)).color(color);
+    match cell {
+        None => state,
+        Some(CellState::Running(kind)) => state
+            .child(spinning_icon(
+                ElementId::named_usize("overview-spin", index),
+                px(12.),
+                colors.accent,
+            ))
+            .child(text(kind.running_label().to_string())),
+        Some(CellState::Done(outcome)) => match outcome {
+            RepoOutcome::Ok(message) => state
+                .child(icon(IconName::Check, colors.success))
+                .child(text(message.clone())),
+            RepoOutcome::UpToDate(message) => state
+                .child(icon(IconName::Check, colors.muted))
+                .child(text(message.clone())),
+            RepoOutcome::Skipped(message) => state
+                .tooltip(Tooltip::text(message.clone()))
+                .child(icon(IconName::Info, colors.warning))
+                .child(text(message.clone())),
+            RepoOutcome::Failed(message) => state
+                .tooltip(Tooltip::text(message.clone()))
+                .child(icon(IconName::Err, colors.error))
+                .child(text(
+                    ui::t!("projects.bulk.failed", msg = message.clone()).to_string(),
+                )),
+        },
+    }
+}
+
+/// A checkbox column cell. A click on it does not select the row.
+fn check_cell(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    checked: bool,
+    mixed: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let id = id.into();
+    div()
+        .id(ElementId::Name(format!("{id}-cell").into()))
+        .w(px(CHECK_W))
+        .flex_none()
+        .flex()
+        .items_center()
+        .tooltip(Tooltip::text(label))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            Checkbox::new(id)
+                .checked(checked)
+                .mixed(mixed)
+                .disabled(disabled)
+                .on_toggle(move |_, window, cx| on_toggle(window, cx)),
+        )
 }
 
 /// The status bar's text while the Overview shows.

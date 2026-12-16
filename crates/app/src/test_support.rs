@@ -63,6 +63,30 @@ impl TempRepo {
         &self.0
     }
 
+    /// Runs git in the repository and returns what it printed; panics when it
+    /// fails.
+    pub(crate) fn run_git(&self, args: &[&str]) -> String {
+        run_git_in(&self.0, args)
+    }
+
+    /// Writes `file` with `message` as its content and commits it.
+    pub(crate) fn commit(&self, file: &str, message: &str) {
+        std::fs::write(self.0.join(file), message).expect("write the committed file");
+        self.run_git(&["add", "-A"]);
+        self.run_git(&["commit", "-q", "-m", message]);
+    }
+
+    /// Makes `main` track `remote` as `origin` and pushes it.
+    pub(crate) fn track(&self, remote: &BareRemote) {
+        self.run_git(&[
+            "remote",
+            "add",
+            "origin",
+            remote.path().to_str().expect("utf-8"),
+        ]);
+        self.run_git(&["push", "-q", "-u", "origin", "main"]);
+    }
+
     /// Leaves local changes: `a.txt` (committed by the caller) is modified and
     /// `new.txt` is untracked.
     pub(crate) fn make_dirty(&self) {
@@ -72,6 +96,80 @@ impl TempRepo {
 }
 
 impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs git in `dir` with a fixed identity and no machine configuration;
+/// panics when it fails.
+fn run_git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A bare repository in a unique temp folder, removed on drop: the local
+/// stand-in for a remote.
+pub(crate) struct BareRemote(PathBuf);
+
+impl BareRemote {
+    pub(crate) fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "gitwarp-remote-{name}-{}-{n}.git",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the bare repository folder");
+        run_git_in(&path, &["init", "-q", "--bare", "-b", "main"]);
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn run_git(&self, args: &[&str]) -> String {
+        run_git_in(&self.0, args)
+    }
+
+    /// Pushes a commit of `file` to `main` from somebody else's clone.
+    pub(crate) fn push_commit(&self, file: &str, content: &str) {
+        let clone = self.0.with_extension("clone");
+        let _ = std::fs::remove_dir_all(&clone);
+        let url = self.0.to_str().expect("utf-8");
+        let parent = self.0.parent().expect("a parent folder");
+        run_git_in(
+            parent,
+            &["clone", "-q", url, clone.to_str().expect("utf-8")],
+        );
+        std::fs::write(clone.join(file), content).expect("write the file");
+        run_git_in(&clone, &["add", "-A"]);
+        run_git_in(&clone, &["commit", "-q", "-m", content]);
+        run_git_in(&clone, &["push", "-q", "origin", "main"]);
+        let _ = std::fs::remove_dir_all(&clone);
+    }
+}
+
+impl Drop for BareRemote {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }

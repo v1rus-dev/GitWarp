@@ -19,6 +19,8 @@ pub(crate) struct HostKeyDialog {
     layer: Option<overlay::LayerId>,
     host: Option<Entity<DialogHost>>,
     address: SharedString,
+    /// The repository the job belongs to, when it names one.
+    repo: Option<SharedString>,
     changed: bool,
     old: Vec<SharedString>,
     new: Vec<SharedString>,
@@ -34,6 +36,7 @@ impl HostKeyDialog {
             target,
             status,
             reply,
+            repo,
         } = request;
         let (changed, old, new) = match status {
             HostKeyStatus::Changed { old, new } => (
@@ -76,6 +79,7 @@ impl HostKeyDialog {
             layer: None,
             host: None,
             address: format_host(&target).into(),
+            repo: repo.map(SharedString::from),
             changed,
             old,
             new,
@@ -183,6 +187,14 @@ fn build(state: &Entity<HostKeyDialog>, cx: &App) -> Dialog {
     };
 
     let mut body = div().flex().flex_col().gap(px(12.));
+    if let Some(repo) = &dialog.repo {
+        body = body.child(
+            div()
+                .text_size(FS_SM)
+                .text_color(colors.muted)
+                .child(ui::t!("projects.bulk.prompt_repo", name = repo.clone())),
+        );
+    }
     if dialog.changed {
         body = body.child(
             Banner::new(BannerKind::Error, ui::t!("dialogs.host_key.mitm_title"))

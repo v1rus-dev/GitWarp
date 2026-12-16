@@ -14,15 +14,16 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, px, App, Bounds, ClickEvent, ElementId, Entity, EntityId, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
 use ui::menu::MenuHeader;
 use ui::metrics::{FONT_MONO, FS_BASE, FS_SM, FS_XS, R_SM, R_XS};
 use ui::theme::ThemeColors;
-use ui::{Button, EmptyState, Icon, IconName, MenuEntry, MenuItem, Tooltip};
+use ui::{Button, ButtonSize, EmptyState, Icon, IconName, MenuEntry, MenuItem, Progress, Tooltip};
 
+use crate::project_bulk::{spinning_icon, ActiveRun, BulkKind, BulkView};
 use crate::project_overview::ProjectOverview;
 use crate::project_status::StatusSummary;
 use crate::projects::ProjectLayout;
@@ -45,6 +46,16 @@ pub(crate) type MenuFn = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
 
 /// Shows (`true`) or leaves (`false`) the project Overview; always deferred.
 pub(crate) type OverviewFn = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+/// Starts a bulk run of that kind over these repositories (`None`: all of
+/// them); always deferred.
+pub(crate) type BulkFn = Rc<dyn Fn(BulkKind, Option<Vec<PathBuf>>, &mut Window, &mut App)>;
+
+/// Opens the context menu of a repository at the pointer.
+pub(crate) type RepoMenuFn = Rc<dyn Fn(PathBuf, Point<Pixels>, &mut Window, &mut App)>;
+
+/// Fetch, Pull or Push of one repository; always deferred.
+pub(crate) type RepoActionFn = Rc<dyn Fn(BulkKind, PathBuf, &mut Window, &mut App)>;
 
 /// The height of the tab strip and of its tabs.
 const STRIP_H: f32 = 30.;
@@ -79,6 +90,10 @@ pub(crate) struct PanelRow {
     pub hidden: bool,
     /// Changes and ahead/behind, once the status reader answered.
     pub summary: Option<StatusSummary>,
+    /// A bulk run is working on it now.
+    pub running: bool,
+    /// "Last pull failed: ..." while the repository's last run failed.
+    pub failed: Option<SharedString>,
 }
 
 /// The snapshot of the project a repository view draws.
@@ -109,6 +124,15 @@ pub(crate) struct ProjectChrome {
     pub overview_active: bool,
     pub overview: Entity<ProjectOverview>,
     pub set_overview: OverviewFn,
+    /// The bulk run in progress and the states of the last ones.
+    pub bulk: BulkView,
+    pub run_bulk: BulkFn,
+    pub cancel_bulk: CallbackFn,
+    /// Opens the Fetch / Pull / Push menu of a repository.
+    pub repo_menu: RepoMenuFn,
+    /// A network job of the repository succeeded (or was up to date): clears
+    /// its failed glyph.
+    pub network_ok: SwitchFn,
 }
 
 /// The window title of a project window.
@@ -182,7 +206,9 @@ pub(crate) fn panel(
         .pr(px(4.))
         .pl(px(2.))
         .child(twisty)
-        .child(name);
+        .child(name)
+        .child(div().flex_1())
+        .children(bulk_buttons("project-panel", chrome));
 
     let mut panel = div()
         .id("project-panel")
@@ -210,6 +236,7 @@ pub(crate) fn panel(
                 current,
                 current && !chrome.overview_active,
                 chrome.switch.clone(),
+                chrome.repo_menu.clone(),
                 row_height,
                 colors,
             )
@@ -228,6 +255,93 @@ pub(crate) fn panel(
     panel
 }
 
+/// The icon buttons Fetch all and Pull all of the panel's header and the tab
+/// strip. They are disabled while a run goes, with the reason as tooltip.
+fn bulk_buttons(prefix: &'static str, chrome: &ProjectChrome) -> [impl IntoElement; 2] {
+    let busy = chrome.bulk.busy();
+    [BulkKind::Fetch, BulkKind::Pull].map(|kind| {
+        let run = chrome.run_bulk.clone();
+        let (id, tip) = match kind {
+            BulkKind::Fetch => (
+                format!("{prefix}-fetch-all"),
+                ui::t!("projects.bulk.tip.fetch_all"),
+            ),
+            _ => (
+                format!("{prefix}-pull-all"),
+                ui::t!("projects.bulk.tip.pull_all"),
+            ),
+        };
+        let selector = id.clone();
+        div()
+            .debug_selector(move || selector.clone())
+            .flex_none()
+            .child(
+                Button::ghost(SharedString::from(id))
+                    .size(ButtonSize::Xs)
+                    .icon_only(kind.icon())
+                    .tooltip(if busy {
+                        ui::t!("projects.bulk.skip.busy")
+                    } else {
+                        tip
+                    })
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| run(kind, None, window, cx)),
+            )
+    })
+}
+
+/// The status bar's part of a run: the spinner, "Pulling 2 of 6…", the
+/// progress bar and the Cancel link.
+pub(crate) fn bulk_progress(
+    run: ActiveRun,
+    cancel: CallbackFn,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    div()
+        .id("bulk-status")
+        .debug_selector(|| "bulk-status".to_owned())
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(spinning_icon("bulk-status-spinner", px(12.), colors.text))
+        .child(run.progress_text())
+        .child(Progress::new("bulk-status-progress", run.fraction()))
+        .child(
+            div()
+                .id("bulk-cancel")
+                .debug_selector(|| "bulk-cancel".to_owned())
+                .cursor_pointer()
+                .text_color(colors.accent)
+                .hover(move |style| style.text_color(colors.accent_hover).underline())
+                .on_click(move |_, window, cx| cancel(window, cx))
+                .child(ui::t!("projects.bulk.cancel")),
+        )
+}
+
+/// The context menu of a repository: Fetch, Pull and Push. `busy` disables
+/// them while a run goes.
+pub(crate) fn repo_menu_entries(
+    path: &std::path::Path,
+    busy: bool,
+    run: RepoActionFn,
+) -> Vec<MenuEntry> {
+    [BulkKind::Fetch, BulkKind::Pull, BulkKind::Push]
+        .into_iter()
+        .map(|kind| {
+            let run = run.clone();
+            let path = path.to_path_buf();
+            let mut item = MenuItem::new(kind.noun())
+                .icon(kind.icon())
+                .disabled(busy)
+                .action(move |window, cx| run(kind, path.clone(), window, cx));
+            if busy {
+                item = item.hint(ui::t!("projects.bulk.skip.busy"));
+            }
+            MenuEntry::Item(item)
+        })
+        .collect()
+}
+
 /// One repository row: icon, name, the branch in mono and the status glyphs.
 /// `current` is the repository the window is on (it keeps the accent bar);
 /// `selected` also paints the selection, which the Overview takes away.
@@ -239,11 +353,14 @@ fn repo_row(
     current: bool,
     selected: bool,
     switch: SwitchFn,
+    repo_menu: RepoMenuFn,
     row_height: Pixels,
     colors: ThemeColors,
 ) -> impl IntoElement {
     let path = row.path.clone();
     let key_path = row.path.clone();
+    let menu_path = row.path.clone();
+    let missing = row.missing;
     let key_switch = switch.clone();
     let tooltip = if row.missing {
         format!(
@@ -304,6 +421,11 @@ fn repo_row(
             row.hover(move |style| style.bg(colors.hover))
         })
         .on_click(move |_, window, cx| switch(path.clone(), window, cx))
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            if !missing {
+                repo_menu(menu_path.clone(), event.position, window, cx);
+            }
+        })
         .on_key_down(move |event, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 cx.stop_propagation();
@@ -392,7 +514,33 @@ fn status_glyphs(
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(6.));
+        .gap(px(6.))
+        .when(row.running, |tail| {
+            tail.child(
+                div()
+                    .id(glyph_id("running"))
+                    .debug_selector(move || format!("{prefix}-running-{index}"))
+                    .flex()
+                    .items_center()
+                    .tooltip(Tooltip::text(ui::t!("projects.bulk.running")))
+                    .child(spinning_icon(
+                        glyph_id("spin"),
+                        px(12.),
+                        recolor.unwrap_or(colors.accent),
+                    )),
+            )
+        });
+    let tail = tail.when_some(row.failed.clone(), |tail, tip| {
+        tail.child(
+            div()
+                .id(glyph_id("failed"))
+                .debug_selector(move || format!("{prefix}-failed-{index}"))
+                .flex()
+                .items_center()
+                .child(Icon::new(IconName::Err).size(px(12.)).color(colors.error))
+                .tooltip(Tooltip::text(tip)),
+        )
+    });
     if row.missing {
         return tail.child(
             div()
@@ -618,6 +766,7 @@ pub(crate) fn tabs_strip(
         .border_color(colors.border)
         .text_size(FS_BASE)
         .child(chip)
+        .children(bulk_buttons("project-tabs", chrome))
         .child(separator)
         .child(row)
         .children(overflow)
@@ -653,6 +802,9 @@ fn tab(
         colors.muted
     };
     let switch = chrome.switch.clone();
+    let repo_menu = chrome.repo_menu.clone();
+    let menu_path = row.path.clone();
+    let missing = row.missing;
     let hide_middle = chrome.hide_tab.clone();
     let hide_button = chrome.hide_tab.clone();
     let (switch_path, middle_path, button_path) =
@@ -720,6 +872,11 @@ fn tab(
         })
         .tooltip(Tooltip::text(tooltip))
         .on_click(move |_, window, cx| switch(switch_path.clone(), window, cx))
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            if !missing {
+                repo_menu(menu_path.clone(), event.position, window, cx);
+            }
+        })
         .on_aux_click(move |event, window, cx| {
             if event.is_middle_click() {
                 hide_middle(middle_path.clone(), window, cx);
@@ -808,6 +965,9 @@ fn row_hint(row: &PanelRow, branch: Option<SharedString>) -> Option<SharedString
                 parts.push(format!("↓{}", summary.behind));
             }
         }
+    }
+    if let Some(tip) = &row.failed {
+        parts.push(tip.to_string());
     }
     (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
