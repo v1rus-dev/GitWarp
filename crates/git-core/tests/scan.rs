@@ -1,0 +1,86 @@
+//! Scan and last-fetch behaviour against real `git worktree add` checkouts.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use git_core::{find_repositories, linked_worktree_main, Git, GitChoice, Repo, ScanOptions};
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .expect("git is installed");
+    assert!(status.success(), "git {args:?} failed in {}", dir.display());
+}
+
+fn main_repo(root: &Path) -> std::path::PathBuf {
+    let main = root.join("main");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    fs::write(main.join("f.txt"), "x").unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "init"]);
+    main
+}
+
+fn open(path: &Path) -> Repo {
+    let git = Arc::new(Git::resolve(GitChoice::System).unwrap().git);
+    Repo::open(git, path).expect("repository opens")
+}
+
+#[test]
+fn linked_worktree_is_excluded_and_names_its_main_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = main_repo(&root);
+    let wt = root.join("wt");
+    git(
+        &main,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+    );
+
+    let found = find_repositories(&root, &ScanOptions::default());
+    let paths: Vec<_> = found.repos.iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, std::slice::from_ref(&main));
+    assert_eq!(found.repos[0].branch.as_deref(), Some("main"));
+
+    assert_eq!(linked_worktree_main(&wt), Some(main.clone()));
+    assert_eq!(linked_worktree_main(&main), None);
+}
+
+#[test]
+fn last_fetch_time_follows_fetch_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = main_repo(&root);
+    let wt = root.join("wt");
+    git(
+        &main,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+    );
+
+    let repo = open(&main);
+    let linked = open(&wt);
+    assert!(repo.last_fetch_time().is_none());
+    assert!(linked.last_fetch_time().is_none());
+
+    fs::write(main.join(".git/FETCH_HEAD"), "").unwrap();
+    assert!(repo.last_fetch_time().is_some());
+    assert_eq!(repo.last_fetch_time(), linked.last_fetch_time());
+}
