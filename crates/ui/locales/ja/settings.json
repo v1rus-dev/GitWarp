@@ -332,6 +332,7 @@
   "settings.keybindings.action.prev": "前のコミット",
   "settings.keybindings.action.pull": "プル",
   "settings.keybindings.action.push": "プッシュ",
+  "settings.keybindings.action.repo_switcher": "リポジトリを切り替え",
   "settings.keybindings.action.search": "コミットを検索",
   "settings.keybindings.action.settings": "設定を開く",
   "settings.keybindings.action.sidebar": "サイドバーの表示切り替え",

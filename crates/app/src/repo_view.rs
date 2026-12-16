@@ -50,6 +50,7 @@ use crate::network_service::NetworkService;
 use crate::palette::{self, Command};
 use crate::pr_logic::{self, PrTarget};
 use crate::pr_panel::{PrEvent, PrModel, PrPanel};
+use crate::project_panel::{self, ProjectChrome};
 use crate::ref_dialog::{self, RefDialog, RefDialogContext, RefDialogKind, RemoteEdit};
 use crate::ref_ops::{CommitCard, RefAction};
 use crate::remote_accounts::{self, AccountAction, RemoteResolution};
@@ -637,6 +638,34 @@ pub struct RepositoryView {
     /// Asks again every 30 s while commits on screen have pending checks and
     /// the window is active.
     ci_timer: Option<Task<()>>,
+    /// The visible repository of its window. `false` while a project window
+    /// parks this view: it then keeps no watcher, fetch loop or CI timer and
+    /// ignores window activation (see [`Self::park`] and [`Self::resume`]).
+    active: bool,
+    /// The project this view belongs to and what its sidebar panel and
+    /// titlebar button show; `None` for a repository opened on its own. The
+    /// session pushes it on every switch and record change.
+    project: Option<ProjectChrome>,
+    /// Whether the file watcher may start. A view of a project window waits
+    /// until it has stayed active for [`WATCH_SETTLE`], so switching quickly
+    /// through the repositories does not walk every work tree.
+    watch_settled: bool,
+    /// The wait before [`Self::watch_settled`] turns true.
+    watch_settle: Option<Task<()>>,
+}
+
+/// How long a project's repository stays active before its watcher starts.
+const WATCH_SETTLE: Duration = Duration::from_millis(750);
+
+/// What a parked or active view looks like to the project session's tests.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ParkState {
+    pub active: bool,
+    pub watch_root: bool,
+    pub background_fetch: bool,
+    pub ci_timer: bool,
+    pub check_generation: u64,
 }
 
 /// What the status bar and the toolbar show while git is talking to a remote.
@@ -869,6 +898,7 @@ impl RepositoryView {
         path: PathBuf,
         git: Result<Arc<Git>, Arc<Error>>,
         workspace: WeakEntity<Workspace>,
+        record_recent: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -898,6 +928,7 @@ impl RepositoryView {
                 git.clone(),
                 workspace.clone(),
                 on_history_action,
+                record_recent,
                 cx,
             )
         });
@@ -1204,6 +1235,10 @@ impl RepositoryView {
             _window_activation: window_activation,
             ci_debounce: None,
             ci_timer: None,
+            active: true,
+            project: None,
+            watch_settled: true,
+            watch_settle: None,
         };
         view.start_background_fetch(cx);
         view.rebaseline_fingerprint(cx);
@@ -1216,6 +1251,11 @@ impl RepositoryView {
     /// this focus check is the fallback for where it cannot (watch limit, a
     /// network file system, a failed start).
     fn on_window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A parked view of a project window does no background work: it
+        // catches up when it is resumed.
+        if !self.active {
+            return;
+        }
         self.hosting_sync(PrTrigger::Focus, cx);
         self.ensure_ci_timer(window, cx);
         self.check_external_changes(cx);
@@ -1231,11 +1271,212 @@ impl RepositoryView {
         }
     }
 
+    /// Gives the view its project, or takes it away. The first time a project
+    /// is set the file watcher waits for [`WATCH_SETTLE`].
+    pub(crate) fn set_project(&mut self, chrome: Option<ProjectChrome>, cx: &mut Context<Self>) {
+        let first = self.project.is_none() && chrome.is_some();
+        self.project = chrome;
+        if first {
+            self.schedule_watcher(cx);
+        }
+        cx.notify();
+    }
+
+    /// The branch HEAD points at, once the history has read it.
+    pub(crate) fn current_branch(&self, cx: &App) -> Option<String> {
+        match self.history.read(cx).head() {
+            Some(Head::Branch { name, .. }) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Starts the wait after which the file watcher may start (a newer call
+    /// restarts it, and [`Self::park`] cancels it).
+    fn schedule_watcher(&mut self, cx: &mut Context<Self>) {
+        self.watch_settled = false;
+        self.watch_settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WATCH_SETTLE).await;
+            this.update(cx, |view, cx| {
+                // Let the task finish; dropping the handle would cancel it midway.
+                if let Some(task) = view.watch_settle.take() {
+                    task.detach();
+                }
+                if !view.active {
+                    return;
+                }
+                view.watch_settled = true;
+                // Before the history reported the real root the observer
+                // starts the watcher itself.
+                let root = view.history.read(cx).root().map(Path::to_path_buf);
+                if let Some(root) = root {
+                    view.ensure_watcher(root, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The project window shows another repository: stops everything this
+    /// view does in the background. Network jobs, ref operations, log
+    /// streaming and the graph writer keep running, so their outcome is not
+    /// lost; their toasts then name the repository.
+    pub(crate) fn park(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.watcher = None;
+        self.watch_task = None;
+        self.watch_root = None;
+        self.watch_reduced = false;
+        // A watcher start that is still in flight is dropped when it ends.
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.watch_settled = false;
+        self.watch_settle = None;
+        self.watch_flush = None;
+        self.watch_changes_trailing = None;
+        self.watch_pending = Kinds::NONE;
+        // A tick that already runs may finish.
+        self.background_fetch_task = None;
+        self.ci_timer = None;
+        self.ci_debounce = None;
+        self.pr_popover = None;
+        if let Some(open) = self
+            .worktree_switcher
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+        {
+            open.update(cx, |switcher, cx| switcher.close(window, cx));
+        }
+        self.highlight_cache.clear();
+        cx.notify();
+    }
+
+    /// The view is shown again: catches up on what happened while it was
+    /// parked and restarts what [`Self::park`] stopped.
+    pub(crate) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        if self.ref_action_running || self.network.is_some() || self.background_fetch_running {
+            // The running job re-baselines when it ends and then runs the check.
+            self.check_wanted = true;
+        } else {
+            self.check_external_changes(cx);
+        }
+        self.worktrees
+            .update(cx, |worktrees, cx| worktrees.refresh(cx));
+        // Re-reads the sidebar lists and remotes and runs the hosting sync.
+        self.refresh_with(hosting_status::INTERNAL_RELOAD, cx);
+        self.changes
+            .update(cx, |changes, cx| changes.refresh_quiet(cx));
+        self.start_background_fetch(cx);
+        self.reapply_view_settings(window, cx);
+        self.schedule_watcher(cx);
+        cx.notify();
+    }
+
+    /// Re-reads the settings copied once in [`Self::new`], so a width or layout
+    /// changed in another repository of the window does not jump back.
+    fn reapply_view_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some((sidebar_width, details_size, dock, diff_layout, mono_size)) =
+            cx.try_global::<crate::AppSettings>().map(|state| {
+                let settings = &state.settings;
+                (
+                    settings.sidebar_width,
+                    settings.details_size,
+                    settings.dock,
+                    settings.diff_layout,
+                    settings.mono_font_size,
+                )
+            })
+        else {
+            return;
+        };
+        self.sidebar_width = sidebar_width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        self.dock = resolve_dock(dock, f32::from(window.viewport_size().width));
+        self.details_size = details_size
+            .map(|size| clamp_details(size, self.dock))
+            .unwrap_or_else(|| dock_default(self.dock));
+        self.diff_layout = diff_layout;
+        self.mono_cell = window
+            .text_system()
+            .ch_advance(
+                window.text_system().resolve_font(&gpui::font(FONT_MONO)),
+                px(f32::from(mono_size)),
+            )
+            .unwrap_or(self.mono_cell);
+    }
+
+    /// Whether dropping this parked view loses nothing: no job whose outcome
+    /// would vanish (network jobs have a token nothing can cancel) and no
+    /// dialog or commit message draft with input in it.
+    pub(crate) fn is_evictable(&self, cx: &App) -> bool {
+        self.network.is_none()
+            && !self.ref_action_running
+            && !self.background_fetch_running
+            && !self.changes.read(cx).is_busy()
+            && self.ref_dialog.is_none()
+            && self.merge_dialog.is_none()
+            && self.pr_dialog.is_none()
+            && self.account_modal.is_none()
+            && !self.changes.read(cx).has_draft(cx)
+    }
+
+    /// Prefixes a job's toast with the repository name while the view is
+    /// parked, so the message is not taken for the visible repository's.
+    fn job_toast_text(&self, text: String) -> String {
+        if self.active {
+            text
+        } else {
+            format!("{}: {text}", self.repo_name)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_state_for_test(&self) -> ParkState {
+        ParkState {
+            active: self.active,
+            watch_root: self.watch_root.is_some(),
+            background_fetch: self.background_fetch_task.is_some(),
+            ci_timer: self.ci_timer.is_some(),
+            check_generation: self.check_generation,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_draft_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.changes
+            .update(cx, |changes, cx| changes.set_message_for_test(text, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidebar_open_for_test(&self) -> bool {
+        self.sidebar_open
+    }
+
+    /// Marks the view as running a ref operation, so eviction skips it.
+    #[cfg(test)]
+    pub(crate) fn set_busy_for_test(&mut self, busy: bool) {
+        self.ref_action_running = busy;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_window_activated_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_window_activated(window, cx);
+    }
+
     /// Fetches on activation when the background fetch is on and the last
     /// fetch is at least [`ACTIVATION_FETCH_MIN`] old. Returns whether a fetch
     /// tick was attempted (the tick itself still skips while a job runs).
     fn fetch_on_activation(&mut self, cx: &mut Context<Self>) -> bool {
-        if !background_fetch_enabled(cx)
+        if !self.active
+            || !background_fetch_enabled(cx)
             || !fetch_due(self.last_fetch, Instant::now(), ACTIVATION_FETCH_MIN)
         {
             return false;
@@ -1316,7 +1557,9 @@ impl RepositoryView {
     /// Starts the file watcher for `root` once per root (never in tests: the
     /// wiring is tested by calling [`Self::on_watch_signal`] directly).
     fn ensure_watcher(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if cfg!(test) || self.watch_root.as_ref() == Some(&root) {
+        // The history observer calls this on every notify (also its 60 s
+        // clock), so a parked or not yet settled view must stay out of it.
+        if !self.active || !self.watch_settled || self.watch_root.as_ref() == Some(&root) {
             return;
         }
         self.watch_root = Some(root.clone());
@@ -1328,6 +1571,11 @@ impl RepositoryView {
     /// runs on the background executor; a start that is superseded meanwhile is
     /// dropped when it finishes.
     fn start_watcher(&mut self, root: PathBuf, mode: WatchMode, cx: &mut Context<Self>) {
+        // Never in tests: the wiring is tested by calling `on_watch_signal`
+        // directly. `watch_root` is still recorded by the caller.
+        if cfg!(test) {
+            return;
+        }
         let Ok(git) = self.git.clone() else {
             return;
         };
@@ -3392,7 +3640,10 @@ impl RepositoryView {
 
     /// One background fetch, skipped while another network action runs.
     fn background_fetch_tick(&mut self, cx: &mut Context<Self>) {
-        if !background_fetch_enabled(cx) || self.network.is_some() || self.background_fetch_running
+        if !self.active
+            || !background_fetch_enabled(cx)
+            || self.network.is_some()
+            || self.background_fetch_running
         {
             return;
         }
@@ -3662,7 +3913,7 @@ impl RepositoryView {
                 Ok(outcome) => {
                     toast::show(
                         ui::ToastKind::Ok,
-                        run.job.done_message(&outcome),
+                        self.job_toast_text(run.job.done_message(&outcome)),
                         window,
                         cx,
                     );
@@ -3839,7 +4090,7 @@ impl RepositoryView {
         }
         toast::show(
             ui::ToastKind::Error,
-            network_ops::friendly_error(error),
+            self.job_toast_text(network_ops::friendly_error(error)),
             window,
             cx,
         );
@@ -4155,7 +4406,7 @@ impl RepositoryView {
     }
 
     /// Reloads everything a remote change can affect.
-    fn reload_after_network(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_after_network(&mut self, cx: &mut Context<Self>) {
         self.reload_history(cx);
         self.changes.update(cx, |changes, cx| changes.refresh(cx));
         self.refresh_with(PrTrigger::AfterNetwork, cx);
@@ -4818,6 +5069,14 @@ impl RepositoryView {
     }
 
     fn repo_menu_entries(&self, cx: &Context<Self>) -> Vec<MenuEntry> {
+        if let Some(chrome) = &self.project {
+            return project_panel::switcher_entries(
+                chrome,
+                self.current_branch(cx).map(SharedString::from),
+                &project_panel::recent_repos(cx),
+                &self.workspace,
+            );
+        }
         let recent = cx
             .try_global::<crate::AppSettings>()
             .map(|state| state.settings.recent.clone())
@@ -5011,17 +5270,31 @@ impl RepositoryView {
                 view.update(cx, |view, cx| view.open_repo_menu(window, cx));
             }
         };
-        let repo_switcher = switcher(
-            "repo-switcher",
-            IconName::Folder,
-            Some(self.repo_name.clone()),
-            layout.repo_name,
-            layout.item_pad,
-            (ui::t!("repo.toolbar.switch_repository"), None),
-            self.repo_bounds.clone(),
-            repo_click,
-            colors,
-        );
+        let repo_switcher = match &self.project {
+            Some(chrome) => project_panel::titlebar_button(
+                chrome.name.clone(),
+                self.repo_name.clone(),
+                layout.repo_name,
+                layout.item_pad,
+                crate::settings_ui::keybindings::key_cap(cx, "repo_switcher"),
+                self.repo_bounds.clone(),
+                repo_click,
+                colors,
+            )
+            .into_any_element(),
+            None => switcher(
+                "repo-switcher",
+                IconName::Folder,
+                Some(self.repo_name.clone()),
+                layout.repo_name,
+                layout.item_pad,
+                (ui::t!("repo.toolbar.switch_repository"), None),
+                self.repo_bounds.clone(),
+                repo_click,
+                colors,
+            )
+            .into_any_element(),
+        };
 
         let branch_click = {
             let view = cx.entity();
@@ -5368,6 +5641,15 @@ impl RepositoryView {
         let colors = cx.theme().colors;
         let worktrees_mode = self.view == ViewMode::Worktrees;
         let panel = worktrees_mode.then(|| self.worktree_panel(cx));
+        // A project window starts the sidebar with its repositories.
+        let project_panel = self.project.as_ref().map(|chrome| {
+            project_panel::panel(
+                chrome,
+                self.current_branch(cx).map(SharedString::from),
+                cx.theme().row_height,
+                colors,
+            )
+        });
         // The Repository / PRs tabs exist while a remote can take requests;
         // the PRs tab replaces the filter and the tree.
         self.sync_pr_targets(cx);
@@ -5523,6 +5805,7 @@ impl RepositoryView {
             .bg(colors.sidebar)
             .border_r_1()
             .border_color(colors.border)
+            .when_some(project_panel, |this, panel| this.child(panel))
             .child(self.render_view_nav(cx))
             .when_some(tabs, |this, tabs| this.child(tabs))
             .when(!show_prs, |this| {
@@ -6874,7 +7157,8 @@ impl RepositoryView {
     /// Starts the 30 s re-check while a commit on screen has pending checks and
     /// the window is active. The loop ends itself when neither holds.
     fn ensure_ci_timer(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !ci_status_enabled(cx)
+        if !self.active
+            || !ci_status_enabled(cx)
             || self.ci_timer.is_some()
             || !window.is_window_active()
             || !self.hosting.has_pending_ci(
@@ -6902,7 +7186,7 @@ impl RepositoryView {
 
     /// One tick of the re-check; says whether the timer goes on.
     fn ci_timer_tick(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        if !ci_status_enabled(cx) {
+        if !self.active || !ci_status_enabled(cx) {
             self.ci_timer = None;
             return false;
         }
@@ -7608,7 +7892,11 @@ impl Render for RepositoryView {
                 view.push_branch(window, cx);
             }))
             .when(uses_title_strip(), |column| {
-                column.child(title_strip(self.repo_name.clone(), cx))
+                let title = match &self.project {
+                    Some(chrome) => project_panel::strip_title(&chrome.name, &self.repo_name),
+                    None => self.repo_name.clone(),
+                };
+                column.child(title_strip(title, cx))
             })
             .child(toolbar)
             .child(body)
@@ -8680,6 +8968,7 @@ mod tests {
                             repo.path().to_path_buf(),
                             Ok(git.clone()),
                             weak,
+                            true,
                             window,
                             cx,
                         )

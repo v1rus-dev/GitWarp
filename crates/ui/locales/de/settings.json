@@ -334,6 +334,7 @@
   "settings.keybindings.action.prev": "Vorheriger Commit",
   "settings.keybindings.action.pull": "Pull",
   "settings.keybindings.action.push": "Push",
+  "settings.keybindings.action.repo_switcher": "Repository wechseln",
   "settings.keybindings.action.search": "Commits suchen",
   "settings.keybindings.action.settings": "Einstellungen öffnen",
   "settings.keybindings.action.sidebar": "Seitenleiste umschalten",

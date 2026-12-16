@@ -37,6 +37,8 @@ mod open_dialog;
 mod palette;
 mod pr_logic;
 mod pr_panel;
+mod project_panel;
+mod project_session;
 mod projects;
 mod recent_state;
 mod ref_dialog;
@@ -231,6 +233,18 @@ Options:
 
 Without REPO the welcome screen opens.";
 
+/// The project `OnLaunch::Last` reopens: the one that was open when the app
+/// closed, if it still exists.
+fn launch_project(settings: &Settings) -> Option<String> {
+    if settings.on_launch != settings::OnLaunch::Last {
+        return None;
+    }
+    settings
+        .last_project
+        .clone()
+        .filter(|id| settings.projects.iter().any(|project| project.id == *id))
+}
+
 /// The first recent entry to reopen on launch: an existing folder that is not a
 /// linked worktree (older versions recorded those; Recent never lists them
 /// now, so reopening one would be a surprise). Both checks are cheap file-system
@@ -292,8 +306,15 @@ fn main() {
         })
         .map_err(Arc::new);
 
+    // `OnLaunch::Last` reopens the project that was open, else the last
+    // repository; a repository on the command line wins over both.
+    let project = match path {
+        Some(_) => None,
+        None => launch_project(&loaded),
+    };
     let path = match path {
         Some(path) => Some(path),
+        None if project.is_some() => None,
         None if loaded.on_launch == settings::OnLaunch::Last => {
             last_repository(&loaded.recent, |p| p.is_dir(), git_core::is_linked_worktree)
         }
@@ -375,6 +396,13 @@ fn main() {
                     cx,
                     &keys("worktree_switcher", "ctrl-alt-w"),
                     repo_view::OpenWorktreeSwitcher,
+                    None,
+                ),
+                // The repository / project switcher dropdown.
+                ui::actions::key_binding(
+                    cx,
+                    &keys("repo_switcher", "ctrl-alt-r"),
+                    repo_view::OpenRepoSwitcher,
                     None,
                 ),
                 ui::actions::key_binding(cx, "secondary-shift-s", repo_view::StashChanges, None),
@@ -464,7 +492,7 @@ fn main() {
                 async {}
             })
             .detach();
-            let window_size = if path.is_some() {
+            let window_size = if path.is_some() || project.is_some() {
                 size(px(1200.), px(800.))
             } else {
                 size(px(960.), px(680.))
@@ -489,7 +517,10 @@ fn main() {
                 },
                 |window, cx| {
                     ui::theme::follow_system(window, cx);
-                    cx.new(|cx| Workspace::new(path, git, git_choice, window, cx))
+                    cx.new(|cx| match &project {
+                        Some(id) => Workspace::new_project(id, git, git_choice, window, cx),
+                        None => Workspace::new(path, git, git_choice, window, cx),
+                    })
                 },
             )
             .expect("failed to open the main window");
@@ -546,6 +577,34 @@ mod tests {
             path: path.map(Into::into),
             git,
         })
+    }
+
+    #[test]
+    fn launch_reopens_the_last_project_only_when_asked_and_present() {
+        let record = |id: &str| projects::ProjectRecord {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            folder: None,
+            repos: vec![projects::ProjectRepo {
+                path: PathBuf::from("/r"),
+            }],
+            last_repo: None,
+            last_opened: 0,
+            hidden_tabs: Vec::new(),
+            dismissed_found: Vec::new(),
+        };
+        let mut settings = Settings {
+            on_launch: settings::OnLaunch::Last,
+            projects: vec![record("p1")],
+            last_project: Some("p1".to_owned()),
+            ..Settings::default()
+        };
+        assert_eq!(launch_project(&settings), Some("p1".to_owned()));
+        settings.last_project = Some("gone".to_owned());
+        assert_eq!(launch_project(&settings), None);
+        settings.last_project = Some("p1".to_owned());
+        settings.on_launch = settings::OnLaunch::Welcome;
+        assert_eq!(launch_project(&settings), None);
     }
 
     #[test]

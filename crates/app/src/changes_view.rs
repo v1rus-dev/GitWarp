@@ -430,6 +430,12 @@ impl ChangesView {
             .map(|file| (selection.side, file.path.clone()))
     }
 
+    /// Whether the commit message holds text the user typed (a blank message
+    /// is not a draft).
+    pub(crate) fn has_draft(&self, cx: &App) -> bool {
+        !self.message.read(cx).text().trim().is_empty()
+    }
+
     /// Whether an operation of this view (stage, commit, discard...) is running.
     pub fn is_busy(&self) -> bool {
         self.busy

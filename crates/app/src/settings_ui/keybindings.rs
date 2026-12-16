@@ -31,7 +31,7 @@ impl Action {
     }
 }
 
-pub const ACTIONS: [Action; 15] = [
+pub const ACTIONS: [Action; 16] = [
     Action {
         id: "palette",
         group: "General",
@@ -73,6 +73,12 @@ pub const ACTIONS: [Action; 15] = [
         group: "Repository",
         name: "settings.keybindings.action.worktree_switcher",
         default: "ctrl-alt-w",
+    },
+    Action {
+        id: "repo_switcher",
+        group: "Repository",
+        name: "settings.keybindings.action.repo_switcher",
+        default: "ctrl-alt-r",
     },
     Action {
         id: "fetch",
@@ -171,9 +177,9 @@ pub fn key_cap(cx: &gpui::App, id: &str) -> Option<String> {
         .filter(|keys| !keys.is_empty());
     let Some(keys) = custom else {
         // The defaults are bound as `secondary-` (Cmd on macOS) in `main.rs`,
-        // except the worktree switcher, which is a literal Ctrl+Alt+W.
+        // except the worktree and repository switchers, literal Ctrl+Alt keys.
         let cap = display(action.default);
-        return Some(if id == "worktree_switcher" {
+        return Some(if matches!(id, "worktree_switcher" | "repo_switcher") {
             cap
         } else {
             ui::kbd::platform_label(&cap).to_string()

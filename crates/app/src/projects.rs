@@ -228,6 +228,46 @@ pub fn set_last_repo(projects: &mut [ProjectRecord], id: &str, repo: &Path, now:
     true
 }
 
+/// Why a repository cannot be removed from a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveRepoError {
+    /// The project is not stored (any more).
+    UnknownProject,
+    /// The path is not one of the project's repositories.
+    UnknownRepo,
+    /// A project keeps at least one repository.
+    LastRepo,
+}
+
+/// Removes the repository `repo` from the project `id`; the folder on disk is
+/// not touched. The repository is forgotten wherever else the record keeps it
+/// (last used, hidden tabs, dismissed finds).
+pub fn remove_repo(
+    projects: &mut [ProjectRecord],
+    id: &str,
+    repo: &Path,
+) -> Result<(), RemoveRepoError> {
+    let project = projects
+        .iter_mut()
+        .find(|project| project.id == id)
+        .ok_or(RemoveRepoError::UnknownProject)?;
+    let index = project
+        .repos
+        .iter()
+        .position(|r| r.path == repo)
+        .ok_or(RemoveRepoError::UnknownRepo)?;
+    if project.repos.len() < 2 {
+        return Err(RemoveRepoError::LastRepo);
+    }
+    project.repos.remove(index);
+    if project.last_repo.as_deref() == Some(repo) {
+        project.last_repo = None;
+    }
+    project.hidden_tabs.retain(|path| path != repo);
+    project.dismissed_found.retain(|path| path != repo);
+    Ok(())
+}
+
 /// The project that was made from exactly this scanned `folder`.
 pub fn project_for_folder<'a>(
     projects: &'a [ProjectRecord],
@@ -638,5 +678,35 @@ mod tests {
                 main: Some("api".to_owned())
             }
         );
+    }
+
+    #[test]
+    fn remove_repo_forgets_the_repository_and_keeps_the_last_one() {
+        let mut projects = vec![project("p1", "web")];
+        projects[0].repos.push(ProjectRepo {
+            path: PathBuf::from("/r/b"),
+        });
+        projects[0].last_repo = Some(PathBuf::from("/r/b"));
+        projects[0].hidden_tabs = paths(&["/r/b"]);
+        projects[0].dismissed_found = paths(&["/r/b", "/r/z"]);
+
+        assert_eq!(
+            remove_repo(&mut projects, "nope", Path::new("/r/b")),
+            Err(RemoveRepoError::UnknownProject)
+        );
+        assert_eq!(
+            remove_repo(&mut projects, "p1", Path::new("/r/x")),
+            Err(RemoveRepoError::UnknownRepo)
+        );
+        assert_eq!(remove_repo(&mut projects, "p1", Path::new("/r/b")), Ok(()));
+        assert_eq!(projects[0].repos.len(), 1);
+        assert_eq!(projects[0].last_repo, None);
+        assert!(projects[0].hidden_tabs.is_empty());
+        assert_eq!(projects[0].dismissed_found, paths(&["/r/z"]));
+        assert_eq!(
+            remove_repo(&mut projects, "p1", Path::new("/r/a")),
+            Err(RemoveRepoError::LastRepo)
+        );
+        assert_eq!(projects[0].repos.len(), 1);
     }
 }

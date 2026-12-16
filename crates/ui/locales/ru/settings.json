@@ -336,6 +336,7 @@
   "settings.keybindings.action.prev": "Предыдущий коммит",
   "settings.keybindings.action.pull": "Pull",
   "settings.keybindings.action.push": "Push",
+  "settings.keybindings.action.repo_switcher": "Переключить репозиторий",
   "settings.keybindings.action.search": "Поиск коммитов",
   "settings.keybindings.action.settings": "Открыть настройки",
   "settings.keybindings.action.sidebar": "Переключить боковую панель",

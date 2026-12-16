@@ -103,3 +103,39 @@ pub(crate) fn open_workspace(
         .expect("the window's root view is the workspace");
     (cx, workspace)
 }
+
+/// Stores a project over `repos` in a fresh settings global (no file, no
+/// background fetch, empty Recent) and returns its id. Call it before
+/// [`open_workspace`].
+pub(crate) fn seed_project(cx: &mut TestAppContext, name: &str, repos: &[PathBuf]) -> String {
+    cx.update(|cx| {
+        let mut settings = crate::settings::Settings {
+            background_fetch: false,
+            ..crate::settings::Settings::default()
+        };
+        let id = crate::projects::create_project(&mut settings.projects, name, None, repos, 0)
+            .expect("a valid project");
+        cx.set_global(crate::AppSettings {
+            path: None,
+            settings,
+            save_in_flight: false,
+            dirty: false,
+        });
+        id
+    })
+}
+
+/// Opens the project `id` in `workspace` and waits for its first repository.
+pub(crate) fn open_project(
+    workspace: &Entity<Workspace>,
+    id: &str,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::project_session::ProjectSession> {
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_project(id, window, cx))
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.update(|_, cx| workspace.read(cx).project_for_test())
+        .expect("the project is open")
+}
