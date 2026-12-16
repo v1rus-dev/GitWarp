@@ -268,6 +268,104 @@ pub fn remove_repo(
     Ok(())
 }
 
+/// Appends `paths` to the repositories of the project `id`, skipping those it
+/// already has (and repeats in `paths`). An added repository is no longer a
+/// dismissed find. Returns how many were added.
+pub fn add_repos(projects: &mut [ProjectRecord], id: &str, paths: &[PathBuf]) -> usize {
+    let Some(project) = projects.iter_mut().find(|project| project.id == id) else {
+        return 0;
+    };
+    let mut added = 0;
+    for path in paths {
+        if project.repos.iter().any(|repo| repo.path == *path) {
+            continue;
+        }
+        project.repos.push(ProjectRepo { path: path.clone() });
+        project
+            .dismissed_found
+            .retain(|dismissed| dismissed != path);
+        added += 1;
+    }
+    added
+}
+
+/// What [`relocate_repo`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relocated {
+    /// The new path is the old one: nothing changed.
+    Unchanged,
+    /// The repository now has the new path, at its old position.
+    Moved,
+    /// The project already had the new path: the old entry was dropped.
+    Merged,
+}
+
+/// Points the repository `old` of the project `id` at `new` (Locate…). The
+/// position in the list, the last-used mark and a hidden tab move with it; when
+/// the project already holds `new`, the `old` entry goes instead, so the list
+/// stays free of duplicates. `None` when the project or `old` is unknown.
+pub fn relocate_repo(
+    projects: &mut [ProjectRecord],
+    id: &str,
+    old: &Path,
+    new: &Path,
+) -> Option<Relocated> {
+    let project = projects.iter_mut().find(|project| project.id == id)?;
+    let index = project.repos.iter().position(|repo| repo.path == old)?;
+    if old == new {
+        return Some(Relocated::Unchanged);
+    }
+    let merged = project.repos.iter().any(|repo| repo.path == new);
+    if merged {
+        project.repos.remove(index);
+    } else {
+        project.repos[index].path = new.to_path_buf();
+    }
+    if project.last_repo.as_deref() == Some(old) {
+        project.last_repo = Some(new.to_path_buf());
+    }
+    let was_hidden = project.hidden_tabs.iter().any(|path| path == old);
+    project.hidden_tabs.retain(|path| path != old);
+    if was_hidden && !merged && !project.hidden_tabs.iter().any(|path| path == new) {
+        project.hidden_tabs.push(new.to_path_buf());
+    }
+    project
+        .dismissed_found
+        .retain(|path| path != old && path != new);
+    Some(if merged {
+        Relocated::Merged
+    } else {
+        Relocated::Moved
+    })
+}
+
+/// Remembers that the rescan banner was dismissed for `paths`.
+pub fn dismiss_found(projects: &mut [ProjectRecord], id: &str, paths: &[PathBuf]) {
+    let Some(project) = projects.iter_mut().find(|project| project.id == id) else {
+        return;
+    };
+    for path in paths {
+        if !project.dismissed_found.contains(path) {
+            project.dismissed_found.push(path.clone());
+        }
+    }
+}
+
+/// The repositories a rescan newly found: `scanned` minus what the project
+/// already has minus what was dismissed, in the scan's order.
+pub fn rescan_diff(
+    scanned: &[PathBuf],
+    existing: &[ProjectRepo],
+    dismissed: &[PathBuf],
+) -> Vec<PathBuf> {
+    scanned
+        .iter()
+        .filter(|path| !existing.iter().any(|repo| repo.path == **path))
+        .filter(|path| !dismissed.contains(path))
+        .cloned()
+        .collect()
+}
+
 /// What hiding a tab did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HideTab {
@@ -492,6 +590,111 @@ mod tests {
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join(".git/HEAD"), head).unwrap();
         repo
+    }
+
+    fn two_repo_project() -> Vec<ProjectRecord> {
+        let mut record = project("p1", "web");
+        record.repos = paths(&["/r/a", "/r/b", "/r/c"])
+            .into_iter()
+            .map(|path| ProjectRepo { path })
+            .collect();
+        vec![record]
+    }
+
+    fn repo_paths(projects: &[ProjectRecord]) -> Vec<PathBuf> {
+        projects[0].repos.iter().map(|r| r.path.clone()).collect()
+    }
+
+    #[test]
+    fn rescan_finds_what_is_neither_in_the_project_nor_dismissed() {
+        let existing: Vec<ProjectRepo> = paths(&["/w/a", "/w/b"])
+            .into_iter()
+            .map(|path| ProjectRepo { path })
+            .collect();
+        let scanned = paths(&["/w/a", "/w/b", "/w/c", "/w/d"]);
+        assert_eq!(
+            rescan_diff(&scanned, &existing, &paths(&["/w/d"])),
+            paths(&["/w/c"])
+        );
+        assert_eq!(
+            rescan_diff(&scanned, &existing, &[]),
+            paths(&["/w/c", "/w/d"])
+        );
+        assert!(rescan_diff(&paths(&["/w/a"]), &existing, &[]).is_empty());
+    }
+
+    #[test]
+    fn dismissing_remembers_each_path_once() {
+        let mut projects = two_repo_project();
+        dismiss_found(&mut projects, "p1", &paths(&["/w/x", "/w/y"]));
+        dismiss_found(&mut projects, "p1", &paths(&["/w/y", "/w/z"]));
+        assert_eq!(
+            projects[0].dismissed_found,
+            paths(&["/w/x", "/w/y", "/w/z"])
+        );
+    }
+
+    #[test]
+    fn adding_repos_appends_and_skips_known_paths() {
+        let mut projects = two_repo_project();
+        projects[0].dismissed_found = paths(&["/r/d"]);
+        let added = add_repos(
+            &mut projects,
+            "p1",
+            &paths(&["/r/b", "/r/d", "/r/d", "/r/e"]),
+        );
+        assert_eq!(added, 2);
+        assert_eq!(
+            repo_paths(&projects),
+            paths(&["/r/a", "/r/b", "/r/c", "/r/d", "/r/e"])
+        );
+        assert!(projects[0].dismissed_found.is_empty());
+        assert_eq!(add_repos(&mut projects, "nope", &paths(&["/r/f"])), 0);
+    }
+
+    #[test]
+    fn relocating_keeps_the_order_and_the_last_repo() {
+        let mut projects = two_repo_project();
+        projects[0].last_repo = Some(PathBuf::from("/r/b"));
+        projects[0].hidden_tabs = paths(&["/r/b"]);
+        let outcome = relocate_repo(
+            &mut projects,
+            "p1",
+            Path::new("/r/b"),
+            Path::new("/moved/b"),
+        );
+        assert_eq!(outcome, Some(Relocated::Moved));
+        assert_eq!(repo_paths(&projects), paths(&["/r/a", "/moved/b", "/r/c"]));
+        assert_eq!(projects[0].last_repo, Some(PathBuf::from("/moved/b")));
+        assert_eq!(projects[0].hidden_tabs, paths(&["/moved/b"]));
+    }
+
+    #[test]
+    fn relocating_onto_a_known_path_merges() {
+        let mut projects = two_repo_project();
+        projects[0].last_repo = Some(PathBuf::from("/r/a"));
+        let outcome = relocate_repo(&mut projects, "p1", Path::new("/r/a"), Path::new("/r/c"));
+        assert_eq!(outcome, Some(Relocated::Merged));
+        assert_eq!(repo_paths(&projects), paths(&["/r/b", "/r/c"]));
+        assert_eq!(projects[0].last_repo, Some(PathBuf::from("/r/c")));
+    }
+
+    #[test]
+    fn relocating_to_the_same_or_an_unknown_path() {
+        let mut projects = two_repo_project();
+        assert_eq!(
+            relocate_repo(&mut projects, "p1", Path::new("/r/a"), Path::new("/r/a")),
+            Some(Relocated::Unchanged)
+        );
+        assert_eq!(
+            relocate_repo(&mut projects, "p1", Path::new("/r/x"), Path::new("/r/y")),
+            None
+        );
+        assert_eq!(
+            relocate_repo(&mut projects, "p9", Path::new("/r/a"), Path::new("/r/y")),
+            None
+        );
+        assert_eq!(repo_paths(&projects), paths(&["/r/a", "/r/b", "/r/c"]));
     }
 
     #[test]

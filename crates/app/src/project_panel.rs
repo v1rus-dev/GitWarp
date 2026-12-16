@@ -19,7 +19,7 @@ use gpui::{
 };
 
 use ui::menu::MenuHeader;
-use ui::metrics::{FONT_MONO, FS_BASE, FS_SM, FS_XS, R_SM, R_XS};
+use ui::metrics::{FONT_MONO, FS_BASE, FS_SM, FS_XS, R_MD, R_SM, R_XS};
 use ui::theme::ThemeColors;
 use ui::{Button, ButtonSize, EmptyState, Icon, IconName, MenuEntry, MenuItem, Progress, Tooltip};
 
@@ -54,8 +54,48 @@ pub(crate) type BulkFn = Rc<dyn Fn(BulkKind, Option<Vec<PathBuf>>, &mut Window, 
 /// Opens the context menu of a repository at the pointer.
 pub(crate) type RepoMenuFn = Rc<dyn Fn(PathBuf, Point<Pixels>, &mut Window, &mut App)>;
 
-/// Fetch, Pull or Push of one repository; always deferred.
-pub(crate) type RepoActionFn = Rc<dyn Fn(BulkKind, PathBuf, &mut Window, &mut App)>;
+/// What a repository's context menu can do to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepoCommand {
+    /// Fetch, Pull or Push.
+    Bulk(BulkKind),
+    OpenWindow,
+    Reveal,
+    CopyPath,
+    /// Remove from the project (the folder is not touched).
+    Remove,
+    /// Point a missing repository at its new folder.
+    Locate,
+}
+
+/// A command on one repository; always deferred.
+pub(crate) type RepoActionFn = Rc<dyn Fn(RepoCommand, PathBuf, &mut Window, &mut App)>;
+
+/// What the project menu and the rescan banner can do; always deferred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectAction {
+    AddRepo,
+    Rescan,
+    Rename,
+    /// Back to Welcome.
+    Close,
+    /// Asks, then deletes the project and goes back to Welcome.
+    RemoveProject,
+    /// The banner's Add: opens the dialog listing the new repositories.
+    AddFound,
+    /// The banner's Dismiss.
+    DismissFound,
+}
+
+pub(crate) type ProjectActionFn = Rc<dyn Fn(ProjectAction, &mut Window, &mut App)>;
+
+/// The rescan banner: how many new repositories sit in the project's folder.
+#[derive(Clone)]
+pub(crate) struct FoundBanner {
+    pub count: usize,
+    /// The folder, `~`-shortened.
+    pub folder: SharedString,
+}
 
 /// The height of the tab strip and of its tabs.
 const STRIP_H: f32 = 30.;
@@ -75,6 +115,8 @@ pub(crate) struct TabsState {
     pub overflow: Rc<Cell<bool>>,
     pub chip_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub overflow_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The panel header's "…" button.
+    pub actions_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// One repository of the project, as the panel and the dropdown list it.
@@ -118,6 +160,11 @@ pub(crate) struct ProjectChrome {
     pub show_tab: SwitchFn,
     /// Opens the strip's project menu (the chip).
     pub project_menu: MenuFn,
+    /// Opens the panel header's project menu ("…").
+    pub actions_menu: MenuFn,
+    pub project_action: ProjectActionFn,
+    /// New repositories a rescan found and that were not dismissed.
+    pub found: Option<FoundBanner>,
     /// Opens the strip's list of all repositories.
     pub overflow_menu: MenuFn,
     /// The Overview replaces the repository's content in the centre.
@@ -208,7 +255,8 @@ pub(crate) fn panel(
         .child(twisty)
         .child(name)
         .child(div().flex_1())
-        .children(bulk_buttons("project-panel", chrome));
+        .children(bulk_buttons("project-panel", chrome))
+        .child(actions_button(chrome));
 
     let mut panel = div()
         .id("project-panel")
@@ -222,6 +270,9 @@ pub(crate) fn panel(
         .border_color(colors.border)
         .child(header);
     if !chrome.collapsed {
+        if let Some(found) = &chrome.found {
+            panel = panel.child(found_banner(found, chrome.project_action.clone(), colors));
+        }
         let rows = chrome.rows.iter().enumerate().map(|(index, row)| {
             let branch = if row.path == chrome.current {
                 current_branch.clone().or_else(|| row.branch.clone())
@@ -253,6 +304,109 @@ pub(crate) fn panel(
         );
     }
     panel
+}
+
+/// The panel header's "…" button, which opens the project menu under itself.
+fn actions_button(chrome: &ProjectChrome) -> impl IntoElement {
+    let menu = chrome.actions_menu.clone();
+    let bounds = chrome.tabs.actions_bounds.clone();
+    let read = bounds.clone();
+    div()
+        .debug_selector(|| "project-panel-actions".to_owned())
+        .relative()
+        .flex_none()
+        .child(
+            Button::ghost("project-panel-actions")
+                .size(ButtonSize::Xs)
+                .label("…")
+                .tooltip(ui::t!("projects.panel.actions_tip"))
+                .on_click(move |_, window, cx| {
+                    if let Some(anchor) = read.get() {
+                        menu(anchor, window, cx);
+                    }
+                }),
+        )
+        .child(
+            canvas(
+                |bounds, _, _| bounds,
+                move |_, painted, _, _| bounds.set(Some(painted)),
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+/// The rescan banner under the panel header (and at the top of the Overview in
+/// the tab layout): Info icon, "N new repositories in folder", Add and Dismiss.
+pub(crate) fn found_banner(
+    found: &FoundBanner,
+    act: ProjectActionFn,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    let (add, dismiss) = (act.clone(), act);
+    div()
+        .id("project-found")
+        .debug_selector(|| "project-found".to_owned())
+        .mx(px(8.))
+        .mt(px(2.))
+        .mb(px(6.))
+        .px(px(8.))
+        .py(px(6.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .border_1()
+        .border_color(colors.accent.opacity(0.45))
+        .rounded(R_MD)
+        .bg(colors.accent_soft)
+        .text_size(FS_SM)
+        .text_color(colors.text)
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .mt(px(1.))
+                        .child(Icon::new(IconName::Info).size(px(14.)).color(colors.accent)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .gap(px(4.))
+                        .child(div().flex_none().font_weight(FontWeight::BOLD).child(
+                            ui::i18n::t_count("projects.found.banner", found.count as u64, &[]),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(ui::t!("projects.found.in", folder = found.folder.clone())),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(
+                    Button::primary("project-found-add")
+                        .size(ButtonSize::Small)
+                        .label(ui::t!("projects.found.add"))
+                        .on_click(move |_, window, cx| add(ProjectAction::AddFound, window, cx)),
+                )
+                .child(
+                    Button::new("project-found-dismiss")
+                        .size(ButtonSize::Small)
+                        .label(ui::t!("projects.found.dismiss"))
+                        .on_click(move |_, window, cx| {
+                            dismiss(ProjectAction::DismissFound, window, cx)
+                        }),
+                ),
+        )
 }
 
 /// The icon buttons Fetch all and Pull all of the panel's header and the tab
@@ -318,28 +472,71 @@ pub(crate) fn bulk_progress(
         )
 }
 
-/// The context menu of a repository: Fetch, Pull and Push. `busy` disables
-/// them while a run goes.
+/// The context menu of a repository. A folder that exists gets Open in new
+/// window, Fetch / Pull / Push (`busy` disables them while a run goes),
+/// Reveal, Copy path and Remove from project; a missing one only Locate… and
+/// Remove from project.
 pub(crate) fn repo_menu_entries(
     path: &std::path::Path,
+    missing: bool,
     busy: bool,
     run: RepoActionFn,
 ) -> Vec<MenuEntry> {
-    [BulkKind::Fetch, BulkKind::Pull, BulkKind::Push]
-        .into_iter()
-        .map(|kind| {
-            let run = run.clone();
-            let path = path.to_path_buf();
-            let mut item = MenuItem::new(kind.noun())
-                .icon(kind.icon())
-                .disabled(busy)
-                .action(move |window, cx| run(kind, path.clone(), window, cx));
-            if busy {
-                item = item.hint(ui::t!("projects.bulk.skip.busy"));
-            }
-            MenuEntry::Item(item)
-        })
-        .collect()
+    let item = |label: SharedString, icon: IconName, command: RepoCommand| {
+        let run = run.clone();
+        let path = path.to_path_buf();
+        MenuItem::new(label)
+            .icon(icon)
+            .action(move |window, cx| run(command, path.clone(), window, cx))
+    };
+    let remove = MenuEntry::Item(
+        item(
+            ui::t!("projects.missing.remove"),
+            IconName::Trash,
+            RepoCommand::Remove,
+        )
+        .danger(),
+    );
+    if missing {
+        return vec![
+            MenuEntry::Item(item(
+                ui::t!("welcome.recent.menu.locate"),
+                IconName::Folder,
+                RepoCommand::Locate,
+            )),
+            MenuEntry::Separator,
+            remove,
+        ];
+    }
+    let mut entries = vec![
+        MenuEntry::Item(item(
+            ui::t!("welcome.recent.menu.open_window"),
+            IconName::External,
+            RepoCommand::OpenWindow,
+        )),
+        MenuEntry::Separator,
+    ];
+    for kind in [BulkKind::Fetch, BulkKind::Pull, BulkKind::Push] {
+        let mut bulk = item(kind.noun(), kind.icon(), RepoCommand::Bulk(kind)).disabled(busy);
+        if busy {
+            bulk = bulk.hint(ui::t!("projects.bulk.skip.busy"));
+        }
+        entries.push(MenuEntry::Item(bulk));
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Item(item(
+        ui::t!("welcome.recent.menu.reveal"),
+        IconName::Folder,
+        RepoCommand::Reveal,
+    )));
+    entries.push(MenuEntry::Item(item(
+        ui::t!("welcome.recent.menu.copy_path"),
+        IconName::Copy,
+        RepoCommand::CopyPath,
+    )));
+    entries.push(MenuEntry::Separator);
+    entries.push(remove);
+    entries
 }
 
 /// One repository row: icon, name, the branch in mono and the status glyphs.
@@ -360,7 +557,6 @@ fn repo_row(
     let path = row.path.clone();
     let key_path = row.path.clone();
     let menu_path = row.path.clone();
-    let missing = row.missing;
     let key_switch = switch.clone();
     let tooltip = if row.missing {
         format!(
@@ -422,9 +618,7 @@ fn repo_row(
         })
         .on_click(move |_, window, cx| switch(path.clone(), window, cx))
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            if !missing {
-                repo_menu(menu_path.clone(), event.position, window, cx);
-            }
+            repo_menu(menu_path.clone(), event.position, window, cx);
         })
         .on_key_down(move |event, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -697,6 +891,20 @@ pub(crate) fn tabs_strip(
             )
     });
 
+    let add_tab = {
+        let act = chrome.project_action.clone();
+        div()
+            .debug_selector(|| "project-tabs-add".to_owned())
+            .flex_none()
+            .child(
+                Button::ghost("project-tabs-add")
+                    .size(ButtonSize::Xs)
+                    .icon_only(IconName::Plus)
+                    .tooltip(ui::t!("projects.tabs.add_tip"))
+                    .on_click(move |_, window, cx| act(ProjectAction::AddRepo, window, cx)),
+            )
+    };
+
     let hint = div()
         .min_w_0()
         .flex()
@@ -770,6 +978,7 @@ pub(crate) fn tabs_strip(
         .child(separator)
         .child(row)
         .children(overflow)
+        .child(add_tab)
         .child(div().flex_1())
         .child(hint)
         .child(measure)
@@ -804,7 +1013,6 @@ fn tab(
     let switch = chrome.switch.clone();
     let repo_menu = chrome.repo_menu.clone();
     let menu_path = row.path.clone();
-    let missing = row.missing;
     let hide_middle = chrome.hide_tab.clone();
     let hide_button = chrome.hide_tab.clone();
     let (switch_path, middle_path, button_path) =
@@ -873,9 +1081,7 @@ fn tab(
         .tooltip(Tooltip::text(tooltip))
         .on_click(move |_, window, cx| switch(switch_path.clone(), window, cx))
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            if !missing {
-                repo_menu(menu_path.clone(), event.position, window, cx);
-            }
+            repo_menu(menu_path.clone(), event.position, window, cx);
         })
         .on_aux_click(move |event, window, cx| {
             if event.is_middle_click() {
@@ -908,31 +1114,74 @@ fn tab(
         .child(close)
 }
 
-/// The chip's menu: the project's repositories, then Close project.
-pub(crate) fn chip_entries(
-    chrome: &ProjectChrome,
-    current_branch: Option<SharedString>,
-    workspace: &WeakEntity<Workspace>,
-) -> Vec<MenuEntry> {
-    let mut entries = vec![MenuEntry::Header(MenuHeader::new(chrome.name.clone()))];
-    entries.extend(repo_entries(chrome, current_branch, false));
-    entries.push(MenuEntry::Separator);
+/// The project menu. With `top` (the tab strip's chip) it starts with Fetch all
+/// and Pull all; both menus go on with Push all, Add repository…, Rescan folder
+/// (only for a project with a folder), Rename project…, Open overview, then
+/// Close project and Remove project….
+pub(crate) fn project_entries(chrome: &ProjectChrome, top: bool) -> Vec<MenuEntry> {
+    let busy = chrome.bulk.busy();
+    let mut entries = Vec::new();
+    let kinds: &[BulkKind] = if top {
+        &[BulkKind::Fetch, BulkKind::Pull, BulkKind::Push]
+    } else {
+        &[BulkKind::Push]
+    };
+    for &kind in kinds {
+        let run = chrome.run_bulk.clone();
+        let mut item = MenuItem::new(kind.button_label(None))
+            .icon(kind.icon())
+            .disabled(busy)
+            .action(move |window, cx| run(kind, None, window, cx));
+        if busy {
+            item = item.hint(ui::t!("projects.bulk.skip.busy"));
+        }
+        entries.push(MenuEntry::Item(item));
+    }
+    let act = |label: SharedString, icon: IconName, action: ProjectAction| {
+        let run = chrome.project_action.clone();
+        MenuItem::new(label)
+            .icon(icon)
+            .action(move |window, cx| run(action, window, cx))
+    };
+    entries.push(MenuEntry::Item(act(
+        ui::t!("projects.menu.add_repo"),
+        IconName::Plus,
+        ProjectAction::AddRepo,
+    )));
+    if chrome.folder.is_some() {
+        entries.push(MenuEntry::Item(act(
+            ui::t!("projects.menu.rescan"),
+            IconName::Sync,
+            ProjectAction::Rescan,
+        )));
+    }
+    entries.push(MenuEntry::Item(act(
+        ui::t!("projects.menu.rename_project"),
+        IconName::Edit,
+        ProjectAction::Rename,
+    )));
     let set_overview = chrome.set_overview.clone();
     entries.push(MenuEntry::Item(
         MenuItem::new(ui::t!("projects.menu.open_overview"))
             .icon(IconName::Tasklist)
             .action(move |window, cx| set_overview(true, window, cx)),
     ));
-    let workspace = workspace.clone();
+    entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::Item(
-        MenuItem::new(ui::t!("projects.menu.close_project"))
-            .icon(IconName::X)
-            .shortcut(ui::kbd::platform_label("Ctrl+Shift+W"))
-            .action(move |window, cx| {
-                workspace
-                    .update(cx, |workspace, cx| workspace.show_welcome(window, cx))
-                    .ok();
-            }),
+        act(
+            ui::t!("projects.menu.close_project"),
+            IconName::X,
+            ProjectAction::Close,
+        )
+        .shortcut(ui::kbd::platform_label("Ctrl+Shift+W")),
+    ));
+    entries.push(MenuEntry::Item(
+        act(
+            ui::t!("projects.menu.remove_project"),
+            IconName::Trash,
+            ProjectAction::RemoveProject,
+        )
+        .danger(),
     ));
     entries
 }
@@ -1183,10 +1432,12 @@ pub(crate) fn switcher_entries(
     entries
 }
 
-/// The centre of a project window whose repository folder is gone.
+/// The centre of a project window whose repository folder is gone: Locate…
+/// and Remove from project.
 pub(crate) fn missing_state(
     name: SharedString,
     path: &std::path::Path,
+    on_locate: CallbackFn,
     on_remove: CallbackFn,
     colors: ThemeColors,
 ) -> impl IntoElement {
@@ -1202,11 +1453,28 @@ pub(crate) fn missing_state(
         )
         .actions(
             div()
-                .debug_selector(|| "project-remove-missing".to_owned())
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
                 .child(
-                    Button::new("project-remove-missing")
-                        .label(ui::t!("projects.missing.remove"))
-                        .on_click(move |_, window, cx| on_remove(window, cx)),
+                    div()
+                        .debug_selector(|| "project-locate-missing".to_owned())
+                        .child(
+                            Button::new("project-locate-missing")
+                                .icon(IconName::Folder)
+                                .label(ui::t!("welcome.recent.menu.locate"))
+                                .on_click(move |_, window, cx| on_locate(window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "project-remove-missing".to_owned())
+                        .child(
+                            Button::new("project-remove-missing")
+                                .label(ui::t!("projects.missing.remove"))
+                                .on_click(move |_, window, cx| on_remove(window, cx)),
+                        ),
                 ),
         )
 }

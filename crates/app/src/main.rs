@@ -6,6 +6,7 @@
 mod about_dialog;
 mod accounts;
 mod activity_strip;
+mod add_repo_dialog;
 mod app_icon;
 mod app_menu;
 mod bulk_details_dialog;
@@ -51,6 +52,7 @@ mod ref_ops;
 mod remote_accounts;
 mod repo_view;
 mod repo_watch;
+mod rescan;
 mod settings;
 mod settings_ui;
 mod sidebar;

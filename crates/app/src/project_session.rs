@@ -27,21 +27,29 @@ use gpui::{
     Subscription, Task, WeakEntity, Window,
 };
 
-use git_core::{Error, Git};
+use git_core::{Error, FoundRepo, Git, Repo};
 use ui::metrics::{FONT_UI, FS_BASE, FS_SM, R_SM, STATUS};
 use ui::theme::ActiveTheme;
 use ui::{menu, toast, Button, Icon, IconName, ToastKind, Tooltip};
+
+use crate::add_repo_dialog::{self, AddFn, AddRepoDialog};
+use crate::format::{display_path, home_dir};
+use crate::open_dialog::{pick_folder, Browse};
+use crate::rescan::{self, AddManyFn, NewFoundDialog, Scanned};
+use crate::welcome::{locate_outcome, LocateOutcome};
+use crate::welcome_projects::{self, RenameDialog};
 
 use crate::project_bulk::{self, BulkKind, Finish, Prepared, ProjectBulk, RepoOutcome};
 use crate::project_overview::{
     OpenFileFn, OpenHistoryFn, OverviewData, OverviewRepo, ProjectOverview,
 };
 use crate::project_panel::{
-    self, project_window_title, strip_title, BulkFn, CallbackFn, MenuFn, OverviewFn, PanelRow,
-    ProjectChrome, RepoActionFn, RepoMenuFn, SwitchFn, TabsState,
+    self, project_window_title, strip_title, BulkFn, CallbackFn, FoundBanner, MenuFn, OverviewFn,
+    PanelRow, ProjectAction, ProjectActionFn, ProjectChrome, RepoActionFn, RepoCommand, RepoMenuFn,
+    SwitchFn, TabsState,
 };
 use crate::project_status::{ProjectStatus, RepoStatus};
-use crate::projects::{self, HideTab, ProjectLayout, ProjectRecord, RemoveRepoError};
+use crate::projects::{self, HideTab, ProjectLayout, ProjectRecord, Relocated, RemoveRepoError};
 use crate::repo_view::RepositoryView;
 use crate::workspace::{
     git_label, git_tooltip, inline_window_controls, repo_name, title_strip, titlebar_end,
@@ -146,6 +154,14 @@ pub(crate) struct ProjectSession {
     /// Repositories whose last bulk run failed, with the job and the reason
     /// (their panel glyph); gone with the session.
     failures: HashMap<PathBuf, (BulkKind, String)>,
+    /// What the last rescan found that is neither in the project nor
+    /// dismissed: the banner's repositories.
+    found: Vec<FoundRepo>,
+    /// Bumped per rescan, so only the newest answer is applied.
+    rescan_generation: u64,
+    add_dialog: Option<Entity<AddRepoDialog>>,
+    found_dialog: Option<Entity<NewFoundDialog>>,
+    rename_dialog: Option<Entity<RenameDialog>>,
     _status: Subscription,
     _activation: Subscription,
     _settings: Subscription,
@@ -198,6 +214,11 @@ impl ProjectSession {
             refresh_tasks: HashMap::new(),
             bulk: ProjectBulk::default(),
             failures: HashMap::new(),
+            found: Vec::new(),
+            rescan_generation: 0,
+            add_dialog: None,
+            found_dialog: None,
+            rename_dialog: None,
             _status: status_observer,
             _activation: activation,
             _settings: settings,
@@ -222,6 +243,8 @@ impl ProjectSession {
                     Some(target) => this.activate(target, window, cx),
                     None => cx.notify(),
                 }
+                // Once per session, silently: a banner says what is new.
+                this.rescan(false, window, cx);
             })
             .ok();
         })
@@ -615,7 +638,15 @@ impl ProjectSession {
         let project_menu: MenuFn = Rc::new(move |anchor, window, cx| {
             project_weak
                 .update(cx, |session, cx| {
-                    session.open_project_menu(anchor, window, cx)
+                    session.open_project_menu(anchor, true, window, cx)
+                })
+                .ok();
+        });
+        let actions_weak = weak.clone();
+        let actions_menu: MenuFn = Rc::new(move |anchor, window, cx| {
+            actions_weak
+                .update(cx, |session, cx| {
+                    session.open_project_menu(anchor, false, window, cx)
                 })
                 .ok();
         });
@@ -648,6 +679,9 @@ impl ProjectSession {
             show_tab,
             network_ok,
             project_menu,
+            actions_menu,
+            project_action: self.project_action_fn(cx),
+            found: self.found_banner(),
             overflow_menu,
             overview_active: self.overview_active,
             overview: self.overview.clone(),
@@ -718,6 +752,10 @@ impl ProjectSession {
             bulk: self.bulk.view(),
             run_bulk: self.run_bulk_fn(cx),
             repo_menu: self.repo_menu_fn(cx),
+            found: (self.layout == ProjectLayout::Tabs)
+                .then(|| self.found_banner())
+                .flatten(),
+            project_action: self.project_action_fn(cx),
         }
     }
 
@@ -985,9 +1023,9 @@ impl ProjectSession {
     }
 
     /// A context menu item on one repository (deferred).
-    fn request_repo_action(
+    fn request_repo_command(
         session: &WeakEntity<Self>,
-        kind: BulkKind,
+        command: RepoCommand,
         path: PathBuf,
         window: &mut Window,
         cx: &mut App,
@@ -996,7 +1034,7 @@ impl ProjectSession {
         window.defer(cx, move |window, cx| {
             session
                 .update(cx, |session, cx| {
-                    session.repo_action(kind, path, window, cx)
+                    session.repo_command(command, path, window, cx)
                 })
                 .ok();
         });
@@ -1008,8 +1046,8 @@ impl ProjectSession {
             || matches!(self.status.read(cx).status(path), Some(RepoStatus::Missing))
     }
 
-    /// The Fetch / Pull / Push menu of a repository. A missing folder has none
-    /// (the rest of the menu comes with the project actions).
+    /// The context menu of a repository: the full one, or Locate… and Remove
+    /// from project for a missing folder.
     fn open_repo_menu(
         &mut self,
         path: PathBuf,
@@ -1017,15 +1055,56 @@ impl ProjectSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.repo_is_missing(&path, cx) {
+        let missing = self.repo_is_missing(&path, cx);
+        let weak = cx.weak_entity();
+        let run: RepoActionFn = Rc::new(move |command, path, window, cx| {
+            ProjectSession::request_repo_command(&weak, command, path, window, cx);
+        });
+        let entries = project_panel::repo_menu_entries(&path, missing, self.bulk.is_busy(), run);
+        menu::open_context_menu(position, entries, window, cx);
+    }
+
+    /// Runs a context menu command on the repository at `path`.
+    fn repo_command(
+        &mut self,
+        command: RepoCommand,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_repo(&path) {
             return;
         }
-        let weak = cx.weak_entity();
-        let run: RepoActionFn = Rc::new(move |kind, path, window, cx| {
-            ProjectSession::request_repo_action(&weak, kind, path, window, cx);
-        });
-        let entries = project_panel::repo_menu_entries(&path, self.bulk.is_busy(), run);
-        menu::open_context_menu(position, entries, window, cx);
+        match command {
+            RepoCommand::Bulk(kind) => self.repo_action(kind, path, window, cx),
+            RepoCommand::OpenWindow => {
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.open_repository_window(path, window, cx)
+                    })
+                    .ok();
+            }
+            RepoCommand::Reveal => {
+                cx.reveal_path(&path);
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!(
+                        "projects.repo.revealed",
+                        path = display_path(&path, home_dir().as_deref())
+                    ),
+                    window,
+                    cx,
+                );
+            }
+            RepoCommand::CopyPath => crate::copy_with_toast(
+                path.display().to_string(),
+                ui::t!("welcome.recent.toast.path_copied"),
+                window,
+                cx,
+            ),
+            RepoCommand::Remove => self.remove_repo(path, window, cx),
+            RepoCommand::Locate => self.locate(path, window, cx),
+        }
     }
 
     /// Fetch, Pull or Push of one repository. The shown repository does it
@@ -1301,16 +1380,17 @@ impl ProjectSession {
         crate::bulk_details_dialog::open(kind, rows, retry, window, cx);
     }
 
-    /// The chip's menu of the tab strip.
+    /// The project menu under `anchor`: the chip's (`top`, with Fetch all and
+    /// Pull all) or the panel header's.
     fn open_project_menu(
         &mut self,
         anchor: Bounds<gpui::Pixels>,
+        top: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let chrome = self.chrome(cx);
-        let branch = self.current_branch(cx);
-        let entries = project_panel::chip_entries(&chrome, branch, &self.workspace);
+        let entries = project_panel::project_entries(&chrome, top);
         menu::open_dropdown(anchor, entries, window, cx);
     }
 
@@ -1354,26 +1434,418 @@ impl ProjectSession {
         menu::open_dropdown(anchor, entries, window, cx);
     }
 
-    /// "Remove from project" of the missing-folder state. The settings change
-    /// makes the session show the next repository.
+    /// "Remove from project" of the missing-folder state.
     fn remove_missing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Active::Missing(path) = &self.active else {
             return;
         };
         let path = path.clone();
+        self.remove_repo(path, window, cx);
+    }
+
+    /// Removes a repository from the project (the folder on disk is not
+    /// touched). The last one is refused. When it was the shown one, the
+    /// settings change makes the session show the next repository.
+    fn remove_repo(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.record.id.clone();
         let mut outcome = None;
         crate::update_settings(cx, |settings| {
             outcome = Some(projects::remove_repo(&mut settings.projects, &id, &path));
         });
-        if outcome == Some(Err(RemoveRepoError::LastRepo)) {
+        match outcome {
+            Some(Err(RemoveRepoError::LastRepo)) => {
+                toast::show(
+                    ToastKind::Warn,
+                    ui::t!("projects.toast.last_repo"),
+                    window,
+                    cx,
+                );
+            }
+            Some(Ok(())) => {
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!(
+                        "projects.repo.removed",
+                        name = repo_name(&path),
+                        project = self.record.name.clone()
+                    ),
+                    window,
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /* ----------------------- project management ----------------------- */
+
+    /// The callback behind the project menu and the rescan banner.
+    fn project_action_fn(&self, cx: &mut Context<Self>) -> ProjectActionFn {
+        let weak = cx.weak_entity();
+        Rc::new(move |action, window, cx| {
+            ProjectSession::request_action(&weak, action, window, cx);
+        })
+    }
+
+    /// Runs a project action (deferred: the menus and the banner call it from
+    /// inside handlers of the shown view).
+    fn request_action(
+        session: &WeakEntity<Self>,
+        action: ProjectAction,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let session = session.clone();
+        window.defer(cx, move |window, cx| {
+            session
+                .update(cx, |session, cx| session.run_action(action, window, cx))
+                .ok();
+        });
+    }
+
+    fn run_action(&mut self, action: ProjectAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            ProjectAction::AddRepo => self.open_add_dialog(window, cx),
+            ProjectAction::Rescan => self.rescan(true, window, cx),
+            ProjectAction::Rename => self.open_rename_dialog(window, cx),
+            ProjectAction::Close => self.project_deleted(window, cx),
+            ProjectAction::RemoveProject => self.confirm_remove_project(window, cx),
+            ProjectAction::AddFound => self.open_found_dialog(window, cx),
+            ProjectAction::DismissFound => self.dismiss_found(cx),
+        }
+    }
+
+    /// The banner's data while a rescan's finds wait.
+    fn found_banner(&self) -> Option<FoundBanner> {
+        let folder = self.record.folder.as_deref()?;
+        (!self.found.is_empty()).then(|| FoundBanner {
+            count: self.found.len(),
+            folder: display_path(folder, home_dir().as_deref()).into(),
+        })
+    }
+
+    /// Rename project…: the Welcome screen's dialog. The settings change
+    /// renames the window.
+    fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.read(cx).layer_gone(window, cx))
+        {
+            return;
+        }
+        let after: Rc<dyn Fn(&mut App)> = Rc::new(|_| {});
+        self.rename_dialog = Some(welcome_projects::open_rename(
+            self.record.id.clone(),
+            self.record.name.clone(),
+            after,
+            window,
+            cx,
+        ));
+    }
+
+    /// Remove project…: asks, deletes the record and goes back to Welcome.
+    fn confirm_remove_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        welcome_projects::confirm_remove_project(
+            self.record.id.clone(),
+            self.record.name.clone(),
+            move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| workspace.show_welcome(window, cx))
+                    .ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Add repository…: the dialog; the repository is added when it is confirmed.
+    fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .add_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.read(cx).layer_gone(window, cx))
+        {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let on_add: AddFn = Rc::new(move |path, window, cx| {
+            weak.update(cx, |session, cx| session.add_repos(vec![path], window, cx))
+                .ok();
+        });
+        self.add_dialog = Some(add_repo_dialog::open(
+            self.record.id.clone(),
+            self.record.name.clone().into(),
+            on_add,
+            window,
+            cx,
+        ));
+    }
+
+    /// Adds repositories to the project (in the order given, after the
+    /// existing ones). Nothing is switched: the new rows get their status read.
+    fn add_repos(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.record.id.clone();
+        let mut added = 0;
+        let list = paths.clone();
+        crate::update_settings(cx, |settings| {
+            added = projects::add_repos(&mut settings.projects, &id, &list);
+        });
+        self.found.retain(|found| !paths.contains(&found.path));
+        self.push_chrome(cx);
+        cx.notify();
+        let project = self.record.name.clone();
+        let text = match (paths.as_slice(), added) {
+            (_, 0) => return,
+            ([only], _) => ui::t!(
+                "projects.add.toast",
+                name = repo_name(only),
+                project = project
+            ),
+            _ => ui::i18n::t_count(
+                "projects.found.added",
+                added as u64,
+                &[("project", &project)],
+            ),
+        };
+        toast::show(ToastKind::Ok, text, window, cx);
+    }
+
+    /// Rescan folder: looks below the project's folder (off the UI thread) for
+    /// repositories that are not in the project and not dismissed. `manual`
+    /// says so with toasts; the silent run on open only shows the banner.
+    fn rescan(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.record.folder.clone() else {
+            return;
+        };
+        if manual {
             toast::show(
-                ToastKind::Warn,
-                ui::t!("projects.toast.last_repo"),
+                ToastKind::Info,
+                ui::t!(
+                    "projects.rescan.scanning",
+                    folder = display_path(&folder, home_dir().as_deref())
+                ),
                 window,
                 cx,
             );
         }
+        self.rescan_generation += 1;
+        let generation = self.rescan_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { rescan::scan(&folder) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish_rescan(generation, scanned, manual, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_rescan(
+        &mut self,
+        generation: u64,
+        scanned: Scanned,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Another rescan was asked for meanwhile.
+        if generation != self.rescan_generation {
+            return;
+        }
+        let repos = match scanned {
+            Scanned::Repos(repos) => repos,
+            Scanned::Missing => {
+                if manual {
+                    toast::show(
+                        ToastKind::Warn,
+                        ui::t!("projects.add.error_missing"),
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+        };
+        let paths: Vec<PathBuf> = repos.iter().map(|repo| repo.path.clone()).collect();
+        let new = projects::rescan_diff(&paths, &self.record.repos, &self.record.dismissed_found);
+        self.found = repos
+            .into_iter()
+            .filter(|repo| new.contains(&repo.path))
+            .collect();
+        if manual {
+            let text = if self.found.is_empty() {
+                ui::t!("projects.rescan.none")
+            } else {
+                ui::i18n::t_count("projects.rescan.found", self.found.len() as u64, &[])
+            };
+            toast::show(ToastKind::Info, text, window, cx);
+        }
+        self.push_chrome(cx);
+        cx.notify();
+    }
+
+    /// The banner's Add: the dialog listing the new repositories, all ticked.
+    fn open_found_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.record.folder.clone() else {
+            return;
+        };
+        if self.found.is_empty()
+            || self
+                .found_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.read(cx).layer_gone(window, cx))
+        {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let on_add: AddManyFn = Rc::new(move |paths, window, cx| {
+            weak.update(cx, |session, cx| session.add_repos(paths, window, cx))
+                .ok();
+        });
+        let label = display_path(&folder, home_dir().as_deref()).into();
+        self.found_dialog = Some(rescan::open(
+            &folder,
+            label,
+            &self.found,
+            on_add,
+            window,
+            cx,
+        ));
+    }
+
+    /// The banner's Dismiss: these repositories stay out of the banner until
+    /// they are added by hand.
+    fn dismiss_found(&mut self, cx: &mut Context<Self>) {
+        let id = self.record.id.clone();
+        let paths: Vec<PathBuf> = self.found.drain(..).map(|repo| repo.path).collect();
+        crate::update_settings(cx, |settings| {
+            projects::dismiss_found(&mut settings.projects, &id, &paths);
+        });
+        self.push_chrome(cx);
+        cx.notify();
+    }
+
+    /// Locate… on a missing repository: pick its new folder, which must be a
+    /// repository root and not a linked worktree.
+    fn locate(&mut self, old: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = pick_folder(cx);
+        let git = self.git.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match picked.await {
+                Browse::Picked(Some(path)) => path,
+                Browse::Picked(None) | Browse::Cancelled => return,
+                Browse::Failed(message) => {
+                    this.update_in(cx, |_, window, cx| {
+                        crate::new_project_dialog::picker_failed(message, window, cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn({
+                    let picked = picked.clone();
+                    async move {
+                        match git {
+                            Ok(git) => {
+                                let opened =
+                                    Repo::open(git, &picked).map(|repo| repo.root().to_path_buf());
+                                locate_outcome(&picked, opened, git_core::is_linked_worktree)
+                            }
+                            Err(error) => LocateOutcome::Failed(error.to_string()),
+                        }
+                    }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish_locate(old, picked, outcome, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The end of [`Self::locate`]: a repository root replaces the entry (the
+    /// settings change turns the missing state into a live view), anything
+    /// else is an error toast.
+    fn finish_locate(
+        &mut self,
+        old: PathBuf,
+        picked: PathBuf,
+        outcome: LocateOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let home = home_dir();
+        let root = match outcome {
+            LocateOutcome::Repository(root) => root,
+            LocateOutcome::NotRepository => {
+                toast::show(
+                    ToastKind::Error,
+                    ui::t!(
+                        "welcome.recent.toast.locate_not_repo",
+                        path = display_path(&picked, home.as_deref())
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            LocateOutcome::LinkedWorktree => {
+                toast::show(
+                    ToastKind::Error,
+                    ui::t!(
+                        "welcome.recent.toast.locate_worktree",
+                        path = display_path(&picked, home.as_deref())
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            LocateOutcome::Failed(error) => {
+                toast::show(
+                    ToastKind::Error,
+                    ui::t!("welcome.recent.toast.locate_failed", error = error),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        let id = self.record.id.clone();
+        let mut relocated = None;
+        crate::update_settings(cx, |settings| {
+            relocated = projects::relocate_repo(&mut settings.projects, &id, &old, &root);
+        });
+        let Some(relocated) = relocated else {
+            return;
+        };
+        if relocated == Relocated::Unchanged {
+            // The same folder: nothing in the record changes, so look at it again.
+            self.probes.remove(&old);
+            if self.current_path() == Some(old.as_path()) {
+                self.begin_switch(old, window, cx);
+            } else {
+                self.probe_added(vec![old], window, cx);
+            }
+        }
+        toast::show(
+            ToastKind::Ok,
+            ui::t!(
+                "projects.repo.located",
+                name = repo_name(&root),
+                path = display_path(&root, home.as_deref())
+            ),
+            window,
+            cx,
+        );
     }
 
     /// The missing-folder state: the project's own titlebar, the panel to
@@ -1470,6 +1942,14 @@ impl ProjectSession {
                 .update(cx, |session, cx| session.remove_missing(window, cx))
                 .ok();
         });
+        let locate_weak = cx.weak_entity();
+        let locate_path = path.clone();
+        let on_locate: CallbackFn = Rc::new(move |window, cx| {
+            let path = locate_path.clone();
+            locate_weak
+                .update(cx, |session, cx| session.locate(path, window, cx))
+                .ok();
+        });
         let tabs_layout = chrome.layout == ProjectLayout::Tabs;
         let strip = tabs_layout.then(|| project_panel::tabs_strip(&chrome, cx.entity_id(), colors));
         let sidebar = div()
@@ -1497,6 +1977,7 @@ impl ProjectSession {
                 .child(project_panel::missing_state(
                     name.clone(),
                     &path,
+                    on_locate,
                     on_remove,
                     colors,
                 ))
@@ -1601,6 +2082,22 @@ impl ProjectSession {
         self.status.read(cx).status(path).cloned()
     }
 
+    /// The repositories the banner lists.
+    #[cfg(test)]
+    pub(crate) fn found_for_test(&self) -> Vec<PathBuf> {
+        self.found.iter().map(|repo| repo.path.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_dialog_for_test(&self) -> Option<Entity<AddRepoDialog>> {
+        self.add_dialog.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn found_dialog_for_test(&self) -> Option<Entity<NewFoundDialog>> {
+        self.found_dialog.clone()
+    }
+
     /// Whether the window shows the missing-folder state.
     #[cfg(test)]
     pub(crate) fn shows_missing_for_test(&self) -> bool {
@@ -1679,7 +2176,12 @@ mod tests {
     }
 
     fn open_paths(paths: &[PathBuf], cx: &mut TestAppContext) -> Window {
-        let id = test_support::seed_project(cx, "web", paths);
+        open_in(None, paths, cx)
+    }
+
+    /// Opens a project that was scanned from `folder`.
+    fn open_in(folder: Option<PathBuf>, paths: &[PathBuf], cx: &mut TestAppContext) -> Window {
+        let id = test_support::seed_project_in(cx, "web", folder, paths);
         let (mut cx, workspace) = test_support::open_workspace(test_support::git(), cx);
         let session = test_support::open_project(&workspace, &id, &mut cx);
         Window {
@@ -2856,5 +3358,354 @@ mod tests {
         set_layout(&mut win, ProjectLayout::Tabs);
         assert!(win.cx.debug_bounds("project-tabs-fetch-all").is_some());
         assert!(win.cx.debug_bounds("project-tabs-pull-all").is_some());
+    }
+
+    /* ----------------------- project management ----------------------- */
+
+    /// A folder for scanned repositories, removed on drop.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("gitwarp-tree-{name}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("create the tree");
+            Self(projects::canonical_root(&root))
+        }
+
+        /// A repository with a commit at `name` below the folder.
+        fn repo(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            git_core::Repo::init(test_support::git(), &path).expect("init");
+            commit(&path, "a.txt", "one");
+            path
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_action(win: &mut Window, action: ProjectAction) {
+        let weak = win.session.downgrade();
+        win.cx
+            .update(|window, cx| ProjectSession::request_action(&weak, action, window, cx));
+        settle(win);
+    }
+
+    fn stored_project(win: &mut Window) -> ProjectRecord {
+        let id = win.id.clone();
+        win.cx.update(|_, cx| {
+            crate::welcome_projects::with_projects(cx, |projects| {
+                projects
+                    .iter()
+                    .find(|project| project.id == id)
+                    .cloned()
+                    .expect("the project is stored")
+            })
+        })
+    }
+
+    fn stored_paths(win: &mut Window) -> Vec<PathBuf> {
+        stored_project(win)
+            .repos
+            .into_iter()
+            .map(|repo| repo.path)
+            .collect()
+    }
+
+    fn found(win: &mut Window) -> Vec<PathBuf> {
+        win.session.read_with(&win.cx, |s, _| s.found_for_test())
+    }
+
+    #[gpui::test]
+    fn removing_the_last_repository_is_refused(cx: &mut TestAppContext) {
+        let a = repo("last-a");
+        let mut win = open(&[&a], cx);
+        let path = a.path().to_path_buf();
+        win.session
+            .update_in(&mut win.cx, |s, window, cx| s.remove_repo(path, window, cx));
+        settle(&mut win);
+        assert!(toast_texts(&mut win).contains(
+            &"A project keeps at least one repository. Remove the project instead.".to_owned()
+        ));
+        assert_eq!(stored_paths(&mut win), vec![a.path().to_path_buf()]);
+        assert_eq!(win.active_path(), Some(a.path().to_path_buf()));
+    }
+
+    #[gpui::test]
+    fn removing_the_shown_repository_switches_to_another_and_says_so(cx: &mut TestAppContext) {
+        let (a, b) = (repo("rmc-a"), repo("rmc-b"));
+        let mut win = open(&[&a, &b], cx);
+        let path = a.path().to_path_buf();
+        let name = repo_name(&path);
+        win.session
+            .update_in(&mut win.cx, |s, window, cx| s.remove_repo(path, window, cx));
+        settle(&mut win);
+        assert!(toast_texts(&mut win).contains(&format!(
+            "Removed {name} from web. The folder on disk is not touched."
+        )));
+        assert_eq!(stored_paths(&mut win), vec![b.path().to_path_buf()]);
+        assert_eq!(win.active_path(), Some(b.path().to_path_buf()));
+        assert!(a.path().is_dir(), "the folder on disk stays");
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_enables_its_button_only_for_a_valid_folder(cx: &mut TestAppContext) {
+        let (a, b) = (repo("add-a"), repo("add-b"));
+        let plain = std::env::temp_dir().join(format!("gitwarp-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&plain).expect("create the plain folder");
+        let mut win = open(&[&a], cx);
+        run_action(&mut win, ProjectAction::AddRepo);
+        let dialog = win
+            .session
+            .read_with(&win.cx, |s, _| s.add_dialog_for_test())
+            .expect("the dialog is open");
+        let can_add = |win: &mut Window| dialog.read_with(&win.cx, |d, _| d.can_add());
+        assert!(!can_add(&mut win), "nothing typed yet");
+
+        for (folder, expected) in [
+            (plain.clone(), false),
+            (a.path().to_path_buf(), false),
+            (b.path().to_path_buf(), true),
+        ] {
+            dialog.update(&mut win.cx, |d, cx| d.set_folder(folder, cx));
+            settle(&mut win);
+            assert_eq!(can_add(&mut win), expected);
+        }
+
+        // Adding appends the row and reads its status; the window stays put.
+        win.cx
+            .update(|window, cx| dialog.update(cx, |d, cx| d.submit(window, cx)));
+        settle(&mut win);
+        let added = projects::canonical_root(b.path());
+        assert_eq!(
+            stored_paths(&mut win),
+            vec![a.path().to_path_buf(), added.clone()]
+        );
+        assert_eq!(win.active_path(), Some(a.path().to_path_buf()));
+        assert!(win
+            .cx
+            .update(|_, cx| win.session.read(cx).status_for_test(&added, cx))
+            .is_some());
+        let name = repo_name(&added);
+        assert!(toast_texts(&mut win).contains(&format!("Added {name} to web")));
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[gpui::test]
+    fn a_rescan_shows_the_banner_and_add_adds_the_new_repository(cx: &mut TestAppContext) {
+        let tree = Tree::new("rescan");
+        let a = tree.repo("a");
+        let mut win = open_in(Some(tree.0.clone()), std::slice::from_ref(&a), cx);
+        assert!(found(&mut win).is_empty(), "nothing is new yet");
+        assert!(win.cx.debug_bounds("project-found").is_none());
+
+        let b = tree.repo("b");
+        run_action(&mut win, ProjectAction::Rescan);
+        assert_eq!(found(&mut win), vec![b.clone()]);
+        assert!(win.cx.debug_bounds("project-found").is_some());
+        let texts = toast_texts(&mut win);
+        assert!(texts.iter().any(|text| text.starts_with("Scanning ")));
+        assert!(texts.contains(&"1 new repository found".to_owned()));
+
+        run_action(&mut win, ProjectAction::AddFound);
+        let dialog = win
+            .session
+            .read_with(&win.cx, |s, _| s.found_dialog_for_test())
+            .expect("the dialog is open");
+        win.cx
+            .update(|window, cx| dialog.update(cx, |d, cx| d.submit(window, cx)));
+        settle(&mut win);
+        assert_eq!(stored_paths(&mut win), vec![a.clone(), b.clone()]);
+        assert!(found(&mut win).is_empty());
+        assert!(win.cx.debug_bounds("project-found").is_none());
+        assert_eq!(win.active_path(), Some(a));
+    }
+
+    #[gpui::test]
+    fn dismissing_the_banner_persists_and_hides_those_repositories(cx: &mut TestAppContext) {
+        let tree = Tree::new("dismiss");
+        let a = tree.repo("a");
+        let mut win = open_in(Some(tree.0.clone()), &[a], cx);
+        let b = tree.repo("b");
+        run_action(&mut win, ProjectAction::Rescan);
+        assert_eq!(found(&mut win), vec![b.clone()]);
+
+        run_action(&mut win, ProjectAction::DismissFound);
+        assert!(found(&mut win).is_empty());
+        assert_eq!(stored_project(&mut win).dismissed_found, vec![b]);
+
+        run_action(&mut win, ProjectAction::Rescan);
+        assert!(found(&mut win).is_empty(), "dismissed stays out");
+        assert!(toast_texts(&mut win).contains(&"No new repositories".to_owned()));
+    }
+
+    #[gpui::test]
+    fn the_scan_on_open_is_silent_and_shows_the_banner(cx: &mut TestAppContext) {
+        let tree = Tree::new("onopen");
+        let a = tree.repo("a");
+        let b = tree.repo("b");
+        let mut win = open_in(Some(tree.0.clone()), &[a], cx);
+        settle(&mut win);
+        assert_eq!(found(&mut win), vec![b]);
+        assert!(win.cx.debug_bounds("project-found").is_some());
+        assert!(
+            toast_texts(&mut win).is_empty(),
+            "no toast for the silent scan"
+        );
+    }
+
+    #[gpui::test]
+    fn locate_relocates_a_missing_repository_and_shows_it_live(cx: &mut TestAppContext) {
+        let (b, c) = (repo("loc-b"), repo("loc-c"));
+        let missing = std::env::temp_dir().join(format!("gitwarp-loc-gone-{}", std::process::id()));
+        let mut win = open_paths(&[missing.clone(), b.path().to_path_buf()], cx);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.shows_missing_for_test()));
+        assert!(win.cx.debug_bounds("project-locate-missing").is_some());
+
+        // A folder that is no repository is refused.
+        let plain = std::env::temp_dir();
+        win.session.update_in(&mut win.cx, |s, window, cx| {
+            s.finish_locate(
+                missing.clone(),
+                plain,
+                LocateOutcome::NotRepository,
+                window,
+                cx,
+            )
+        });
+        settle(&mut win);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.shows_missing_for_test()));
+
+        let root = c.path().to_path_buf();
+        let (old, picked) = (missing.clone(), root.clone());
+        win.session.update_in(&mut win.cx, |s, window, cx| {
+            s.finish_locate(
+                old,
+                picked.clone(),
+                LocateOutcome::Repository(picked),
+                window,
+                cx,
+            )
+        });
+        settle(&mut win);
+        assert_eq!(
+            stored_paths(&mut win),
+            vec![root.clone(), b.path().to_path_buf()]
+        );
+        assert!(!win
+            .session
+            .read_with(&win.cx, |s, _| s.shows_missing_for_test()));
+        assert_eq!(win.active_path(), Some(root.clone()));
+        assert!(toast_texts(&mut win)
+            .iter()
+            .any(|text| text.starts_with(&format!("Located {}: ", repo_name(&root)))));
+    }
+
+    #[gpui::test]
+    fn remove_project_from_the_window_returns_to_welcome(cx: &mut TestAppContext) {
+        let (a, b) = (repo("rp-a"), repo("rp-b"));
+        let mut win = open(&[&a, &b], cx);
+        run_action(&mut win, ProjectAction::RemoveProject);
+        assert!(
+            win.workspace
+                .read_with(&win.cx, |w, _| w.welcome_for_test().is_none()),
+            "nothing happens before the confirmation"
+        );
+        win.cx.update(crate::confirm_dialog::confirm_last_for_test);
+        settle(&mut win);
+        assert!(win
+            .workspace
+            .read_with(&win.cx, |w, _| w.welcome_for_test().is_some()));
+        assert!(win.cx.update(|_, cx| {
+            crate::welcome_projects::with_projects(cx, <[ProjectRecord]>::is_empty)
+        }));
+        assert_eq!(win.last_project(), None);
+    }
+
+    #[gpui::test]
+    fn close_project_returns_to_welcome_and_keeps_the_project(cx: &mut TestAppContext) {
+        let (a, b) = (repo("cp-a"), repo("cp-b"));
+        let mut win = open(&[&a, &b], cx);
+        run_action(&mut win, ProjectAction::Close);
+        assert!(win
+            .workspace
+            .read_with(&win.cx, |w, _| w.welcome_for_test().is_some()));
+        assert_eq!(
+            win.cx.update(|_, cx| {
+                crate::welcome_projects::with_projects(cx, <[ProjectRecord]>::len)
+            }),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn the_project_menu_lists_its_entries_by_context(cx: &mut TestAppContext) {
+        let tree = Tree::new("menu");
+        let a = tree.repo("a");
+        let mut win = open_in(Some(tree.0.clone()), std::slice::from_ref(&a), cx);
+        let labels = |win: &mut Window, top: bool| -> Vec<String> {
+            let chrome = win.session.update_in(&mut win.cx, |s, _, cx| s.chrome(cx));
+            project_panel::project_entries(&chrome, top)
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    ui::MenuEntry::Item(item) => Some(item.label.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            labels(&mut win, false),
+            [
+                "Push all",
+                "Add repository…",
+                "Rescan folder",
+                "Rename project…",
+                "Open overview",
+                "Close project",
+                "Remove project…"
+            ]
+        );
+        let top = labels(&mut win, true);
+        assert_eq!(&top[..3], ["Fetch all", "Pull all", "Push all"]);
+
+        // Without a folder there is nothing to rescan.
+        let b = repo("menu-b");
+        let mut win = open(&[&b], cx);
+        assert!(!labels(&mut win, false).contains(&"Rescan folder".to_owned()));
+    }
+
+    #[gpui::test]
+    fn the_tab_layout_has_a_plus_button_and_the_banner_moves_to_the_overview(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = Tree::new("tabsban");
+        let a = tree.repo("a");
+        let b = tree.repo("b");
+        let mut win = open_in(Some(tree.0.clone()), &[a], cx);
+        settle(&mut win);
+        assert_eq!(found(&mut win), vec![b]);
+        set_layout(&mut win, ProjectLayout::Tabs);
+        assert!(win.cx.debug_bounds("project-tabs-add").is_some());
+        assert!(
+            win.cx.debug_bounds("project-found").is_none(),
+            "no panel, no banner outside the Overview"
+        );
+        let weak = win.session.downgrade();
+        win.cx
+            .update(|window, cx| ProjectSession::request_overview(&weak, true, window, cx));
+        settle(&mut win);
+        assert!(win.cx.debug_bounds("project-found").is_some());
     }
 }

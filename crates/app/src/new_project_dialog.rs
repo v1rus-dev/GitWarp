@@ -6,6 +6,7 @@
 //! in [`crate::projects`]; this module owns the fields and the scan.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -587,7 +588,7 @@ impl NewProjectDialog {
 }
 
 /// No xdg portal, no picker: the same toast as the Open dialog.
-fn picker_failed(message: String, window: &mut Window, cx: &mut App) {
+pub(crate) fn picker_failed(message: String, window: &mut Window, cx: &mut App) {
     toast::show(
         ToastKind::Error,
         ui::t!("welcome.open.picker_failed", message = message),
@@ -597,7 +598,7 @@ fn picker_failed(message: String, window: &mut Window, cx: &mut App) {
 }
 
 /// The inline error of a refused "add from another location".
-fn add_error_text(check: &AddRepoCheck) -> SharedString {
+pub(crate) fn add_error_text(check: &AddRepoCheck) -> SharedString {
     match check {
         AddRepoCheck::Ok { .. } => SharedString::default(),
         AddRepoCheck::NotARepository => ui::t!("projects.add.error_not_repo"),
@@ -744,7 +745,7 @@ fn build(state: &Entity<NewProjectDialog>, cx: &App) -> Dialog {
     match &dialog.scan {
         Scan::Idle => {
             if !dialog.candidates.is_empty() {
-                body = body.child(checklist(state, &dialog.candidates, colors));
+                body = body.child(candidates_checklist(state, &dialog.candidates, colors));
                 checklist_focus(&mut focus_order);
             }
         }
@@ -781,7 +782,7 @@ fn build(state: &Entity<NewProjectDialog>, cx: &App) -> Dialog {
             }
             body = body
                 .child(pick_head(state, *count, &folder_label, colors))
-                .child(checklist(state, &dialog.candidates, colors));
+                .child(candidates_checklist(state, &dialog.candidates, colors));
             checklist_focus(&mut focus_order);
         }
         Scan::None { truncated } => {
@@ -793,7 +794,7 @@ fn build(state: &Entity<NewProjectDialog>, cx: &App) -> Dialog {
                 body = body.child(truncated_banner());
             }
             if !dialog.candidates.is_empty() {
-                body = body.child(checklist(state, &dialog.candidates, colors));
+                body = body.child(candidates_checklist(state, &dialog.candidates, colors));
                 checklist_focus(&mut focus_order);
             }
         }
@@ -962,11 +963,47 @@ fn pick_head(
         ))
 }
 
-/// The bordered list of repositories: checkbox and bold name, the branch on
-/// the right (mono, muted), the relative path below.
-fn checklist(
+/// One row of [`checklist`].
+pub(crate) struct ChecklistRow {
+    pub name: SharedString,
+    /// The path shown under the name.
+    pub rel: SharedString,
+    pub branch: Option<SharedString>,
+    pub checked: bool,
+    pub focus: FocusHandle,
+}
+
+/// Called with the row's index and whether it is ticked now.
+pub(crate) type ToggleFn = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
+
+/// The checklist of the New project dialog's candidates.
+fn candidates_checklist(
     state: &Entity<NewProjectDialog>,
     candidates: &[Candidate],
+    colors: ThemeColors,
+) -> impl IntoElement {
+    let rows = candidates
+        .iter()
+        .map(|candidate| ChecklistRow {
+            name: candidate.name.clone(),
+            rel: candidate.rel.clone(),
+            branch: candidate.branch.clone(),
+            checked: candidate.checked,
+            focus: candidate.focus.clone(),
+        })
+        .collect();
+    let state = state.clone();
+    let toggle: ToggleFn = Rc::new(move |index, checked, _, cx| {
+        state.update(cx, |dialog, cx| dialog.set_checked(index, checked, cx));
+    });
+    checklist(rows, toggle, colors)
+}
+
+/// The bordered list of repositories: checkbox and bold name, the branch on
+/// the right (mono, muted), the relative path below.
+pub(crate) fn checklist(
+    candidates: Vec<ChecklistRow>,
+    on_toggle: ToggleFn,
     colors: ThemeColors,
 ) -> impl IntoElement {
     let count = candidates.len();
@@ -984,9 +1021,9 @@ fn checklist(
         .overflow_y_scroll();
     for (index, candidate) in candidates.iter().enumerate() {
         let toggle = {
-            let state = state.clone();
-            move |checked: bool, _: &mut Window, cx: &mut App| {
-                state.update(cx, |dialog, cx| dialog.set_checked(index, checked, cx));
+            let on_toggle = on_toggle.clone();
+            move |checked: bool, window: &mut Window, cx: &mut App| {
+                on_toggle(index, checked, window, cx)
             }
         };
         let mut row = div()

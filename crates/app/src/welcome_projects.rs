@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -190,10 +191,17 @@ impl ProjectsState {
             return;
         };
         let view = cx.entity().downgrade();
+        let after: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            view.update(cx, |view, cx| {
+                view.projects.sync(cx);
+                cx.notify();
+            })
+            .ok();
+        });
         self.rename_dialog = Some(open_rename(
             project.id.clone(),
             project.name.clone(),
-            view,
+            after,
             window,
             cx,
         ));
@@ -204,33 +212,16 @@ impl ProjectsState {
         let Some(project) = self.projects.iter().find(|project| project.id == id) else {
             return;
         };
-        let (id, name) = (project.id.clone(), project.name.clone());
         let view = cx.entity().downgrade();
-        crate::confirm_dialog::open(
-            ui::t!("projects.remove.title"),
-            ui::t!("projects.remove.body", name = name),
-            ui::t!("projects.remove.primary"),
-            move |window, cx| {
-                let mut removed = None;
-                crate::update_settings(cx, |settings| {
-                    removed = remove_project(&mut settings.projects, &id);
-                    if settings.last_project.as_deref() == Some(id.as_str()) {
-                        settings.last_project = None;
-                    }
-                });
+        confirm_remove_project(
+            project.id.clone(),
+            project.name.clone(),
+            move |_, cx| {
                 view.update(cx, |view, cx| {
                     view.projects.sync(cx);
                     cx.notify();
                 })
                 .ok();
-                if let Some(project) = removed {
-                    toast::show(
-                        ToastKind::Info,
-                        ui::t!("projects.remove.toast", name = project.name),
-                        window,
-                        cx,
-                    );
-                }
             },
             window,
             cx,
@@ -644,13 +635,51 @@ fn aggregate_cell(
     cell
 }
 
+/// Asks whether to remove the project `id` (named `name`); on a yes the record
+/// goes, `last_project` is forgotten when it was this one, a toast says so and
+/// `after` runs. Shared by the Welcome row menu and the project window's menu.
+pub(crate) fn confirm_remove_project(
+    id: String,
+    name: String,
+    after: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    crate::confirm_dialog::open(
+        ui::t!("projects.remove.title"),
+        ui::t!("projects.remove.body", name = name),
+        ui::t!("projects.remove.primary"),
+        move |window, cx| {
+            let mut removed = None;
+            crate::update_settings(cx, |settings| {
+                removed = remove_project(&mut settings.projects, &id);
+                if settings.last_project.as_deref() == Some(id.as_str()) {
+                    settings.last_project = None;
+                }
+            });
+            after(window, cx);
+            if let Some(project) = removed {
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!("projects.remove.toast", name = project.name),
+                    window,
+                    cx,
+                );
+            }
+        },
+        window,
+        cx,
+    );
+}
+
 /// The Rename dialog's state.
 pub(crate) struct RenameDialog {
     layer: Option<overlay::LayerId>,
     host: Option<Entity<DialogHost>>,
     id: String,
     name: Entity<TextInput>,
-    view: WeakEntity<WelcomeView>,
+    /// Runs once the project was renamed (the owner re-reads the settings).
+    after: Rc<dyn Fn(&mut App)>,
     name_focus: FocusHandle,
     cancel_focus: FocusHandle,
     primary_focus: FocusHandle,
@@ -665,7 +694,7 @@ impl RenameDialog {
         })
     }
 
-    fn layer_gone(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn layer_gone(&self, window: &Window, cx: &App) -> bool {
         match self.layer {
             Some(layer) => overlay::layer_view(layer, window, cx).is_none(),
             None => true,
@@ -691,12 +720,7 @@ impl RenameDialog {
             return;
         }
         self.close(window, cx);
-        self.view
-            .update(cx, |view, cx| {
-                view.projects.sync(cx);
-                cx.notify();
-            })
-            .ok();
+        (self.after)(cx);
         toast::show(
             ToastKind::Ok,
             ui::t!("projects.rename.toast", name = name),
@@ -706,10 +730,10 @@ impl RenameDialog {
     }
 }
 
-fn open_rename(
+pub(crate) fn open_rename(
     id: String,
     current: String,
-    view: WeakEntity<WelcomeView>,
+    after: Rc<dyn Fn(&mut App)>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<RenameDialog> {
@@ -740,7 +764,7 @@ fn open_rename(
             host: None,
             id,
             name,
-            view,
+            after,
             name_focus,
             cancel_focus: cx.focus_handle().tab_stop(true),
             primary_focus: cx.focus_handle().tab_stop(true),

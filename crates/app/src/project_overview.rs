@@ -27,7 +27,9 @@ use ui::{Button, Checkbox, Icon, IconName, ScrollArea, Tooltip};
 use crate::format::relative_time;
 use crate::history_view::unix_now;
 use crate::project_bulk::{spinning_icon, BulkKind, BulkView, CellState, RepoOutcome};
-use crate::project_panel::{changes_tip, sync_tip, BulkFn, RepoMenuFn};
+use crate::project_panel::{
+    changes_tip, sync_tip, BulkFn, FoundBanner, ProjectActionFn, RepoMenuFn,
+};
 use crate::project_status::{ProjectStatus, RepoInfo, RepoStatus};
 use crate::worktree_glyphs::{ahead_behind_glyph, changes_glyph};
 
@@ -66,6 +68,9 @@ pub(crate) struct OverviewData {
     pub bulk: BulkView,
     pub run_bulk: BulkFn,
     pub repo_menu: RepoMenuFn,
+    /// The rescan banner, shown here when the tab layout has no panel.
+    pub found: Option<FoundBanner>,
+    pub project_action: ProjectActionFn,
 }
 
 pub(crate) struct ProjectOverview {
@@ -630,6 +635,13 @@ impl Render for ProjectOverview {
                         .pt(px(16.))
                         .px(px(20.))
                         .pb(px(20.))
+                        .children(data.found.as_ref().map(|found| {
+                            crate::project_panel::found_banner(
+                                found,
+                                data.project_action.clone(),
+                                colors,
+                            )
+                        }))
                         .child(header)
                         .child(table)
                         .child(section),
@@ -806,9 +818,7 @@ fn repo_row(
         .tooltip(Tooltip::text(tip))
         .on_click(on_click)
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-            if !missing {
-                repo_menu(menu_path.clone(), event.position, window, cx);
-            }
+            repo_menu(menu_path.clone(), event.position, window, cx);
         })
         .child(check)
         .child(name)

@@ -213,12 +213,22 @@ pub(crate) fn open_workspace(
 /// background fetch, empty Recent) and returns its id. Call it before
 /// [`open_workspace`].
 pub(crate) fn seed_project(cx: &mut TestAppContext, name: &str, repos: &[PathBuf]) -> String {
+    seed_project_in(cx, name, None, repos)
+}
+
+/// Like [`seed_project`], for a project that was scanned from `folder`.
+pub(crate) fn seed_project_in(
+    cx: &mut TestAppContext,
+    name: &str,
+    folder: Option<PathBuf>,
+    repos: &[PathBuf],
+) -> String {
     cx.update(|cx| {
         let mut settings = crate::settings::Settings {
             background_fetch: false,
             ..crate::settings::Settings::default()
         };
-        let id = crate::projects::create_project(&mut settings.projects, name, None, repos, 0)
+        let id = crate::projects::create_project(&mut settings.projects, name, folder, repos, 0)
             .expect("a valid project");
         cx.set_global(crate::AppSettings {
             path: None,

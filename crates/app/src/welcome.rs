@@ -2458,7 +2458,7 @@ fn restore_recent(cx: &mut App, removed: Vec<(usize, RecentRepo)>) {
 
 /// What the background check of a Locate… pick found.
 #[derive(Debug, PartialEq, Eq)]
-enum LocateOutcome {
+pub(crate) enum LocateOutcome {
     /// The picked folder is itself a repository root.
     Repository(PathBuf),
     /// Not a repository, or only inside one (a parent dotfiles repository).
@@ -2472,7 +2472,7 @@ enum LocateOutcome {
 /// Classifies the result of `Repo::open(picked)`: the picked folder itself must be
 /// the repository root (the same rule as [`classify`]), because `Repo::open` searches
 /// upward and would accept an enclosing repository.
-fn locate_outcome(
+pub(crate) fn locate_outcome(
     picked: &Path,
     opened: Result<PathBuf, Error>,
     is_worktree: impl Fn(&Path) -> bool,
