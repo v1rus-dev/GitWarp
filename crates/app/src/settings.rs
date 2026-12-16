@@ -12,6 +12,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::projects::{ProjectLayout, ProjectRecord};
+
 /// The accent colours offered by Appearance → Accent colour.
 pub const ACCENT_VALUES: [Accent; 4] =
     [Accent::Blue, Accent::Violet, Accent::Green, Accent::Orange];
@@ -240,6 +242,12 @@ pub struct Settings {
     /// When GitWarp last opened or switched to a worktree, by folder, in unix
     /// seconds. Orders the worktree lists by recency.
     pub worktree_recency: BTreeMap<String, u64>,
+    /// Projects: named groups of repositories, most recently created first.
+    pub projects: Vec<ProjectRecord>,
+    /// How a project window lays out its repositories.
+    pub project_layout: ProjectLayout,
+    /// The id of the project that was open last.
+    pub last_project: Option<String>,
 }
 
 impl Default for Settings {
@@ -296,6 +304,9 @@ impl Default for Settings {
             keybindings: BTreeMap::new(),
             worktrees: WorktreeSettings::default(),
             worktree_recency: BTreeMap::new(),
+            projects: Vec::new(),
+            project_layout: ProjectLayout::default(),
+            last_project: None,
         }
     }
 }
@@ -561,6 +572,7 @@ impl Settings {
         self.merge_command = self.merge_command.trim().to_owned();
         self.signing_key = self.signing_key.trim().to_owned();
         normalize_accounts(&mut self.accounts);
+        normalize_projects(&mut self.projects, &mut self.last_project);
     }
 }
 
@@ -1013,6 +1025,9 @@ fn settings_from_value(value: Value) -> Settings {
         keybindings: take(&mut object, "keybindings", defaults.keybindings),
         worktrees: take(&mut object, "worktrees", defaults.worktrees),
         worktree_recency: take(&mut object, "worktree_recency", defaults.worktree_recency),
+        projects: take_projects(&mut object),
+        project_layout: take(&mut object, "project_layout", defaults.project_layout),
+        last_project: take(&mut object, "last_project", defaults.last_project),
     }
 }
 
@@ -1085,6 +1100,88 @@ fn normalize_accounts(accounts: &mut Vec<AccountRecord>) {
             && forge::ServiceKind::from_id(&account.kind).is_some()
             && seen.insert(account.id.clone())
     });
+}
+
+/// Parses the projects, dropping entries that fail on their own.
+fn take_projects(object: &mut Map<String, Value>) -> Vec<ProjectRecord> {
+    let Some(value) = object.remove("projects") else {
+        return Vec::new();
+    };
+    let Value::Array(items) = value else {
+        log::warn!("ignoring invalid setting `projects`: expected a list");
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match serde_json::from_value::<ProjectRecord>(item) {
+            Ok(project) => Some(project),
+            Err(e) => {
+                log::warn!("dropping invalid project: {e}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Makes the projects usable: a missing or repeated id gets a new one, a
+/// blank name falls back to the folder (or first repository) name, a repeated
+/// name (any case) gets " (2)", " (3)", repeated repository paths and a stale
+/// `last_repo` or hidden tab are dropped, and a project without repositories
+/// is dropped. `last_project` is cleared when no project has that id.
+fn normalize_projects(projects: &mut Vec<ProjectRecord>, last_project: &mut Option<String>) {
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    projects.retain_mut(|project| {
+        let mut seen = std::collections::HashSet::new();
+        project.repos.retain(|repo| seen.insert(repo.path.clone()));
+        if project.repos.is_empty() {
+            return false;
+        }
+        project.id = project.id.trim().to_owned();
+        if project.id.is_empty() || !ids.insert(project.id.clone()) {
+            project.id = loop {
+                let id = crate::projects::generate_id();
+                if ids.insert(id.clone()) {
+                    break id;
+                }
+            };
+        }
+        project.name = project.name.trim().to_owned();
+        if project.name.is_empty() {
+            let from = project
+                .folder
+                .as_deref()
+                .or_else(|| project.repos.first().map(|repo| repo.path.as_path()));
+            project.name = from
+                .map(crate::projects::default_project_name)
+                .unwrap_or_default();
+        }
+        let base = project.name.clone();
+        let mut n = 2;
+        while !names.insert(project.name.to_lowercase()) {
+            project.name = format!("{base} ({n})");
+            n += 1;
+        }
+        let repos = &project.repos;
+        if let Some(last) = &project.last_repo {
+            if !repos.iter().any(|repo| repo.path == *last) {
+                project.last_repo = None;
+            }
+        }
+        project
+            .hidden_tabs
+            .retain(|tab| repos.iter().any(|repo| repo.path == *tab));
+        if project.hidden_tabs.len() >= project.repos.len() {
+            // At least one tab stays visible.
+            project.hidden_tabs.clear();
+        }
+        true
+    });
+    if let Some(id) = last_project {
+        if !projects.iter().any(|project| project.id == *id) {
+            *last_project = None;
+        }
+    }
 }
 
 /// Takes `key` and deserializes it, or returns `fallback` on absence or error.
@@ -1992,5 +2089,131 @@ mod tests {
         );
         settings.reconcile_remote_accounts("/other/.git", &names(&["a"]), &names(&["b"]));
         assert_eq!(settings, before);
+    }
+    fn project(id: &str, name: &str, repos: &[&str]) -> ProjectRecord {
+        ProjectRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            folder: None,
+            repos: repos
+                .iter()
+                .map(|path| crate::projects::ProjectRepo {
+                    path: PathBuf::from(path),
+                })
+                .collect(),
+            last_repo: None,
+            last_opened: 0,
+            hidden_tabs: Vec::new(),
+            dismissed_found: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn projects_round_trip_with_the_layout_and_the_last_project() {
+        let dir = TempDir::new("projects-round-trip");
+        let store = SettingsStore::new(settings_path(dir.path()));
+        let mut web = project("p1", "web-platform", &["/w/api", "/w/web"]);
+        web.folder = Some(PathBuf::from("/w"));
+        web.last_repo = Some(PathBuf::from("/w/web"));
+        web.last_opened = 1_765_900_000;
+        web.hidden_tabs = vec![PathBuf::from("/w/api")];
+        web.dismissed_found = vec![PathBuf::from("/w/old")];
+        let settings = Settings {
+            projects: vec![web, project("p2", "docs", &["/d/site"])],
+            project_layout: ProjectLayout::Tabs,
+            last_project: Some("p2".to_owned()),
+            ..Settings::default()
+        };
+        store.save(&settings).unwrap();
+        assert_eq!(store.load(), settings);
+        let text = fs::read_to_string(settings_path(dir.path())).unwrap();
+        assert!(text.contains(r#""project_layout": "tabs""#), "{text}");
+    }
+
+    #[test]
+    fn a_file_without_project_keys_loads_the_defaults() {
+        let dir = TempDir::new("projects-old-file");
+        let settings = load_json(dir.path(), r#"{"theme": "dark"}"#);
+        assert!(settings.projects.is_empty());
+        assert_eq!(settings.project_layout, ProjectLayout::Panel);
+        assert_eq!(settings.last_project, None);
+    }
+
+    #[test]
+    fn a_malformed_project_is_dropped_and_its_sibling_kept() {
+        let dir = TempDir::new("projects-malformed");
+        let settings = load_json(
+            dir.path(),
+            r#"{"projects": [
+                {"id": "p1", "name": "broken", "repos": "not a list"},
+                {"id": "p2", "name": "fine", "repos": [{"path": "/r/a"}]}
+            ]}"#,
+        );
+        assert_eq!(settings.projects.len(), 1);
+        assert_eq!(settings.projects[0].id, "p2");
+        let settings = load_json(dir.path(), r#"{"projects": "nope", "theme": "dark"}"#);
+        assert!(settings.projects.is_empty());
+        assert_eq!(settings.theme, ThemePref::Dark);
+    }
+
+    #[test]
+    fn an_invalid_project_layout_falls_back_to_panel() {
+        let dir = TempDir::new("projects-layout");
+        let settings = load_json(dir.path(), r#"{"project_layout": "grid"}"#);
+        assert_eq!(settings.project_layout, ProjectLayout::Panel);
+        let settings = load_json(dir.path(), r#"{"project_layout": 4}"#);
+        assert_eq!(settings.project_layout, ProjectLayout::Panel);
+    }
+
+    #[test]
+    fn normalize_projects_repairs_ids_names_and_repositories() {
+        let mut projects = vec![
+            project("p1", "web", &["/r/a", "/r/a", "/r/b"]),
+            project("p1", "Web", &["/r/c"]),
+            project("", "  ", &["/r/docs-site"]),
+            project("p4", "empty", &[]),
+            project("p5", "WEB", &["/r/d"]),
+        ];
+        projects[0].last_repo = Some(PathBuf::from("/r/gone"));
+        projects[1].last_repo = Some(PathBuf::from("/r/c"));
+        let mut last = Some("p1".to_owned());
+        normalize_projects(&mut projects, &mut last);
+
+        // The project without repositories is gone.
+        assert_eq!(projects.len(), 4);
+        // Repeated paths collapse.
+        assert_eq!(projects[0].repos.len(), 2);
+        // A stale last_repo is cleared, a valid one stays.
+        assert_eq!(projects[0].last_repo, None);
+        assert_eq!(projects[1].last_repo, Some(PathBuf::from("/r/c")));
+        // Ids are non-empty and unique.
+        let ids: std::collections::HashSet<_> = projects.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(projects.iter().all(|p| !p.id.is_empty()));
+        assert_eq!(projects[0].id, "p1");
+        // Names are unique case-insensitively; a blank one takes the folder name.
+        assert_eq!(projects[0].name, "web");
+        assert_eq!(projects[1].name, "Web (2)");
+        assert_eq!(projects[2].name, "docs-site");
+        assert_eq!(projects[3].name, "WEB (3)");
+        assert_eq!(last, Some("p1".to_owned()));
+    }
+
+    #[test]
+    fn normalize_projects_clears_an_unknown_last_project_and_keeps_a_tab_visible() {
+        let mut projects = vec![project("p1", "web", &["/r/a", "/r/b"])];
+        projects[0].hidden_tabs = vec![
+            PathBuf::from("/r/a"),
+            PathBuf::from("/r/b"),
+            PathBuf::from("/r/zzz"),
+        ];
+        let mut last = Some("nope".to_owned());
+        normalize_projects(&mut projects, &mut last);
+        assert_eq!(last, None);
+        assert!(projects[0].hidden_tabs.is_empty());
+
+        projects[0].hidden_tabs = vec![PathBuf::from("/r/a"), PathBuf::from("/r/zzz")];
+        normalize_projects(&mut projects, &mut last);
+        assert_eq!(projects[0].hidden_tabs, vec![PathBuf::from("/r/a")]);
     }
 }

@@ -216,6 +216,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens the project `id` at the repository it was used at last (else its
+    /// first one) and records that. A placeholder: for now the project opens
+    /// as that single repository.
+    pub fn open_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = crate::welcome_projects::with_projects(cx, |projects| {
+            projects
+                .iter()
+                .find(|project| project.id == id)
+                .and_then(|project| project.open_target().map(Path::to_path_buf))
+        });
+        let Some(target) = target else {
+            return;
+        };
+        crate::update_settings(cx, |settings| {
+            crate::projects::set_last_repo(
+                &mut settings.projects,
+                id,
+                &target,
+                crate::history_view::unix_now(),
+            );
+        });
+        self.open_repository(target, window, cx);
+    }
+
     /// Opens `path` in a second window, leaving this one on its repository.
     /// Used by the worktree page's "Open" and the add dialog's "Open in a new
     /// window" option.

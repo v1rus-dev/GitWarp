@@ -1,0 +1,852 @@
+//! The Projects section of the welcome screen: the list above Recent, its row
+//! menu (Open, Rename…, Remove…) and the Rename dialog.
+//!
+//! [`ProjectsState`] is a field of the welcome view; it re-reads the projects
+//! from the settings global and owns the dialogs opened from the section.
+
+use std::path::PathBuf;
+
+use gpui::{
+    div, px, transparent_black, App, AppContext, ClickEvent, Context, ElementId, Entity,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window,
+};
+
+use ui::metrics::{FONT_MONO, FS_BASE, FS_LG, FS_SM, MONO, R_MD};
+use ui::theme::{ActiveTheme, ThemeColors};
+use ui::{
+    dialog, menu, overlay, toast, Button, ButtonSize, Dialog, DialogFocus, DialogHost, Icon,
+    IconName, MenuEntry, MenuItem, TextInput, TextInputEvent, ToastKind, Tooltip,
+};
+
+use crate::format::relative_time;
+use crate::history_view::unix_now;
+use crate::new_project_dialog::{field_shell, name_error_text, NewProjectDialog};
+use crate::projects::{
+    project_where, remove_project, rename_project, validate_project_name, ProjectRecord,
+    ProjectWhere,
+};
+use crate::welcome::WelcomeView;
+use crate::workspace::Workspace;
+
+/// One project row: the same height as a recent row.
+const ROW_H: f32 = 44.;
+/// The columns after the name, from the design: repositories, aggregate, when.
+const COUNT_W: f32 = 92.;
+const AGGREGATE_W: f32 = 190.;
+const WHEN_W: f32 = 74.;
+/// The list scrolls past this many rows, so a long list cannot push Recent out.
+const ROWS_SHOWN: f32 = 3.;
+
+/// Runs `f` on the projects held by the settings global (none without one).
+pub(crate) fn with_projects<R>(cx: &App, f: impl FnOnce(&[ProjectRecord]) -> R) -> R {
+    match cx.try_global::<crate::AppSettings>() {
+        Some(state) => f(&state.settings.projects),
+        None => f(&[]),
+    }
+}
+
+/// The section's state, kept by the welcome view.
+pub(crate) struct ProjectsState {
+    /// The projects as listed: most recently opened first.
+    projects: Vec<ProjectRecord>,
+    workspace: WeakEntity<Workspace>,
+    home: Option<PathBuf>,
+    /// One focus handle per row, so Enter opens the focused project.
+    focus: Vec<FocusHandle>,
+    new_dialog: Option<Entity<NewProjectDialog>>,
+    rename_dialog: Option<Entity<RenameDialog>>,
+    /// The focus of the left column's New project… row.
+    new_focus: FocusHandle,
+}
+
+impl ProjectsState {
+    pub(crate) fn new(
+        workspace: WeakEntity<Workspace>,
+        home: Option<PathBuf>,
+        cx: &mut Context<WelcomeView>,
+    ) -> Self {
+        let mut state = Self {
+            projects: Vec::new(),
+            workspace,
+            home,
+            focus: Vec::new(),
+            new_dialog: None,
+            rename_dialog: None,
+            new_focus: cx.focus_handle().tab_stop(true),
+        };
+        state.sync(cx);
+        state
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+    }
+
+    pub(crate) fn new_focus(&self) -> FocusHandle {
+        self.new_focus.clone()
+    }
+
+    /// Re-reads the projects from the settings; returns whether the list changed.
+    pub(crate) fn sync(&mut self, cx: &mut Context<WelcomeView>) -> bool {
+        let mut projects = with_projects(cx, <[ProjectRecord]>::to_vec);
+        // Stable: projects never opened keep their creation order.
+        projects.sort_by_key(|project| std::cmp::Reverse(project.last_opened));
+        if projects == self.projects {
+            return false;
+        }
+        self.projects = projects;
+        self.focus.truncate(self.projects.len());
+        while self.focus.len() < self.projects.len() {
+            self.focus.push(cx.focus_handle().tab_stop(true));
+        }
+        true
+    }
+
+    fn open(&self, id: &str, window: &mut Window, cx: &mut Context<WelcomeView>) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| workspace.open_project(id, window, cx));
+        }
+    }
+
+    /// Opens the New project dialog; an open one is left alone.
+    pub(crate) fn open_new_dialog(&mut self, window: &mut Window, cx: &mut Context<WelcomeView>) {
+        if let Some(dialog) = &self.new_dialog {
+            if !dialog.read(cx).layer_gone(window, cx) {
+                return;
+            }
+        }
+        self.new_dialog = Some(crate::new_project_dialog::open(
+            self.workspace.clone(),
+            window,
+            cx,
+        ));
+    }
+
+    fn open_rename_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<WelcomeView>) {
+        let Some(project) = self.projects.iter().find(|project| project.id == id) else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        self.rename_dialog = Some(open_rename(
+            project.id.clone(),
+            project.name.clone(),
+            view,
+            window,
+            cx,
+        ));
+    }
+
+    /// Remove…: asks first; the repositories on disk are not touched.
+    fn confirm_remove(&self, id: &str, window: &mut Window, cx: &mut Context<WelcomeView>) {
+        let Some(project) = self.projects.iter().find(|project| project.id == id) else {
+            return;
+        };
+        let (id, name) = (project.id.clone(), project.name.clone());
+        let view = cx.entity().downgrade();
+        crate::confirm_dialog::open(
+            ui::t!("projects.remove.title"),
+            ui::t!("projects.remove.body", name = name),
+            ui::t!("projects.remove.primary"),
+            move |window, cx| {
+                let mut removed = None;
+                crate::update_settings(cx, |settings| {
+                    removed = remove_project(&mut settings.projects, &id);
+                    if settings.last_project.as_deref() == Some(id.as_str()) {
+                        settings.last_project = None;
+                    }
+                });
+                view.update(cx, |view, cx| {
+                    view.projects.sync(cx);
+                    cx.notify();
+                })
+                .ok();
+                if let Some(project) = removed {
+                    toast::show(
+                        ToastKind::Info,
+                        ui::t!("projects.remove.toast", name = project.name),
+                        window,
+                        cx,
+                    );
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The row menu at `position`: Open, Rename…, Remove….
+    fn open_menu(
+        &self,
+        id: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<WelcomeView>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let run =
+            |command: fn(&mut ProjectsState, &str, &mut Window, &mut Context<WelcomeView>)| {
+                let (weak, id) = (weak.clone(), id.to_owned());
+                move |window: &mut Window, cx: &mut App| {
+                    weak.update(cx, |view, cx| command(&mut view.projects, &id, window, cx))
+                        .ok();
+                }
+            };
+        let entries = vec![
+            MenuEntry::Item(
+                MenuItem::new(ui::t!("projects.menu.open"))
+                    .icon(IconName::Box)
+                    .shortcut("Enter")
+                    .action(run(|state, id, window, cx| state.open(id, window, cx))),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(ui::t!("projects.menu.rename"))
+                    .icon(IconName::Edit)
+                    .action(run(|state, id, window, cx| {
+                        state.open_rename_dialog(id, window, cx)
+                    })),
+            ),
+            MenuEntry::Separator,
+            MenuEntry::Item(
+                MenuItem::new(ui::t!("projects.menu.remove"))
+                    .icon(IconName::Trash)
+                    .danger()
+                    .action(run(|state, id, window, cx| {
+                        state.confirm_remove(id, window, cx)
+                    })),
+            ),
+        ];
+        menu::open_context_menu(position, entries, window, cx);
+    }
+
+    /// Forgets dialogs whose layer was closed with Esc or the scrim.
+    pub(crate) fn prune(&mut self, window: &Window, cx: &App) {
+        if self
+            .new_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.read(cx).layer_gone(window, cx))
+        {
+            self.new_dialog = None;
+        }
+        if self
+            .rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.read(cx).layer_gone(window, cx))
+        {
+            self.rename_dialog = None;
+        }
+    }
+}
+
+/// The Projects header, list (or the empty state) of the welcome screen.
+pub(crate) fn render_projects(
+    state: &ProjectsState,
+    view: WeakEntity<WelcomeView>,
+    cx: &App,
+) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let now = unix_now();
+
+    let new_view = view.clone();
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(FS_LG)
+                .font_weight(FontWeight::BOLD)
+                .child(ui::t!("projects.welcome.title")),
+        )
+        .child(
+            Button::new("projects-new")
+                .size(ButtonSize::Small)
+                .icon(IconName::Plus)
+                .label(ui::t!("projects.welcome.new"))
+                .tooltip(ui::t!("projects.welcome.new_tip"))
+                .on_click(move |_, window, cx| {
+                    new_view
+                        .update(cx, |view, cx| view.projects.open_new_dialog(window, cx))
+                        .ok();
+                }),
+        );
+
+    let panel = div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(colors.bg)
+        .border_1()
+        .border_color(colors.border)
+        .rounded(R_MD)
+        .overflow_hidden();
+    let panel = {
+        let count = state.projects.len();
+        let mut rows = div()
+            .id("projects-list")
+            .debug_selector(|| "projects-list".to_owned())
+            .w_full()
+            .flex()
+            .flex_col()
+            .max_h(px(ROW_H * ROWS_SHOWN))
+            .overflow_y_scroll();
+        for (index, project) in state.projects.iter().enumerate() {
+            rows = rows.child(project_row(
+                index,
+                project,
+                index + 1 == count,
+                state.focus.get(index).cloned(),
+                state.home.as_deref(),
+                now,
+                view.clone(),
+                colors,
+            ));
+        }
+        panel.child(rows)
+    };
+
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(header)
+        .child(panel)
+}
+
+/// The line under the lists: how projects and Recent differ.
+pub(crate) fn render_footnote(colors: ThemeColors) -> impl IntoElement {
+    div()
+        .w_full()
+        .text_size(FS_SM)
+        .text_color(colors.muted)
+        .child(ui::t!("projects.welcome.footnote"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_row(
+    index: usize,
+    project: &ProjectRecord,
+    last: bool,
+    focus: Option<FocusHandle>,
+    home: Option<&std::path::Path>,
+    now: u64,
+    view: WeakEntity<WelcomeView>,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    let id = project.id.clone();
+    let place: SharedString = match project_where(project, home) {
+        ProjectWhere::Folder(folder) => folder.into(),
+        ProjectWhere::Locations(n) => {
+            ui::i18n::t_count("projects.welcome.locations", n as u64, &[])
+        }
+    };
+    let tip = project.open_target().map(|target| {
+        ui::t!(
+            "projects.welcome.open_tip",
+            name = project.name,
+            repo = crate::welcome::recent_name(target)
+        )
+    });
+
+    let (open_id, key_id, menu_id) = (id.clone(), id.clone(), id.clone());
+    let (open_view, key_view, menu_view) = (view.clone(), view.clone(), view);
+    let mut row = div()
+        .id(ElementId::named_usize("project-row", index))
+        .debug_selector(move || format!("project-row-{index}"))
+        .w_full()
+        .h(px(ROW_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .bg(transparent_black())
+        .cursor_pointer()
+        .hover(move |style| style.bg(colors.hover))
+        .on_click(move |_: &ClickEvent, window, cx| {
+            let id = open_id.clone();
+            open_view
+                .update(cx, |view, cx| view.projects.open(&id, window, cx))
+                .ok();
+        })
+        .on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, window, cx| {
+                let (id, position) = (menu_id.clone(), event.position);
+                menu_view
+                    .update(cx, |view, cx| {
+                        view.projects.open_menu(&id, position, window, cx)
+                    })
+                    .ok();
+            },
+        );
+    if let Some(focus) = focus {
+        row = row
+            .track_focus(&focus)
+            .focus(move |style| style.bg(colors.selection))
+            .on_action(move |_: &ui::actions::Confirm, window, cx| {
+                let id = key_id.clone();
+                key_view
+                    .update(cx, |view, cx| view.projects.open(&id, window, cx))
+                    .ok();
+            });
+    }
+    if let Some(tip) = tip {
+        row = row.tooltip(Tooltip::text(tip));
+    }
+    if !last {
+        row = row.border_b_1().border_color(colors.border);
+    }
+
+    row.child(
+        div()
+            .w(px(24.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(Icon::new(IconName::Box).size(px(16.)).color(colors.accent)),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(FS_BASE)
+                    .text_color(colors.text)
+                    .child(project.name.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(MONO)
+                    .text_color(colors.muted)
+                    .child(place),
+            ),
+    )
+    .child(
+        div()
+            .w(px(COUNT_W))
+            .flex_none()
+            .truncate()
+            .text_size(FS_SM)
+            .text_color(colors.muted)
+            .child(ui::i18n::t_count(
+                "projects.welcome.repos",
+                project.repos.len() as u64,
+                &[],
+            )),
+    )
+    // The aggregate state of the repositories arrives with a later step.
+    .child(div().w(px(AGGREGATE_W)).flex_none())
+    .child(
+        div()
+            .w(px(WHEN_W))
+            .flex_none()
+            .text_size(FS_SM)
+            .text_color(colors.muted)
+            .text_right()
+            .child(relative_time(now, project.last_opened)),
+    )
+}
+
+/// The Rename dialog's state.
+pub(crate) struct RenameDialog {
+    layer: Option<overlay::LayerId>,
+    host: Option<Entity<DialogHost>>,
+    id: String,
+    name: Entity<TextInput>,
+    view: WeakEntity<WelcomeView>,
+    name_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    primary_focus: FocusHandle,
+    _subscription: Subscription,
+}
+
+impl RenameDialog {
+    fn name_result(&self, cx: &App) -> Result<String, crate::projects::NameError> {
+        let name = self.name.read(cx).text().to_owned();
+        with_projects(cx, |projects| {
+            validate_project_name(projects, &name, Some(&self.id))
+        })
+    }
+
+    fn layer_gone(&self, window: &Window, cx: &App) -> bool {
+        match self.layer {
+            Some(layer) => overlay::layer_view(layer, window, cx).is_none(),
+            None => true,
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(layer) = self.layer.take() {
+            dialog::close(layer, window, cx);
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(name) = self.name_result(cx) else {
+            return;
+        };
+        let id = self.id.clone();
+        let mut renamed = false;
+        crate::update_settings(cx, |settings| {
+            renamed = rename_project(&mut settings.projects, &id, &name).is_ok();
+        });
+        if !renamed {
+            return;
+        }
+        self.close(window, cx);
+        self.view
+            .update(cx, |view, cx| {
+                view.projects.sync(cx);
+                cx.notify();
+            })
+            .ok();
+        toast::show(
+            ToastKind::Ok,
+            ui::t!("projects.rename.toast", name = name),
+            window,
+            cx,
+        );
+    }
+}
+
+fn open_rename(
+    id: String,
+    current: String,
+    view: WeakEntity<WelcomeView>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<RenameDialog> {
+    let dialog = cx.new(|cx| {
+        let name = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx);
+            input.set_placeholder(ui::t!("projects.name.placeholder"), cx);
+            input.set_text(current, cx);
+            input.select_all(cx);
+            input
+        });
+        let name_focus = name.read(cx).focus_handle().clone();
+        let subscription = cx.subscribe(
+            &name,
+            |this: &mut RenameDialog, _, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Changed(_)) {
+                    let error = this.name_result(cx).is_err();
+                    this.name.update(cx, |input, cx| input.set_error(error, cx));
+                    if let Some(host) = &this.host {
+                        host.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        RenameDialog {
+            layer: None,
+            host: None,
+            id,
+            name,
+            view,
+            name_focus,
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            primary_focus: cx.focus_handle().tab_stop(true),
+            _subscription: subscription,
+        }
+    });
+    let state = dialog.downgrade();
+    let (layer, host) = dialog::open_with_view(window, cx, move |_, cx| match state.upgrade() {
+        Some(state) => build_rename(&state, cx),
+        None => Dialog::new(ui::t!("projects.rename.title")).icon(IconName::Edit),
+    });
+    dialog.update(cx, |dialog, _| {
+        dialog.layer = Some(layer);
+        dialog.host = Some(host);
+    });
+    dialog
+}
+
+fn build_rename(state: &Entity<RenameDialog>, cx: &App) -> Dialog {
+    let colors = cx.theme().colors;
+    let dialog = state.read(cx);
+    let result = dialog.name_result(cx);
+    let error = result.as_ref().err().copied().map(name_error_text);
+
+    let cancel = {
+        let state = state.clone();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            state.update(cx, |dialog, cx| dialog.close(window, cx));
+        }
+    };
+    let submit = {
+        let state = state.clone();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            state.update(cx, |dialog, cx| dialog.submit(window, cx));
+        }
+    };
+    let on_default = {
+        let state = state.clone();
+        move |window: &mut Window, cx: &mut App| {
+            state.update(cx, |dialog, cx| dialog.submit(window, cx));
+        }
+    };
+
+    let body = field_shell(
+        ui::t!("projects.name.label"),
+        true,
+        dialog.name.clone(),
+        error,
+        None,
+        colors,
+    );
+    let footer = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            Button::new("rename-cancel")
+                .label(ui::t!("dialogs.common.cancel"))
+                .min_width(px(72.))
+                .focus_handle(dialog.cancel_focus.clone())
+                .on_click(cancel),
+        )
+        .child(
+            Button::primary("rename-primary")
+                .label(ui::t!("projects.rename.primary"))
+                .min_width(px(72.))
+                .disabled(result.is_err())
+                .focus_handle(dialog.primary_focus.clone())
+                .on_click(submit),
+        );
+
+    Dialog::new(ui::t!("projects.rename.title"))
+        .icon(IconName::Edit)
+        .width(px(440.))
+        .compact_body()
+        .body(body)
+        .footer(footer)
+        .focus_order(vec![
+            DialogFocus::input(dialog.name_focus.clone()),
+            DialogFocus::control(dialog.cancel_focus.clone()),
+            DialogFocus::control(dialog.primary_focus.clone()),
+        ])
+        .autofocus(dialog.name_focus.clone())
+        .default_button(dialog.primary_focus.clone())
+        .on_default(on_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::ProjectRepo;
+
+    fn record(id: &str, name: &str, opened: u64) -> ProjectRecord {
+        ProjectRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            folder: Some(PathBuf::from(format!("/w/{name}"))),
+            repos: vec![
+                ProjectRepo {
+                    path: PathBuf::from(format!("/w/{name}/api")),
+                },
+                ProjectRepo {
+                    path: PathBuf::from(format!("/w/{name}/web")),
+                },
+            ],
+            last_repo: None,
+            last_opened: opened,
+            hidden_tabs: Vec::new(),
+            dismissed_found: Vec::new(),
+        }
+    }
+
+    fn open_welcome(
+        cx: &mut gpui::TestAppContext,
+        projects: Vec<ProjectRecord>,
+    ) -> gpui::VisualTestContext {
+        cx.update(|cx| {
+            cx.set_global(crate::AppSettings {
+                path: None,
+                settings: crate::settings::Settings {
+                    projects,
+                    ..Default::default()
+                },
+                save_in_flight: false,
+                dirty: false,
+            });
+        });
+        let (cx, _) = crate::test_support::open_workspace(crate::test_support::git(), cx);
+        cx
+    }
+
+    fn stored(cx: &mut gpui::VisualTestContext) -> Vec<ProjectRecord> {
+        cx.update(|_, cx| with_projects(cx, <[ProjectRecord]>::to_vec))
+    }
+
+    #[gpui::test]
+    fn the_section_lists_the_seeded_projects_most_recent_first(cx: &mut gpui::TestAppContext) {
+        let mut cx = open_welcome(
+            cx,
+            vec![record("p1", "older", 100), record("p2", "newer", 900)],
+        );
+        assert!(cx.debug_bounds("projects-empty").is_none());
+        let first = cx.debug_bounds("project-row-0").expect("the first row");
+        let second = cx.debug_bounds("project-row-1").expect("the second row");
+        assert!(first.origin.y < second.origin.y);
+        assert_eq!(first.size.height, px(ROW_H));
+        assert!(cx.debug_bounds("project-row-2").is_none());
+        assert!(cx.debug_bounds("recent-filter").is_some(), "Recent stays");
+    }
+
+    /// At the 960x620 test window, with the activity card on, two projects and
+    /// five recent repositories: the column scrolls and Recent keeps its rows.
+    #[gpui::test]
+    fn recent_keeps_its_rows_beside_the_activity_card_and_projects(cx: &mut gpui::TestAppContext) {
+        let recent: Vec<crate::settings::RecentRepo> = (0..5)
+            .map(|i| crate::settings::RecentRepo {
+                path: PathBuf::from(format!("/nonexistent-recent/r{i}")),
+                last_opened: 100 - i,
+            })
+            .collect();
+        cx.update(|cx| {
+            cx.set_global(crate::AppSettings {
+                path: None,
+                settings: crate::settings::Settings {
+                    projects: vec![record("p1", "older", 100), record("p2", "newer", 900)],
+                    recent,
+                    show_activity: true,
+                    ..Default::default()
+                },
+                save_in_flight: false,
+                dirty: false,
+            });
+        });
+        let (mut cx, _) = crate::test_support::open_workspace(crate::test_support::git(), cx);
+        cx.run_until_parked();
+        let rows: Vec<_> = (0..4)
+            .map(|i| {
+                let selector: &'static str = Box::leak(format!("recent-row-{i}").into_boxed_str());
+                cx.debug_bounds(selector)
+            })
+            .collect();
+        let first = rows[0].expect("the first recent row is laid out");
+        assert_eq!(first.size.height, px(ROW_H));
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(
+            first.bottom() <= window.height,
+            "the first recent row is below the fold: {first:?}"
+        );
+        for (i, row) in rows.iter().enumerate().skip(1) {
+            let row = row.unwrap_or_else(|| panic!("recent row {i} was squeezed out"));
+            assert_eq!(row.size.height, px(ROW_H));
+        }
+        // The first row can be clicked: it selects and (being unavailable) is only checked.
+        cx.simulate_click(first.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn without_projects_there_is_no_section_and_the_left_button_opens_the_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut cx = open_welcome(cx, Vec::new());
+        assert!(cx.debug_bounds("projects-list").is_none());
+        assert!(cx.debug_bounds("project-row-0").is_none());
+        assert!(cx.debug_bounds("proj-checklist").is_none());
+        assert!(cx.debug_bounds("new-project-body").is_none());
+        let button = cx
+            .debug_bounds("welcome-new-project")
+            .expect("the left column has New project…");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("new-project-body").is_some(),
+            "the button did not open the New project dialog"
+        );
+    }
+
+    #[gpui::test]
+    fn remove_asks_first_and_then_deletes_the_project(cx: &mut gpui::TestAppContext) {
+        let mut cx = open_welcome(
+            cx,
+            vec![record("p1", "older", 100), record("p2", "newer", 900)],
+        );
+        // The first row is "newer" (opened last).
+        cx.update(|window, cx| {
+            let view = welcome_view(window, cx);
+            view.update(cx, |view, cx| {
+                view.projects.confirm_remove("p2", window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            stored(&mut cx).len(),
+            2,
+            "nothing is removed before the confirmation"
+        );
+
+        cx.update(crate::confirm_dialog::confirm_last_for_test);
+        cx.run_until_parked();
+        let left = stored(&mut cx);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "p1");
+        assert!(cx.debug_bounds("project-row-0").is_some());
+        assert!(cx.debug_bounds("project-row-1").is_none());
+    }
+
+    #[gpui::test]
+    fn rename_keeps_the_id_and_refuses_a_taken_name(cx: &mut gpui::TestAppContext) {
+        let mut cx = open_welcome(
+            cx,
+            vec![record("p1", "older", 100), record("p2", "newer", 900)],
+        );
+        let dialog = cx.update(|window, cx| {
+            let view = welcome_view(window, cx);
+            view.update(cx, |view, cx| {
+                view.projects.open_rename_dialog("p1", window, cx);
+                view.projects.rename_dialog.clone().expect("the dialog")
+            })
+        });
+        cx.run_until_parked();
+        let set = |cx: &mut gpui::VisualTestContext, text: &str| {
+            let input = dialog.read_with(cx, |dialog, _| dialog.name.clone());
+            input.update(cx, |input, cx| input.set_text(text, cx));
+            cx.run_until_parked();
+        };
+        assert!(cx.update(|_, cx| dialog.read(cx).name_result(cx)).is_ok());
+        set(&mut cx, "NEWER");
+        assert!(cx.update(|_, cx| dialog.read(cx).name_result(cx)).is_err());
+        set(&mut cx, "  OLDER ");
+        assert_eq!(
+            cx.update(|_, cx| dialog.read(cx).name_result(cx)),
+            Ok("OLDER".to_owned()),
+            "the project's own name is fine, in any case"
+        );
+        set(&mut cx, "site");
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.submit(window, cx)));
+        cx.run_until_parked();
+        let projects = stored(&mut cx);
+        let renamed = projects.iter().find(|p| p.id == "p1").expect("same id");
+        assert_eq!(renamed.name, "site");
+    }
+
+    fn welcome_view(window: &Window, cx: &App) -> Entity<WelcomeView> {
+        let workspace = window.root::<Workspace>().flatten().expect("workspace");
+        workspace
+            .read(cx)
+            .welcome_for_test()
+            .expect("the welcome view")
+    }
+}

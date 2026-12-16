@@ -1,0 +1,642 @@
+//! The project model: a named group of git repositories that GitWarp stores in
+//! its settings and opens in one window.
+//!
+//! Everything here is pure (no GPUI): the types that are persisted in
+//! `settings.json` and the operations the dialogs and the Welcome screen run
+//! on a `Vec<ProjectRecord>`. The caller applies them inside
+//! `update_settings`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use git_core::PathProbe;
+use serde::{Deserialize, Serialize};
+
+use crate::format::display_path;
+
+/// A named group of repositories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    /// Stable, never empty, unique: a rename keeps open windows and
+    /// `last_project` valid. `"p"` plus 16 hex digits.
+    pub id: String,
+    /// Trimmed, non-empty, unique case-insensitively.
+    pub name: String,
+    /// The folder that was scanned (enables Rescan); `None` for a project
+    /// made from repositories anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    /// At least one, unique by path, in insertion order.
+    pub repos: Vec<ProjectRepo>,
+    /// Where the project was opened last; falls back to the first repository.
+    #[serde(default)]
+    pub last_repo: Option<PathBuf>,
+    /// Unix seconds; orders Welcome and gives its "when".
+    #[serde(default)]
+    pub last_opened: u64,
+    /// Repositories the tab strip hides.
+    #[serde(default)]
+    pub hidden_tabs: Vec<PathBuf>,
+    /// Repositories a rescan banner was dismissed for.
+    #[serde(default)]
+    pub dismissed_found: Vec<PathBuf>,
+}
+
+/// One repository of a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectRepo {
+    /// The canonical repository root.
+    pub path: PathBuf,
+}
+
+/// How a project's repositories are laid out in its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectLayout {
+    #[default]
+    Panel,
+    Tabs,
+}
+
+/// Why a project name cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    Empty,
+    Duplicate,
+}
+
+/// Why a project cannot be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateError {
+    Name(NameError),
+    /// A project needs at least one repository.
+    NoRepos,
+}
+
+/// What a folder offered as an extra repository of a project turned out to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddRepoCheck {
+    Ok {
+        name: String,
+        branch: Option<String>,
+    },
+    NotARepository,
+    /// The path is already in the list; carries the repository's name.
+    Duplicate {
+        name: String,
+    },
+    /// A linked worktree: its main repository should be added instead.
+    LinkedWorktree {
+        main: Option<String>,
+    },
+    Missing,
+}
+
+/// What the Welcome row's second line says about where a project lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectWhere {
+    /// The scanned folder, `~`-shortened.
+    Folder(String),
+    /// No folder and the repositories sit in two or more parent folders: how many.
+    Locations(usize),
+}
+
+impl ProjectRecord {
+    /// The repository the project opens at: the last one used when it is
+    /// still part of the project, else the first.
+    pub fn open_target(&self) -> Option<&Path> {
+        self.last_repo
+            .as_deref()
+            .filter(|last| self.repos.iter().any(|repo| repo.path == *last))
+            .or_else(|| self.repos.first().map(|repo| repo.path.as_path()))
+    }
+}
+
+/// A new id: `"p"` and 16 hex digits of the clock's nanoseconds xor a counter.
+pub fn generate_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("p{:016x}", nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The name a project gets when it is made from `folder`: its last component.
+pub fn default_project_name(folder: &Path) -> String {
+    folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.display().to_string())
+}
+
+/// The trimmed `name` when it can name a project. `except` is the id of the
+/// project being renamed, so it may keep its own name (also in another case).
+pub fn validate_project_name(
+    projects: &[ProjectRecord],
+    name: &str,
+    except: Option<&str>,
+) -> Result<String, NameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(NameError::Empty);
+    }
+    let lower = name.to_lowercase();
+    let taken = projects
+        .iter()
+        .filter(|project| Some(project.id.as_str()) != except)
+        .any(|project| project.name.trim().to_lowercase() == lower);
+    if taken {
+        Err(NameError::Duplicate)
+    } else {
+        Ok(name.to_owned())
+    }
+}
+
+/// Adds a project at the front of `projects` and returns its id. `repos` are
+/// deduplicated, keeping the first of each path.
+pub fn create_project(
+    projects: &mut Vec<ProjectRecord>,
+    name: &str,
+    folder: Option<PathBuf>,
+    repos: &[PathBuf],
+    now: u64,
+) -> Result<String, CreateError> {
+    let name = validate_project_name(projects, name, None).map_err(CreateError::Name)?;
+    let mut seen = HashSet::new();
+    let repos: Vec<ProjectRepo> = repos
+        .iter()
+        .filter(|path| seen.insert(path.as_path()))
+        .map(|path| ProjectRepo { path: path.clone() })
+        .collect();
+    if repos.is_empty() {
+        return Err(CreateError::NoRepos);
+    }
+    let mut id = generate_id();
+    while projects.iter().any(|project| project.id == id) {
+        id = generate_id();
+    }
+    projects.insert(
+        0,
+        ProjectRecord {
+            id: id.clone(),
+            name,
+            folder,
+            repos,
+            last_repo: None,
+            last_opened: now,
+            hidden_tabs: Vec::new(),
+            dismissed_found: Vec::new(),
+        },
+    );
+    Ok(id)
+}
+
+/// Renames the project `id`. An unknown id changes nothing.
+pub fn rename_project(
+    projects: &mut [ProjectRecord],
+    id: &str,
+    name: &str,
+) -> Result<(), NameError> {
+    let name = validate_project_name(projects, name, Some(id))?;
+    if let Some(project) = projects.iter_mut().find(|project| project.id == id) {
+        project.name = name;
+    }
+    Ok(())
+}
+
+/// Removes the project `id` and returns it.
+pub fn remove_project(projects: &mut Vec<ProjectRecord>, id: &str) -> Option<ProjectRecord> {
+    let index = projects.iter().position(|project| project.id == id)?;
+    Some(projects.remove(index))
+}
+
+/// Records that the project `id` was opened at `repo` at `now`. A repository
+/// that is not part of the project is not remembered. Returns whether the
+/// project exists.
+pub fn set_last_repo(projects: &mut [ProjectRecord], id: &str, repo: &Path, now: u64) -> bool {
+    let Some(project) = projects.iter_mut().find(|project| project.id == id) else {
+        return false;
+    };
+    if project.repos.iter().any(|r| r.path == repo) {
+        project.last_repo = Some(repo.to_path_buf());
+    }
+    project.last_opened = now;
+    true
+}
+
+/// The project that was made from exactly this scanned `folder`.
+pub fn project_for_folder<'a>(
+    projects: &'a [ProjectRecord],
+    folder: &Path,
+) -> Option<&'a ProjectRecord> {
+    projects
+        .iter()
+        .find(|project| project.folder.as_deref() == Some(folder))
+}
+
+/// Where the project lives, for the Welcome row.
+pub fn project_where(project: &ProjectRecord, home: Option<&Path>) -> ProjectWhere {
+    match &project.folder {
+        Some(folder) => ProjectWhere::Folder(display_path(folder, home)),
+        None => {
+            let parents: HashSet<&Path> = project
+                .repos
+                .iter()
+                .filter_map(|repo| repo.path.parent())
+                .collect();
+            // Repositories that all sit in one folder read as that folder.
+            match parents.iter().next() {
+                Some(parent) if parents.len() == 1 => {
+                    ProjectWhere::Folder(display_path(parent, home))
+                }
+                _ => ProjectWhere::Locations(parents.len()),
+            }
+        }
+    }
+}
+
+/// `path` resolved through symlinks, without the `\\?\` prefix Windows adds
+/// (git does not take it); `path` itself when it cannot be resolved.
+pub fn canonical_root(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match resolved.to_str() {
+        Some(text) => match text.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+            None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
+        },
+        None => resolved,
+    }
+}
+
+/// The branch `HEAD` of the repository at `path` points at; `None` when it is
+/// detached or unreadable. File system only.
+pub fn repo_branch(path: &Path) -> Option<String> {
+    let dot_git = path.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // A `gitdir: <path>` pointer file (submodule, worktree).
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        if target.is_absolute() {
+            target
+        } else {
+            path.join(target)
+        }
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let name = head.trim().strip_prefix("ref:")?.trim();
+    name.strip_prefix("refs/heads/").map(str::to_owned)
+}
+
+/// Classifies `path` (a canonical folder) as an extra repository of a project
+/// whose list already holds `existing`. File system only.
+pub fn check_add_repo(existing: &[PathBuf], path: &Path) -> AddRepoCheck {
+    let name_of = |path: &Path| default_project_name(path);
+    match git_core::probe_repo_path(path) {
+        PathProbe::Missing | PathProbe::NotADirectory => AddRepoCheck::Missing,
+        PathProbe::Unreadable(_) => AddRepoCheck::NotARepository,
+        PathProbe::BrokenWorktree { main_repo, .. } => AddRepoCheck::LinkedWorktree {
+            main: main_repo.as_deref().map(name_of),
+        },
+        PathProbe::Candidate { linked: true } => AddRepoCheck::LinkedWorktree {
+            main: git_core::linked_worktree_main(path).as_deref().map(name_of),
+        },
+        PathProbe::Candidate { linked: false } => {
+            if existing.iter().any(|known| known == path) {
+                AddRepoCheck::Duplicate {
+                    name: name_of(path),
+                }
+            } else if fs::symlink_metadata(path.join(".git")).is_err() {
+                // The folder itself must be the root: `Repo::open` would
+                // accept a folder inside some other repository.
+                AddRepoCheck::NotARepository
+            } else {
+                AddRepoCheck::Ok {
+                    name: name_of(path),
+                    branch: repo_branch(path),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn project(id: &str, name: &str) -> ProjectRecord {
+        ProjectRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            folder: None,
+            repos: vec![ProjectRepo {
+                path: PathBuf::from("/r/a"),
+            }],
+            last_repo: None,
+            last_opened: 0,
+            hidden_tabs: Vec::new(),
+            dismissed_found: Vec::new(),
+        }
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    /// A unique temp directory removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "gitwarp-projects-{}-{name}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_repo(root: &Path, rel: &str, head: &str) -> PathBuf {
+        let repo = root.join(rel);
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git/HEAD"), head).unwrap();
+        repo
+    }
+
+    #[test]
+    fn a_project_needs_a_name() {
+        let projects = vec![project("p1", "web")];
+        assert_eq!(
+            validate_project_name(&projects, "", None),
+            Err(NameError::Empty)
+        );
+        assert_eq!(
+            validate_project_name(&projects, "  \t ", None),
+            Err(NameError::Empty)
+        );
+    }
+
+    #[test]
+    fn a_name_is_trimmed() {
+        assert_eq!(
+            validate_project_name(&[], "  docs  ", None),
+            Ok("docs".to_owned())
+        );
+    }
+
+    #[test]
+    fn names_are_unique_case_insensitively() {
+        let projects = vec![project("p1", "Home-Lab")];
+        assert_eq!(
+            validate_project_name(&projects, " home-lab ", None),
+            Err(NameError::Duplicate)
+        );
+        assert_eq!(
+            validate_project_name(&projects, "other", None),
+            Ok("other".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_rename_to_its_own_name_is_allowed() {
+        let projects = vec![project("p1", "web"), project("p2", "docs")];
+        assert_eq!(
+            validate_project_name(&projects, "WEB", Some("p1")),
+            Ok("WEB".to_owned())
+        );
+        assert_eq!(
+            validate_project_name(&projects, "docs", Some("p1")),
+            Err(NameError::Duplicate)
+        );
+    }
+
+    #[test]
+    fn create_dedupes_the_paths_sets_the_time_and_picks_a_unique_id() {
+        let mut projects = vec![project("p1", "old")];
+        let repos = paths(&["/r/a", "/r/b", "/r/a"]);
+        let first = create_project(&mut projects, " web ", None, &repos, 77).unwrap();
+        let second = create_project(&mut projects, "docs", None, &repos, 78).unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with('p') && first.len() == 17, "{first}");
+        // The newest project is first.
+        assert_eq!(projects[0].name, "docs");
+        let web = &projects[1];
+        assert_eq!(web.name, "web");
+        assert_eq!(web.last_opened, 77);
+        assert_eq!(
+            web.repos.iter().map(|r| r.path.clone()).collect::<Vec<_>>(),
+            paths(&["/r/a", "/r/b"])
+        );
+    }
+
+    #[test]
+    fn create_rejects_a_bad_name_and_an_empty_list() {
+        let mut projects = vec![project("p1", "web")];
+        assert_eq!(
+            create_project(&mut projects, "Web", None, &paths(&["/r/a"]), 1),
+            Err(CreateError::Name(NameError::Duplicate))
+        );
+        assert_eq!(
+            create_project(&mut projects, "docs", None, &[], 1),
+            Err(CreateError::NoRepos)
+        );
+        assert_eq!(projects.len(), 1);
+    }
+
+    #[test]
+    fn rename_changes_the_name_and_keeps_the_id() {
+        let mut projects = vec![project("p1", "web"), project("p2", "docs")];
+        assert_eq!(rename_project(&mut projects, "p1", " site "), Ok(()));
+        assert_eq!(projects[0].name, "site");
+        assert_eq!(projects[0].id, "p1");
+        assert_eq!(
+            rename_project(&mut projects, "p1", "DOCS"),
+            Err(NameError::Duplicate)
+        );
+        assert_eq!(
+            rename_project(&mut projects, "p1", " "),
+            Err(NameError::Empty)
+        );
+        assert_eq!(projects[0].name, "site");
+    }
+
+    #[test]
+    fn remove_returns_the_project() {
+        let mut projects = vec![project("p1", "web"), project("p2", "docs")];
+        assert_eq!(remove_project(&mut projects, "nope"), None);
+        assert_eq!(remove_project(&mut projects, "p1").unwrap().name, "web");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "p2");
+    }
+
+    #[test]
+    fn set_last_repo_remembers_members_only_and_stamps_the_time() {
+        let mut projects = vec![project("p1", "web")];
+        projects[0].repos.push(ProjectRepo {
+            path: PathBuf::from("/r/b"),
+        });
+        assert!(set_last_repo(&mut projects, "p1", Path::new("/r/b"), 50));
+        assert_eq!(projects[0].last_repo, Some(PathBuf::from("/r/b")));
+        assert_eq!(projects[0].last_opened, 50);
+        assert!(set_last_repo(&mut projects, "p1", Path::new("/x"), 60));
+        assert_eq!(projects[0].last_repo, Some(PathBuf::from("/r/b")));
+        assert_eq!(projects[0].last_opened, 60);
+        assert!(!set_last_repo(&mut projects, "zz", Path::new("/r/b"), 70));
+    }
+
+    #[test]
+    fn the_open_target_is_the_last_repo_or_the_first() {
+        let mut p = project("p1", "web");
+        p.repos.push(ProjectRepo {
+            path: PathBuf::from("/r/b"),
+        });
+        assert_eq!(p.open_target(), Some(Path::new("/r/a")));
+        p.last_repo = Some(PathBuf::from("/r/b"));
+        assert_eq!(p.open_target(), Some(Path::new("/r/b")));
+        p.last_repo = Some(PathBuf::from("/gone"));
+        assert_eq!(p.open_target(), Some(Path::new("/r/a")));
+    }
+
+    #[test]
+    fn the_default_name_is_the_folder_name() {
+        assert_eq!(
+            default_project_name(Path::new("/home/u/work/web-platform")),
+            "web-platform"
+        );
+        assert_eq!(default_project_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn where_is_the_folder_or_the_number_of_locations() {
+        let mut p = project("p1", "web");
+        p.folder = Some(PathBuf::from("/home/u/work/web"));
+        assert_eq!(
+            project_where(&p, Some(Path::new("/home/u"))),
+            ProjectWhere::Folder(format!("~{0}work{0}web", std::path::MAIN_SEPARATOR))
+        );
+        p.folder = None;
+        p.repos = ["/a/x", "/a/y", "/b/z"]
+            .iter()
+            .map(|path| ProjectRepo {
+                path: PathBuf::from(path),
+            })
+            .collect();
+        assert_eq!(project_where(&p, None), ProjectWhere::Locations(2));
+        // One shared parent folder reads as that folder.
+        p.repos.pop();
+        assert_eq!(
+            project_where(&p, None),
+            ProjectWhere::Folder(Path::new("/a").display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_project_is_found_by_its_scanned_folder() {
+        let mut a = project("p1", "web");
+        a.folder = Some(PathBuf::from("/w/web"));
+        let b = project("p2", "docs");
+        let projects = vec![b, a];
+        assert_eq!(
+            project_for_folder(&projects, Path::new("/w/web")).map(|p| p.id.as_str()),
+            Some("p1")
+        );
+        assert!(project_for_folder(&projects, Path::new("/w")).is_none());
+    }
+
+    #[test]
+    fn the_record_round_trips_and_old_files_get_defaults() {
+        let record = ProjectRecord {
+            folder: Some(PathBuf::from("/w")),
+            last_repo: Some(PathBuf::from("/r/a")),
+            last_opened: 9,
+            ..project("p1", "web")
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProjectRecord>(&json).unwrap(),
+            record
+        );
+        let minimal: ProjectRecord =
+            serde_json::from_str(r#"{"id":"p1","name":"web","repos":[{"path":"/r/a"}]}"#).unwrap();
+        assert_eq!(minimal, project("p1", "web"));
+        assert!(!serde_json::to_string(&minimal).unwrap().contains("folder"));
+    }
+
+    #[test]
+    fn add_check_accepts_a_repository_root_and_reads_its_branch() {
+        let dir = TempDir::new("add-ok");
+        let repo = fake_repo(&dir.0, "tools", "ref: refs/heads/feat/x\n");
+        assert_eq!(
+            check_add_repo(&[], &repo),
+            AddRepoCheck::Ok {
+                name: "tools".to_owned(),
+                branch: Some("feat/x".to_owned())
+            }
+        );
+        let detached = fake_repo(&dir.0, "det", "0123456789abcdef\n");
+        assert_eq!(
+            check_add_repo(&[], &detached),
+            AddRepoCheck::Ok {
+                name: "det".to_owned(),
+                branch: None
+            }
+        );
+    }
+
+    #[test]
+    fn add_check_rejects_plain_missing_and_duplicate_folders() {
+        let dir = TempDir::new("add-bad");
+        let plain = dir.0.join("notes");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(check_add_repo(&[], &plain), AddRepoCheck::NotARepository);
+        assert_eq!(
+            check_add_repo(&[], &dir.0.join("nope")),
+            AddRepoCheck::Missing
+        );
+        let repo = fake_repo(&dir.0, "api", "ref: refs/heads/main\n");
+        assert_eq!(
+            check_add_repo(std::slice::from_ref(&repo), &repo),
+            AddRepoCheck::Duplicate {
+                name: "api".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn add_check_sends_a_linked_worktree_to_its_main_repository() {
+        let dir = TempDir::new("add-linked");
+        let main = fake_repo(&dir.0, "api", "ref: refs/heads/main\n");
+        let gitdir = main.join(".git/worktrees/hotfix");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let linked = dir.0.join("api-hotfix");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            check_add_repo(&[], &linked),
+            AddRepoCheck::LinkedWorktree {
+                main: Some("api".to_owned())
+            }
+        );
+    }
+}
