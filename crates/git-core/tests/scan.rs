@@ -62,7 +62,10 @@ fn linked_worktree_is_excluded_and_names_its_main_repository() {
     assert_eq!(paths, std::slice::from_ref(&main));
     assert_eq!(found.repos[0].branch.as_deref(), Some("main"));
 
-    assert_eq!(linked_worktree_main(&wt), Some(main.clone()));
+    // Canonical for the comparison: on Windows `main` has the `\\?\` prefix
+    // and the path git wrote into the worktree does not.
+    let named = linked_worktree_main(&wt).map(|path| path.canonicalize().unwrap());
+    assert_eq!(named, Some(main.clone()));
     assert_eq!(linked_worktree_main(&main), None);
 }
 
