@@ -3716,6 +3716,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&plain);
     }
 
+    /// A repository stored through a symlink (as macOS `/var` is) is still
+    /// recognised as already in the project.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_add_dialog_sees_a_repository_stored_through_a_symlink(cx: &mut TestAppContext) {
+        let a = repo("add-link");
+        let link = std::env::temp_dir().join(format!("gitwarp-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(a.path(), &link).expect("create the symlink");
+        let mut win = open_paths(std::slice::from_ref(&link), cx);
+        run_action(&mut win, ProjectAction::AddRepo);
+        let dialog = win
+            .session
+            .read_with(&win.cx, |s, _| s.add_dialog_for_test())
+            .expect("the dialog is open");
+        dialog.update(&mut win.cx, |d, cx| {
+            d.set_folder(a.path().to_path_buf(), cx)
+        });
+        settle(&mut win);
+        assert!(!dialog.read_with(&win.cx, |d, _| d.can_add()));
+        let _ = std::fs::remove_file(&link);
+    }
+
     #[gpui::test]
     fn a_rescan_shows_the_banner_and_add_adds_the_new_repository(cx: &mut TestAppContext) {
         let tree = Tree::new("rescan");

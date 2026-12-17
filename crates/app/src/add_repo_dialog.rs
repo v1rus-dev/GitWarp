@@ -206,6 +206,10 @@ impl AddRepoDialog {
                 .background_executor()
                 .spawn(async move {
                     let path = canonical_root(&path);
+                    // Both sides canonical: a stored path through a symlink
+                    // (macOS `/var` → `/private/var`) is still a duplicate.
+                    let existing: Vec<PathBuf> =
+                        existing.iter().map(|known| canonical_root(known)).collect();
                     let check = check_add_repo(&existing, &path);
                     (path, check)
                 })
