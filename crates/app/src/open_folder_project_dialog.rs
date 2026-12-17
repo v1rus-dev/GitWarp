@@ -130,6 +130,8 @@ pub(crate) fn classify_folder(
         FolderProbe::Plain => (None, scan_repos(path, None)),
         FolderProbe::Missing => (None, None),
     };
+    // `canonical_root` drops the `\\?\` prefix git-core's root has on Windows.
+    let root = root.map(|root| canonical_root(&root));
     Ok(route_folder(None, root, scan))
 }
 

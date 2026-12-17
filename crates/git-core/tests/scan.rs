@@ -52,7 +52,9 @@ fn linked_worktree_is_excluded_and_names_its_main_repository() {
     let wt = root.join("wt");
     git(
         &main,
-        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+        // Relative to `main`: git on Windows rejects the `\\?\` form that
+        // `canonicalize` gives `wt` there.
+        &["worktree", "add", "-q", "../wt", "-b", "feat"],
     );
 
     let found = find_repositories(&root, &ScanOptions::default());
@@ -60,7 +62,10 @@ fn linked_worktree_is_excluded_and_names_its_main_repository() {
     assert_eq!(paths, std::slice::from_ref(&main));
     assert_eq!(found.repos[0].branch.as_deref(), Some("main"));
 
-    assert_eq!(linked_worktree_main(&wt), Some(main.clone()));
+    // Canonical for the comparison: on Windows `main` has the `\\?\` prefix
+    // and the path git wrote into the worktree does not.
+    let named = linked_worktree_main(&wt).map(|path| path.canonicalize().unwrap());
+    assert_eq!(named, Some(main.clone()));
     assert_eq!(linked_worktree_main(&main), None);
 }
 
@@ -72,7 +77,9 @@ fn last_fetch_time_follows_fetch_head() {
     let wt = root.join("wt");
     git(
         &main,
-        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+        // Relative to `main`: git on Windows rejects the `\\?\` form that
+        // `canonicalize` gives `wt` there.
+        &["worktree", "add", "-q", "../wt", "-b", "feat"],
     );
 
     let repo = open(&main);
