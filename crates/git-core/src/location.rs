@@ -93,6 +93,37 @@ pub fn is_linked_worktree(path: &Path) -> bool {
     )
 }
 
+/// For a linked worktree, the working directory of its main repository, read
+/// from the worktree git directory's `commondir` file. `None` when `path` is not
+/// a live linked worktree, or when the main repository is bare or unrecognisable.
+/// File system only.
+pub fn linked_worktree_main(path: &Path) -> Option<PathBuf> {
+    let gitdir = pointer_gitdir(path)?;
+    let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = normalize(&gitdir.join(common.trim()));
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
+/// The git directory of the repository at `path`: `<path>/.git` when that is a
+/// directory, or the target of its `gitdir:` pointer file. `None` when `path`
+/// has no `.git` entry or the pointer is unreadable.
+pub(crate) fn git_dir_of(path: &Path) -> Option<PathBuf> {
+    let dot_git = path.join(".git");
+    if fs::metadata(&dot_git).ok()?.is_dir() {
+        return Some(dot_git);
+    }
+    pointer_gitdir(path)
+}
+
+/// The `gitdir:` target of `<path>/.git` when that is a pointer file.
+fn pointer_gitdir(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(path.join(".git")).ok()?;
+    parse_gitdir_pointer(path, &text)
+}
+
 /// `<something>/worktrees/<name>` that is not inside a `modules` directory
 /// (`<main>/.git/modules/worktrees/<x>` belongs to a submodule called `worktrees/<x>`).
 /// Matches `<main>/.git/worktrees/<name>` and `<bare>/worktrees/<name>`.

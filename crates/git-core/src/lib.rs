@@ -22,6 +22,7 @@ pub mod oid;
 mod ops;
 mod refs;
 mod runner;
+mod scan;
 pub mod ssh;
 mod stash;
 mod status;
@@ -53,12 +54,13 @@ pub use diff::{
 };
 pub use error::{Error, ErrorClass, Result};
 pub use git::{Git, GitChoice, GitEngine, GitSource, GitVersion, Resolution};
-pub use location::{is_linked_worktree, probe_repo_path, PathProbe};
+pub use location::{is_linked_worktree, linked_worktree_main, probe_repo_path, PathProbe};
 pub use log::{commits_on_day, CommitCount, CommitInfo, LogKiller, LogOptions, LogStream};
 pub use oid::Oid;
 pub use ops::{MergeOutcome, MergePreview, MergeType, Operation, PreviewUnavailable, ResetMode};
 pub use refs::{Head, Ref, RefKind};
 pub use runner::{DiscoveredRepo, GitRunner};
+pub use scan::{find_repositories, FoundRepo, ScanOptions, ScanResult};
 pub use stash::Stash;
 pub use status::{
     set_warning_sink, ChangedEntry, ConflictSide, HeadCommit, HunkPick, WorkingFile, WorkingStatus,
@@ -192,6 +194,18 @@ impl Repo {
 
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// When `FETCH_HEAD` was last written, i.e. the last fetch or pull. The file
+    /// lives in the common git dir, so a linked worktree reports the same time
+    /// as its main repository. `None` when nothing was ever fetched.
+    pub fn last_fetch_time(&self) -> Option<std::time::SystemTime> {
+        let common = std::fs::read_to_string(self.git_dir.join("commondir"))
+            .ok()
+            .map_or_else(|| self.git_dir.clone(), |rel| self.git_dir.join(rel.trim()));
+        std::fs::metadata(common.join("FETCH_HEAD"))
+            .and_then(|meta| meta.modified())
+            .ok()
     }
 
     /// The version of the resolved `git` executable.

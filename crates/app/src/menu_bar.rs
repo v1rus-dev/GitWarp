@@ -1,5 +1,5 @@
 //! The in-window menu bar (Windows and Linux): the application menu model of
-//! [`crate::app_menu`] as `File  View  Repository  Window` in the title strip.
+//! [`crate::app_menu`] as `File  View  Repository  Project  Window` in the title strip.
 //!
 //! A click opens the menu's dropdown under its name; while one is open the
 //! pointer switches menus by hovering the other names. Rows show the live
@@ -22,6 +22,11 @@ use ui::overlay::{self, LayerId};
 use ui::theme::ActiveTheme;
 
 use crate::app_menu::{self, Entry};
+use crate::project_session::ProjectMenuState;
+use crate::workspace::{
+    AddRepositoryToProject, CloseProject, CloseRepository, FetchAllRepos, OpenProjectOverview,
+    PullAllRepos, PushAllRepos, RemoveProject, RenameProject, RescanProjectFolder,
+};
 
 /// One row of a dropdown, with everything the live window decided about it.
 #[derive(Clone)]
@@ -157,12 +162,50 @@ fn shortcut_text(window: &Window, action: &dyn Action) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Whether the Project menu item `action` is greyed out, `None` for an item
+/// that is not project-only. `shown` is whether the window shows a project;
+/// `state` is what that project says about itself.
+fn project_item_disabled(
+    action: &dyn Action,
+    shown: bool,
+    state: ProjectMenuState,
+) -> Option<bool> {
+    let any = action.as_any();
+    let bulk = any.is::<FetchAllRepos>() || any.is::<PullAllRepos>() || any.is::<PushAllRepos>();
+    let plain = any.is::<OpenProjectOverview>()
+        || any.is::<AddRepositoryToProject>()
+        || any.is::<RenameProject>()
+        || any.is::<CloseProject>()
+        || any.is::<RemoveProject>();
+    if !(bulk || plain || any.is::<RescanProjectFolder>()) {
+        return None;
+    }
+    if !shown {
+        return Some(true);
+    }
+    Some(if bulk {
+        state.bulk_busy
+    } else if any.is::<RescanProjectFolder>() {
+        !state.has_folder
+    } else {
+        false
+    })
+}
+
 /// The rows of every top-level menu, read while the focus is still where the
 /// user left it (an open dropdown takes the focus, which would skew the
 /// availability of the actions).
 fn snapshot(window: &Window, cx: &mut App) -> Rc<Vec<Rc<Vec<Row>>>> {
     let menus = app_menu::menus(false);
-    let shortcut = |action: &dyn Action| shortcut_text(window, action);
+    // Ctrl+Shift+W is bound once, to Close Repository (which closes a project
+    // too, so a second binding would run two handlers); Close Project shows it.
+    let shortcut = |action: &dyn Action| {
+        if action.as_any().is::<CloseProject>() {
+            shortcut_text(window, &CloseRepository)
+        } else {
+            shortcut_text(window, action)
+        }
+    };
     // Inside a window update the app-level check cannot reach the window and
     // falls back to the global listeners (Quit), which the window check misses.
     let globals: Vec<bool> = menus
@@ -176,12 +219,20 @@ fn snapshot(window: &Window, cx: &mut App) -> Rc<Vec<Rc<Vec<Row>>>> {
     let mut globals = globals.into_iter();
     let cx = &*cx;
     let available = |action: &dyn Action| window.is_action_available(action, cx);
-    // The handler lives on the workspace root, so availability cannot tell
-    // that there is nothing to close on the welcome screen.
-    let repository_shown = window
-        .root::<crate::workspace::Workspace>()
-        .flatten()
+    // The handlers live on the workspace root, so availability cannot tell
+    // that there is nothing to close on the welcome screen, or that the
+    // window shows no project.
+    let workspace = window.root::<crate::workspace::Workspace>().flatten();
+    let repository_shown = workspace
+        .as_ref()
         .is_some_and(|workspace| workspace.read(cx).shows_repository());
+    let project_shown = workspace
+        .as_ref()
+        .is_some_and(|workspace| workspace.read(cx).shows_project());
+    let project_state = workspace
+        .as_ref()
+        .map(|workspace| workspace.read(cx).project_menu_state(cx))
+        .unwrap_or_default();
     Rc::new(
         menus
             .iter()
@@ -195,8 +246,13 @@ fn snapshot(window: &Window, cx: &mut App) -> Rc<Vec<Rc<Vec<Row>>>> {
                     {
                         let global = globals.next().unwrap_or(false);
                         *disabled = *disabled && !global;
-                        if action.as_any().is::<crate::workspace::CloseRepository>() {
+                        if action.as_any().is::<CloseRepository>() {
                             *disabled = !repository_shown;
+                        }
+                        if let Some(off) =
+                            project_item_disabled(action.as_ref(), project_shown, project_state)
+                        {
+                            *disabled = off;
                         }
                     }
                 }
@@ -453,6 +509,56 @@ mod tests {
     }
 
     #[test]
+    fn project_items_follow_what_the_window_shows() {
+        let state = |has_folder, bulk_busy| ProjectMenuState {
+            has_folder,
+            bulk_busy,
+        };
+        let off = |action: &dyn Action, shown, state| project_item_disabled(action, shown, state);
+        // Not project-only: left to the availability lookup.
+        assert_eq!(
+            off(&crate::workspace::NewProject, false, state(true, false)),
+            None
+        );
+        assert_eq!(
+            off(&crate::workspace::SwitchProject, false, state(true, false)),
+            None
+        );
+        assert_eq!(off(&CloseRepository, true, state(true, false)), None);
+        // No project shown: everything below the first separator is greyed.
+        let all: [&dyn Action; 9] = [
+            &OpenProjectOverview,
+            &FetchAllRepos,
+            &PullAllRepos,
+            &PushAllRepos,
+            &AddRepositoryToProject,
+            &RescanProjectFolder,
+            &RenameProject,
+            &CloseProject,
+            &RemoveProject,
+        ];
+        for action in all {
+            assert_eq!(off(action, false, ProjectMenuState::default()), Some(true));
+            let enabled = off(action, true, state(true, false));
+            assert_eq!(enabled, Some(false), "{}", action.name());
+        }
+        // A project without a folder has nothing to rescan.
+        assert_eq!(
+            off(&RescanProjectFolder, true, state(false, false)),
+            Some(true)
+        );
+        assert_eq!(off(&RenameProject, true, state(false, false)), Some(false));
+        // A bulk run in progress greys the three bulk items only.
+        for action in [&FetchAllRepos as &dyn Action, &PullAllRepos, &PushAllRepos] {
+            assert_eq!(off(action, true, state(true, true)), Some(true));
+        }
+        assert_eq!(
+            off(&OpenProjectOverview, true, state(true, true)),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn button_hit_test() {
         let at = |x: f32| gpui::point(px(x), px(5.));
         let button = |x: f32| Bounds {
@@ -463,5 +569,113 @@ mod tests {
         assert_eq!(button_at(&buttons, at(10.)), Some(0));
         assert_eq!(button_at(&buttons, at(50.)), Some(1));
         assert_eq!(button_at(&buttons, at(90.)), None);
+    }
+
+    /// The (label, shortcut, disabled) of the menu named `name` in a snapshot
+    /// taken from the live window.
+    fn live_items(
+        cx: &mut gpui::VisualTestContext,
+        name: gpui::SharedString,
+    ) -> Vec<(String, Option<String>, bool)> {
+        let snap = cx.update(|window, cx| snapshot(window, cx));
+        let index = app_menu::menus(false)
+            .iter()
+            .position(|menu| menu.name == name)
+            .expect("the menu exists");
+        items(&snap[index])
+            .into_iter()
+            .map(|(label, shortcut, disabled)| {
+                (label.to_owned(), shortcut.map(str::to_owned), disabled)
+            })
+            .collect()
+    }
+
+    fn disabled_of(items: &[(String, Option<String>, bool)], label: &str) -> bool {
+        items
+            .iter()
+            .find(|(item, _, _)| item == label)
+            .unwrap_or_else(|| panic!("no item {label}"))
+            .2
+    }
+
+    #[gpui::test]
+    fn the_project_menu_is_greyed_on_welcome_except_its_first_three(cx: &mut gpui::TestAppContext) {
+        crate::test_support::seed_no_projects(cx);
+        let (mut cx, _workspace) =
+            crate::test_support::open_workspace(crate::test_support::git(), cx);
+        let project = live_items(&mut cx, ui::t!("app.menu.project"));
+        assert_eq!(project.len(), 12);
+        for (index, (label, _, disabled)) in project.iter().enumerate() {
+            assert_eq!(*disabled, index >= 3, "{label}");
+        }
+        let file = live_items(&mut cx, ui::t!("app.menu.file"));
+        assert!(disabled_of(&file, &ui::t!("app.menu.close_repository")));
+    }
+
+    #[gpui::test]
+    fn the_project_menu_is_live_in_a_project_and_close_repository_is_greyed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_support::{self, TempFolder};
+        let folder = TempFolder::new("menu-live", &["a"]);
+        let repo = folder.path().join("a");
+        let id =
+            test_support::seed_project_in(cx, "web", Some(folder.path().to_path_buf()), &[repo]);
+        let (mut cx, workspace) = test_support::open_workspace(test_support::git(), cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-shift-w", CloseRepository, None)]);
+        });
+        test_support::open_project(&workspace, &id, &mut cx);
+
+        let project = live_items(&mut cx, ui::t!("app.menu.project"));
+        assert!(
+            project.iter().all(|(_, _, disabled)| !disabled),
+            "{project:?}"
+        );
+        // Ctrl+Shift+W is bound once, to Close Repository; Close Project shows it.
+        let close = project
+            .iter()
+            .find(|(label, _, _)| *label == *ui::t!("app.menu.close_project"))
+            .unwrap();
+        assert_eq!(close.1.as_deref(), Some("Ctrl+Shift+W"));
+        let file = live_items(&mut cx, ui::t!("app.menu.file"));
+        assert!(disabled_of(&file, &ui::t!("app.menu.close_repository")));
+    }
+
+    #[gpui::test]
+    fn a_project_without_a_folder_cannot_be_rescanned_from_the_menu(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::{self, TempRepo};
+        let repo = TempRepo::new("menu-nofolder");
+        repo.commit("a.txt", "one");
+        let id = test_support::seed_project(cx, "web", &[repo.path().to_path_buf()]);
+        let (mut cx, workspace) = test_support::open_workspace(test_support::git(), cx);
+        test_support::open_project(&workspace, &id, &mut cx);
+        let project = live_items(&mut cx, ui::t!("app.menu.project"));
+        assert!(disabled_of(&project, &ui::t!("app.menu.rescan_folder")));
+        assert!(!disabled_of(&project, &ui::t!("app.menu.rename_project")));
+        assert!(!disabled_of(&project, &ui::t!("app.menu.project_pull_all")));
+    }
+
+    #[gpui::test]
+    fn close_repository_is_live_for_a_repository_and_project_items_are_greyed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_support::{self, TempRepo};
+        let repo = TempRepo::new("menu-single");
+        repo.commit("a.txt", "one");
+        test_support::seed_no_projects(cx);
+        let (mut cx, workspace) = test_support::open_workspace(test_support::git(), cx);
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(path, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let file = live_items(&mut cx, ui::t!("app.menu.file"));
+        assert!(!disabled_of(&file, &ui::t!("app.menu.close_repository")));
+        let project = live_items(&mut cx, ui::t!("app.menu.project"));
+        assert!(disabled_of(&project, &ui::t!("app.menu.close_project")));
+        assert!(!disabled_of(&project, &ui::t!("app.menu.switch_project")));
     }
 }
