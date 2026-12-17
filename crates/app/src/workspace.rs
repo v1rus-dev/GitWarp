@@ -415,9 +415,13 @@ impl Workspace {
             let history = view.read(cx).history();
             history.update(cx, |history, cx| history.set_day_filter(day, cx));
         }
+        // What the next launch reopens is this repository now, when it
+        // replaces the project of this window (a repository opened in another
+        // window leaves the remembered project alone).
+        if matches!(self.content, Content::Project(_)) {
+            Self::forget_last_project(cx);
+        }
         self.content = Content::Repository(view);
-        // What the next launch reopens is this repository now.
-        Self::forget_last_project(cx);
         window.set_window_title(&format!("{name} — GitWarp"));
         // The keyboard belongs to the new content at once, like the welcome
         // list gets it in `show_welcome`.
@@ -485,7 +489,6 @@ impl Workspace {
         }
     }
 
-    /// Switches back to the welcome screen.
     /// Ctrl+Tab and friends: the next or previous repository of the open
     /// project. Outside a project window nothing happens.
     fn cycle_project_repo(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -494,6 +497,7 @@ impl Workspace {
         }
     }
 
+    /// Switches back to the welcome screen.
     pub fn show_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.content, Content::Project(_)) {
             Self::forget_last_project(cx);

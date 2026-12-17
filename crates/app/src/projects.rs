@@ -228,6 +228,20 @@ pub fn set_last_repo(projects: &mut [ProjectRecord], id: &str, repo: &Path, now:
     true
 }
 
+/// Keeps `hidden_tabs` valid: repeated entries and paths that are not a
+/// repository of the project go, and when no repository would be left with a
+/// tab, all tabs show again (at least one stays visible).
+pub fn keep_a_tab_visible(project: &mut ProjectRecord) {
+    let mut seen = std::collections::HashSet::new();
+    let repos = &project.repos;
+    project
+        .hidden_tabs
+        .retain(|tab| repos.iter().any(|repo| repo.path == *tab) && seen.insert(tab.clone()));
+    if project.hidden_tabs.len() >= project.repos.len() {
+        project.hidden_tabs.clear();
+    }
+}
+
 /// Why a repository cannot be removed from a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveRepoError {
@@ -265,6 +279,7 @@ pub fn remove_repo(
     }
     project.hidden_tabs.retain(|path| path != repo);
     project.dismissed_found.retain(|path| path != repo);
+    keep_a_tab_visible(project);
     Ok(())
 }
 
@@ -296,14 +311,15 @@ pub enum Relocated {
     Unchanged,
     /// The repository now has the new path, at its old position.
     Moved,
-    /// The project already had the new path: the old entry was dropped.
-    Merged,
+    /// The project already has the new path: nothing changed (the missing
+    /// entry stays, so no repository silently disappears).
+    Duplicate,
 }
 
 /// Points the repository `old` of the project `id` at `new` (Locate…). The
 /// position in the list, the last-used mark and a hidden tab move with it; when
-/// the project already holds `new`, the `old` entry goes instead, so the list
-/// stays free of duplicates. `None` when the project or `old` is unknown.
+/// the project already holds `new` the record is left as it is and
+/// [`Relocated::Duplicate`] says so. `None` when the project or `old` is unknown.
 pub fn relocate_repo(
     projects: &mut [ProjectRecord],
     id: &str,
@@ -315,28 +331,23 @@ pub fn relocate_repo(
     if old == new {
         return Some(Relocated::Unchanged);
     }
-    let merged = project.repos.iter().any(|repo| repo.path == new);
-    if merged {
-        project.repos.remove(index);
-    } else {
-        project.repos[index].path = new.to_path_buf();
+    if project.repos.iter().any(|repo| repo.path == new) {
+        return Some(Relocated::Duplicate);
     }
+    project.repos[index].path = new.to_path_buf();
     if project.last_repo.as_deref() == Some(old) {
         project.last_repo = Some(new.to_path_buf());
     }
     let was_hidden = project.hidden_tabs.iter().any(|path| path == old);
     project.hidden_tabs.retain(|path| path != old);
-    if was_hidden && !merged && !project.hidden_tabs.iter().any(|path| path == new) {
+    if was_hidden && !project.hidden_tabs.iter().any(|path| path == new) {
         project.hidden_tabs.push(new.to_path_buf());
     }
     project
         .dismissed_found
         .retain(|path| path != old && path != new);
-    Some(if merged {
-        Relocated::Merged
-    } else {
-        Relocated::Moved
-    })
+    keep_a_tab_visible(project);
+    Some(Relocated::Moved)
 }
 
 /// Remembers that the rescan banner was dismissed for `paths`.
@@ -670,13 +681,13 @@ mod tests {
     }
 
     #[test]
-    fn relocating_onto_a_known_path_merges() {
+    fn relocating_onto_a_known_path_is_a_duplicate_and_changes_nothing() {
         let mut projects = two_repo_project();
         projects[0].last_repo = Some(PathBuf::from("/r/a"));
+        let before = projects.clone();
         let outcome = relocate_repo(&mut projects, "p1", Path::new("/r/a"), Path::new("/r/c"));
-        assert_eq!(outcome, Some(Relocated::Merged));
-        assert_eq!(repo_paths(&projects), paths(&["/r/b", "/r/c"]));
-        assert_eq!(projects[0].last_repo, Some(PathBuf::from("/r/c")));
+        assert_eq!(outcome, Some(Relocated::Duplicate));
+        assert_eq!(projects, before, "the missing entry stays");
     }
 
     #[test]
@@ -956,6 +967,34 @@ mod tests {
                 main: Some("api".to_owned())
             }
         );
+    }
+
+    #[test]
+    fn removing_a_repository_never_leaves_every_tab_hidden() {
+        let mut projects = two_repo_project();
+        // B and C are hidden; removing the only visible one (A) would hide all.
+        projects[0].hidden_tabs = paths(&["/r/b", "/r/c"]);
+        assert_eq!(remove_repo(&mut projects, "p1", Path::new("/r/a")), Ok(()));
+        assert!(projects[0].hidden_tabs.is_empty());
+    }
+
+    #[test]
+    fn keep_a_tab_visible_dedupes_drops_strangers_and_never_hides_all() {
+        let mut project = project("p1", "web");
+        project.repos = vec![
+            ProjectRepo {
+                path: PathBuf::from("/r/a"),
+            },
+            ProjectRepo {
+                path: PathBuf::from("/r/b"),
+            },
+        ];
+        project.hidden_tabs = paths(&["/r/b", "/r/b", "/r/gone"]);
+        keep_a_tab_visible(&mut project);
+        assert_eq!(project.hidden_tabs, paths(&["/r/b"]), "A stays visible");
+        project.hidden_tabs = paths(&["/r/a", "/r/b"]);
+        keep_a_tab_visible(&mut project);
+        assert!(project.hidden_tabs.is_empty());
     }
 
     #[test]

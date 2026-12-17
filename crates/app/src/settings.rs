@@ -1168,13 +1168,8 @@ fn normalize_projects(projects: &mut Vec<ProjectRecord>, last_project: &mut Opti
                 project.last_repo = None;
             }
         }
-        project
-            .hidden_tabs
-            .retain(|tab| repos.iter().any(|repo| repo.path == *tab));
-        if project.hidden_tabs.len() >= project.repos.len() {
-            // At least one tab stays visible.
-            project.hidden_tabs.clear();
-        }
+        // Valid hidden tabs; at least one tab stays visible.
+        crate::projects::keep_a_tab_visible(project);
         true
     });
     if let Some(id) = last_project {
@@ -2215,5 +2210,18 @@ mod tests {
         projects[0].hidden_tabs = vec![PathBuf::from("/r/a"), PathBuf::from("/r/zzz")];
         normalize_projects(&mut projects, &mut last);
         assert_eq!(projects[0].hidden_tabs, vec![PathBuf::from("/r/a")]);
+    }
+
+    #[test]
+    fn normalize_projects_does_not_count_a_repeated_hidden_tab_twice() {
+        let mut projects = vec![project("p1", "web", &["/r/a", "/r/b"])];
+        projects[0].hidden_tabs = vec![PathBuf::from("/r/a"), PathBuf::from("/r/a")];
+        let mut last = None;
+        normalize_projects(&mut projects, &mut last);
+        assert_eq!(
+            projects[0].hidden_tabs,
+            vec![PathBuf::from("/r/a")],
+            "one tab is hidden and B stays visible"
+        );
     }
 }

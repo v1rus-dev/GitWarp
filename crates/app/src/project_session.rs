@@ -101,6 +101,16 @@ fn probe(path: &Path) -> Probe {
     }
 }
 
+/// The manual rescan's toast: what was found, and the early stop when the scan
+/// gave up on a very large folder (the same note as the New project dialog).
+fn rescan_toast_text(found: &str, truncated: bool) -> String {
+    if truncated {
+        format!("{found} {}", ui::t!("projects.new.truncated"))
+    } else {
+        found.to_owned()
+    }
+}
+
 /// The layout setting now.
 fn current_layout(cx: &App) -> ProjectLayout {
     cx.try_global::<crate::AppSettings>()
@@ -526,7 +536,13 @@ impl ProjectSession {
             };
             self.active = Active::Repo(path.clone());
             self.push_chrome(cx);
-            view.update(cx, |view, cx| view.resume(window, cx));
+            // A job of a bulk run (or a cancelled one still stopping) works in
+            // this repository: the view must not start a second git process.
+            let held = self.bulk.holds(&path);
+            view.update(cx, |view, cx| {
+                view.set_bulk_running(held, cx);
+                view.resume(window, cx);
+            });
             self.apply_pending_open(&path, window, cx);
             self.evict(cx);
             let focus = view.read(cx).focus_handle();
@@ -1163,6 +1179,12 @@ impl ProjectSession {
             .filter(|path| !self.repo_is_missing(path, cx))
             .collect();
         if ids.is_empty() {
+            toast::show(
+                ToastKind::Warn,
+                ui::t!("projects.bulk.none_runnable", what = kind.noun()),
+                window,
+                cx,
+            );
             return;
         }
         let generation = self.bulk.begin(kind, ids, git);
@@ -1194,9 +1216,11 @@ impl ProjectSession {
             return;
         };
         let view = self.live(&path).map(|live| live.view.clone());
-        let busy = view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).network_busy(cx));
+        // A cancelled job still stopping counts as busy: its view is locked.
+        let busy = self.bulk.is_draining(&path)
+            || view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).network_busy(cx));
         if let Some(view) = &view {
             view.update(cx, |view, cx| view.set_bulk_running(true, cx));
         }
@@ -1266,9 +1290,25 @@ impl ProjectSession {
         cx: &mut Context<Self>,
     ) {
         let changed = matches!(outcome, RepoOutcome::Ok(_));
+        let reached_network = matches!(outcome, RepoOutcome::Ok(_) | RepoOutcome::UpToDate(_));
         let kind = self.bulk.kind();
         let recorded = outcome.clone();
         let finish = self.bulk.finish_repo(generation, &path, outcome);
+        if matches!(finish, Finish::Drained) {
+            // The cancelled job has really stopped: unlock the repository
+            // and read what it may have moved.
+            if let Some(view) = self.live(&path).map(|live| live.view.clone()) {
+                let held = self.bulk.holds(&path);
+                view.update(cx, |view, cx| {
+                    view.set_bulk_running(held, cx);
+                    view.reload_after_network(cx);
+                });
+            }
+            self.refresh_status(vec![path], cx);
+            self.push_chrome(cx);
+            cx.notify();
+            return;
+        }
         if matches!(finish, Finish::Stale) {
             return;
         }
@@ -1282,8 +1322,14 @@ impl ProjectSession {
             _ => {}
         }
         if let Some(view) = self.live(&path).map(|live| live.view.clone()) {
+            // Still locked when a cancelled job of this repository stops later.
+            let draining = self.bulk.is_draining(&path);
+            let fetched = reached_network && matches!(kind, Some(BulkKind::Fetch | BulkKind::Pull));
             view.update(cx, |view, cx| {
-                view.set_bulk_running(false, cx);
+                if fetched {
+                    view.note_fetched();
+                }
+                view.set_bulk_running(draining, cx);
                 if changed {
                     view.reload_after_network(cx);
                 }
@@ -1302,7 +1348,7 @@ impl ProjectSession {
                     .collect();
                 self.show_bulk_result(last.kind, &rows, window, cx);
             }
-            Finish::Stale => {}
+            Finish::Stale | Finish::Drained => {}
         }
     }
 
@@ -1342,16 +1388,8 @@ impl ProjectSession {
         let Some(cancelled) = self.bulk.cancel() else {
             return;
         };
-        for path in &cancelled.running {
-            if let Some(view) = self.live(path).map(|live| live.view.clone()) {
-                // A job that was cut short may have moved refs.
-                view.update(cx, |view, cx| {
-                    view.set_bulk_running(false, cx);
-                    view.reload_after_network(cx);
-                });
-            }
-        }
-        self.refresh_status(cancelled.running.clone(), cx);
+        // The repositories stay locked (and unread) until their git process
+        // has stopped: `bulk_repo_done` unlocks them on the late answer.
         toast::show(
             ToastKind::Info,
             ui::t!("projects.bulk.cancelled", what = cancelled.kind.noun()),
@@ -1657,8 +1695,8 @@ impl ProjectSession {
         if generation != self.rescan_generation {
             return;
         }
-        let repos = match scanned {
-            Scanned::Repos(repos) => repos,
+        let (repos, truncated) = match scanned {
+            Scanned::Repos { repos, truncated } => (repos, truncated),
             Scanned::Missing => {
                 if manual {
                     toast::show(
@@ -1683,7 +1721,13 @@ impl ProjectSession {
             } else {
                 ui::i18n::t_count("projects.rescan.found", self.found.len() as u64, &[])
             };
-            toast::show(ToastKind::Info, text, window, cx);
+            let text = rescan_toast_text(&text, truncated);
+            let kind = if truncated {
+                ToastKind::Warn
+            } else {
+                ToastKind::Info
+            };
+            toast::show(kind, text, window, cx);
         }
         self.push_chrome(cx);
         cx.notify();
@@ -1827,6 +1871,16 @@ impl ProjectSession {
         let Some(relocated) = relocated else {
             return;
         };
+        if relocated == Relocated::Duplicate {
+            // The project has this folder already: the missing row stays.
+            toast::show(
+                ToastKind::Error,
+                ui::t!("projects.add.error_duplicate", name = repo_name(&root)),
+                window,
+                cx,
+            );
+            return;
+        }
         if relocated == Relocated::Unchanged {
             // The same folder: nothing in the record changes, so look at it again.
             self.probes.remove(&old);
@@ -2476,6 +2530,25 @@ mod tests {
             .workspace
             .read_with(&win.cx, |w, _| w.welcome_for_test().is_some()));
         assert_eq!(win.last_project(), None);
+    }
+
+    #[gpui::test]
+    fn opening_a_repository_in_a_new_window_keeps_the_last_project(cx: &mut TestAppContext) {
+        let (a, b) = (repo("newwin-a"), repo("newwin-b"));
+        let mut win = open(&[&a, &b], cx);
+        assert_eq!(win.last_project(), Some(win.id.clone()));
+        let path = b.path().to_path_buf();
+        win.cx.update(|window, cx| {
+            win.workspace.update(cx, |workspace, cx| {
+                workspace.open_repository_window(path, window, cx)
+            })
+        });
+        win.cx.run_until_parked();
+        assert_eq!(
+            win.last_project(),
+            Some(win.id.clone()),
+            "the project is still the one to reopen"
+        );
     }
 
     #[gpui::test]
@@ -3195,11 +3268,15 @@ mod tests {
         let view = bulk_view(&mut win);
         assert!(view.active.is_none());
         assert!(view.cells.is_empty(), "no repository keeps a running state");
-        assert!(!shown.read_with(&win.cx, |view, cx| view.network_busy(cx)));
+        assert!(
+            shown.read_with(&win.cx, |view, cx| view.network_busy(cx)),
+            "the repository stays locked until its git process has stopped"
+        );
         assert!(toast_texts(&mut win).contains(&"Pull cancelled".to_owned()));
 
-        // What the cancelled jobs report afterwards is ignored.
+        // What the cancelled jobs report afterwards is ignored, and unlocks.
         settle(&mut win);
+        assert!(!shown.read_with(&win.cx, |view, cx| view.network_busy(cx)));
         assert!(bulk_view(&mut win).cells.is_empty());
         let texts = toast_texts(&mut win);
         assert_eq!(
@@ -3267,6 +3344,82 @@ mod tests {
         assert!(!view.cells.contains_key(a.path()), "A took no part");
         let shown = win.active().expect("A is shown");
         assert!(!shown.read_with(&win.cx, |view, cx| view.network_busy(cx)));
+    }
+
+    /// Shows `path` without waiting for anything (a probe would let the run end).
+    fn activate_now(win: &mut Window, path: &Path) {
+        let path = path.to_path_buf();
+        let session = win.session.clone();
+        win.cx.update(|window, cx| {
+            session.update(cx, |session, cx| session.activate(path, window, cx))
+        });
+    }
+
+    #[gpui::test]
+    fn a_view_built_during_a_bulk_run_is_marked_busy(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, _rb)) = (tracked("late-a"), tracked("late-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        start_bulk_run(&mut win, BulkKind::Pull, None);
+        assert!(win.view(b.path()).is_none(), "B has no view yet");
+        activate_now(&mut win, b.path());
+        let view = win.view(b.path()).expect("B's view was built");
+        assert!(
+            view.read_with(&win.cx, |view, cx| view.network_busy(cx)),
+            "a second git process could start in B"
+        );
+        settle(&mut win);
+        assert!(!view.read_with(&win.cx, |view, cx| view.network_busy(cx)));
+    }
+
+    #[gpui::test]
+    fn fetch_all_counts_as_the_views_last_fetch(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, _rb)) = (tracked("lf-a"), tracked("lf-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        let view = win.active().expect("A is shown");
+        assert!(view
+            .read_with(&win.cx, |v, _| v.last_fetch_for_test())
+            .is_none());
+        start_bulk_run(&mut win, BulkKind::Fetch, None);
+        settle(&mut win);
+        assert!(
+            view.read_with(&win.cx, |v, _| v.last_fetch_for_test())
+                .is_some(),
+            "a switch back would fetch again"
+        );
+    }
+
+    #[gpui::test]
+    fn a_new_run_skips_a_repository_whose_cancelled_job_still_stops(cx: &mut TestAppContext) {
+        let ((a, _ra), (b, _rb)) = (tracked("drain-a"), tracked("drain-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        start_bulk_run(&mut win, BulkKind::Pull, None);
+        let weak = win.session.downgrade();
+        win.cx
+            .update(|window, cx| ProjectSession::request_cancel_bulk(&weak, window, cx));
+        start_bulk_run(&mut win, BulkKind::Fetch, None);
+        settle(&mut win);
+        let last = win
+            .session
+            .read_with(&win.cx, |s, _| s.last_bulk_for_test())
+            .expect("the second run ended");
+        assert_eq!(last.kind, BulkKind::Fetch);
+        assert!(
+            last.results
+                .iter()
+                .all(|(_, outcome)| matches!(outcome, RepoOutcome::Skipped(_))),
+            "{:?}",
+            last.results
+        );
+        // Once the cancelled jobs ended, the views are free again.
+        let shown = win.active().expect("A is shown");
+        assert!(!shown.read_with(&win.cx, |view, cx| view.network_busy(cx)));
+        let draining = win
+            .session
+            .read_with(&win.cx, |s, _| s.bulk.is_draining(a.path()));
+        assert!(!draining);
     }
 
     #[gpui::test]
@@ -3611,6 +3764,93 @@ mod tests {
         assert!(toast_texts(&mut win)
             .iter()
             .any(|text| text.starts_with(&format!("Located {}: ", repo_name(&root)))));
+    }
+
+    #[test]
+    fn the_rescan_toast_carries_the_truncated_note() {
+        assert_eq!(
+            rescan_toast_text("No new repositories", false),
+            "No new repositories"
+        );
+        let text = rescan_toast_text("No new repositories", true);
+        assert!(text.starts_with("No new repositories "), "{text}");
+        assert!(text.contains("the scan stopped early"), "{text}");
+    }
+
+    #[gpui::test]
+    fn a_truncated_manual_rescan_says_so_in_its_toast(cx: &mut TestAppContext) {
+        let (a, b) = (repo("trunc-a"), repo("trunc-b"));
+        let mut win = open(&[&a, &b], cx);
+        win.session.update_in(&mut win.cx, |s, window, cx| {
+            let generation = s.rescan_generation;
+            s.finish_rescan(
+                generation,
+                Scanned::Repos {
+                    repos: Vec::new(),
+                    truncated: true,
+                },
+                true,
+                window,
+                cx,
+            )
+        });
+        let texts = toast_texts(&mut win);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with("No new repositories ")
+                    && text.contains("the scan stopped early")),
+            "{texts:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn locating_onto_a_folder_of_the_project_is_a_duplicate_error(cx: &mut TestAppContext) {
+        let b = repo("locdup-b");
+        let missing =
+            std::env::temp_dir().join(format!("gitwarp-locdup-gone-{}", std::process::id()));
+        let mut win = open_paths(&[missing.clone(), b.path().to_path_buf()], cx);
+        let root = b.path().to_path_buf();
+        let picked = root.clone();
+        let old = missing.clone();
+        win.session.update_in(&mut win.cx, |s, window, cx| {
+            s.finish_locate(
+                old,
+                picked.clone(),
+                LocateOutcome::Repository(picked),
+                window,
+                cx,
+            )
+        });
+        settle(&mut win);
+        assert_eq!(stored_paths(&mut win), vec![missing, root.clone()]);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.shows_missing_for_test()));
+        let texts = toast_texts(&mut win);
+        assert!(
+            texts.contains(&format!("{} is already in this project.", repo_name(&root))),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text.starts_with("Located")));
+    }
+
+    #[gpui::test]
+    fn a_run_with_no_runnable_repository_says_why(cx: &mut TestAppContext) {
+        let gone = |tag: &str| {
+            std::env::temp_dir().join(format!("gitwarp-allgone-{tag}-{}", std::process::id()))
+        };
+        let mut win = open_paths(&[gone("a"), gone("b")], cx);
+        start_bulk_run(&mut win, BulkKind::Fetch, None);
+        settle(&mut win);
+        let texts = toast_texts(&mut win);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("cannot start: all folders are missing")),
+            "{texts:?}"
+        );
+        assert!(!bulk_view(&mut win).busy());
     }
 
     #[gpui::test]

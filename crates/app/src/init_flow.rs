@@ -8,6 +8,7 @@
 
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -335,6 +336,8 @@ pub(crate) struct InitFlow {
     result: Option<ProbeResult>,
     /// Whether a plain folder is also scanned for repositories (the Open dialog).
     scan_repos: bool,
+    /// Stops the folder scan of the probe before the latest one.
+    scan_cancel: Option<Arc<AtomicBool>>,
     /// The repositories inside the probed folder when it is plain; set with `result`.
     contains: Option<RepoScan>,
     initial_commit: bool,
@@ -346,6 +349,13 @@ pub(crate) struct InitFlow {
     on_open: Option<OpenCallback>,
 }
 
+impl Drop for InitFlow {
+    /// A closed dialog stops the scan still walking for it.
+    fn drop(&mut self) {
+        self.cancel_scan();
+    }
+}
+
 impl InitFlow {
     pub fn new(git: Result<Arc<Git>, Arc<Error>>) -> Self {
         Self {
@@ -354,6 +364,7 @@ impl InitFlow {
             probing: false,
             result: None,
             scan_repos: false,
+            scan_cancel: None,
             contains: None,
             // Both dialogs start with the initial commit on.
             initial_commit: true,
@@ -421,16 +432,28 @@ impl InitFlow {
     /// An empty field has no status: drop any result and any probe in flight.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.cancel_scan();
         self.probing = false;
         self.result = None;
         self.contains = None;
         cx.notify();
     }
 
+    /// Tells the folder scan of the previous probe to stop walking.
+    fn cancel_scan(&mut self) {
+        if let Some(flag) = self.scan_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Starts a probe for `path`, after the debounce or at once.
     pub fn probe(&mut self, path: std::path::PathBuf, debounced: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
+        // The scan of an older probe walks no further: its answer is dropped.
+        self.cancel_scan();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Some(cancel.clone());
         self.probing = true;
         // A new folder is a new attempt: an error about the previous one is
         // stale now.
@@ -458,7 +481,7 @@ impl InitFlow {
                         // The same task, so the scan is debounced and cancelled
                         // with the probe.
                         let contains = match &result {
-                            Ok(FolderProbe::Plain) if scan => scan_repos(&path),
+                            Ok(FolderProbe::Plain) if scan => scan_repos(&path, Some(cancel)),
                             _ => None,
                         };
                         (result, contains)
@@ -614,6 +637,15 @@ mod tests {
             branch: Some("main".to_owned()),
             commits: 21,
         })
+    }
+
+    #[test]
+    fn dropping_the_flow_cancels_the_running_scan() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut flow = InitFlow::new(Ok(crate::test_support::git()));
+        flow.scan_cancel = Some(flag.clone());
+        drop(flow);
+        assert!(flag.load(Ordering::Relaxed));
     }
 
     #[test]

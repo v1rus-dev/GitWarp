@@ -8,6 +8,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::location::{git_dir_of, is_linked_worktree};
 
@@ -20,6 +22,9 @@ pub struct ScanOptions {
     pub skip: Vec<String>,
     /// At most this many folders are examined; the result is then `truncated`.
     pub max_dirs: usize,
+    /// Set from another thread to stop the walk: it returns what it has found
+    /// so far, `truncated`. `None` never cancels.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ScanOptions {
@@ -28,6 +33,7 @@ impl Default for ScanOptions {
             max_depth: 3,
             skip: ["node_modules", "target", ".git"].map(String::from).into(),
             max_dirs: 20_000,
+            cancel: None,
         }
     }
 }
@@ -94,7 +100,11 @@ fn walk(
         .collect();
     children.sort();
     for child in children {
-        if *visited >= options.max_dirs {
+        let cancelled = options
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if cancelled || *visited >= options.max_dirs {
             result.truncated = true;
             return;
         }

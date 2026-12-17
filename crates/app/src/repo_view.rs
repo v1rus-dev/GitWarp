@@ -732,6 +732,17 @@ struct NetworkRun<'a> {
 /// The first background fetch waits a little (for the history to load), so a
 /// repository opened after a while away shows remote changes soon.
 const BACKGROUND_FETCH_FIRST: Duration = Duration::from_secs(3);
+/// How long a view that is shown again waits for its first background fetch:
+/// the time left of the interval since its last fetch, but never less than
+/// [`BACKGROUND_FETCH_FIRST`]. A view that never fetched waits just that.
+fn first_fetch_delay(last: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    match last {
+        Some(last) => interval
+            .saturating_sub(now.saturating_duration_since(last))
+            .max(BACKGROUND_FETCH_FIRST),
+        None => BACKGROUND_FETCH_FIRST,
+    }
+}
 /// Window activation fetches at most this often.
 const ACTIVATION_FETCH_MIN: Duration = Duration::from_secs(60);
 /// How often the UI drains the watcher's channel. Well under the 1 s Changes throttle, and the
@@ -1777,6 +1788,17 @@ impl RepositoryView {
         self.operation_running(cx)
     }
 
+    /// A bulk Fetch or Pull just reached the remotes: the background fetch
+    /// counts it as its own last fetch.
+    pub(crate) fn note_fetched(&mut self) {
+        self.last_fetch = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_fetch_for_test(&self) -> Option<Instant> {
+        self.last_fetch
+    }
+
     /// Marks the repository as being worked on by the project's bulk run (or
     /// not any more, when the held watcher flush is retried).
     pub(crate) fn set_bulk_running(&mut self, running: bool, cx: &mut Context<Self>) {
@@ -1786,6 +1808,10 @@ impl RepositoryView {
         self.bulk_running = running;
         if !running {
             self.retry_watch_flush(cx);
+            // A resume during the job asked for a check nothing else will run.
+            if self.active && std::mem::take(&mut self.check_wanted) {
+                self.check_external_changes(cx);
+            }
         }
         cx.notify();
     }
@@ -3727,13 +3753,18 @@ impl RepositoryView {
 
     /// Starts the repeating, quiet fetch of every remote.
     fn start_background_fetch(&mut self, cx: &mut Context<Self>) {
+        let first_delay = first_fetch_delay(
+            self.last_fetch,
+            Instant::now(),
+            background_fetch_interval(cx),
+        );
         self.background_fetch_task = Some(cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
                 // The interval is read each round, so a change in Settings
                 // applies without reopening the repository.
                 let delay = if first {
-                    BACKGROUND_FETCH_FIRST
+                    first_delay
                 } else {
                     match this.update(cx, |_, cx| background_fetch_interval(cx)) {
                         Ok(interval) => interval,
@@ -11021,6 +11052,32 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_view_waits_out_the_fetch_interval() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(600);
+        assert_eq!(
+            first_fetch_delay(None, now, interval),
+            BACKGROUND_FETCH_FIRST,
+            "never fetched: the short first delay"
+        );
+        assert_eq!(
+            first_fetch_delay(Some(now - Duration::from_secs(60)), now, interval),
+            Duration::from_secs(540),
+            "fetched a minute ago: the rest of the interval"
+        );
+        assert_eq!(
+            first_fetch_delay(Some(now - Duration::from_secs(601)), now, interval),
+            BACKGROUND_FETCH_FIRST,
+            "already due: the short first delay"
+        );
+        assert_eq!(
+            first_fetch_delay(Some(now - Duration::from_secs(599)), now, interval),
+            BACKGROUND_FETCH_FIRST,
+            "due within the short delay"
+        );
+    }
+
+    #[test]
     fn throttle_helper_limits_to_once_per_interval() {
         let now = Instant::now();
         let min = Duration::from_secs(2);
@@ -11093,6 +11150,32 @@ mod tests {
             history.read_with(&cx, |h, _| h.commit_count()),
             2,
             "the commit made outside the app did not appear after activation"
+        );
+    }
+
+    /// A view resumed while a bulk job runs in it checks for outside changes
+    /// when the job ends, not never.
+    #[gpui::test]
+    fn a_view_resumed_during_a_bulk_job_checks_when_it_ends(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("resume-bulk-check");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let history = view.read_with(&cx, |view, _| view.history());
+        assert_eq!(history.read_with(&cx, |h, _| h.commit_count()), 1);
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.park(window, cx)));
+        run_git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+        view.update(&mut cx, |view, cx| view.set_bulk_running(true, cx));
+        cx.update(|window, cx| view.update(cx, |view, cx| view.resume(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(history.read_with(&cx, |h, _| h.commit_count()), 1);
+
+        view.update(&mut cx, |view, cx| view.set_bulk_running(false, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            history.read_with(&cx, |h, _| h.commit_count()),
+            2,
+            "the commit made while parked never appeared"
         );
     }
 

@@ -62,9 +62,9 @@ const LEFT_W: f32 = 300.;
 const ACTION_H: f32 = 36.;
 /// One recent repository row.
 const ROW_H: f32 = 44.;
-/// The branch column.
 /// The least height of the recent list: four rows and the border.
 const RECENT_MIN_H: f32 = ROW_H * 4. + 2.;
+/// The branch column.
 const BRANCH_W: f32 = 150.;
 /// The relative-time column.
 const TIME_W: f32 = 110.;

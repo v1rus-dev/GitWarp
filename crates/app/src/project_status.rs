@@ -85,22 +85,28 @@ pub(crate) struct Aggregate {
     pub to_pull: usize,
     /// Commits to push, summed over the repositories.
     pub to_push: usize,
+    /// Repositories that could not be read (folder missing, not a repository).
+    pub unreadable: usize,
 }
 
 impl Aggregate {
     pub(crate) fn is_clean(&self) -> bool {
-        self.with_changes == 0 && self.to_pull == 0 && self.to_push == 0
+        self.with_changes == 0 && self.to_pull == 0 && self.to_push == 0 && self.unreadable == 0
     }
 }
 
-/// Counts what `statuses` hold; a repository that could not be read adds nothing.
+/// Counts what `statuses` hold; a repository that could not be read adds to
+/// `unreadable` only, so a project is never called clean on a partial read.
 pub(crate) fn aggregate<'a>(statuses: impl IntoIterator<Item = &'a RepoStatus>) -> Aggregate {
     let mut total = Aggregate::default();
     for status in statuses {
-        if let RepoStatus::Ok(info) = status {
-            total.with_changes += usize::from(!info.changes.is_empty());
-            total.to_pull += info.behind;
-            total.to_push += info.ahead;
+        match status {
+            RepoStatus::Ok(info) => {
+                total.with_changes += usize::from(!info.changes.is_empty());
+                total.to_pull += info.behind;
+                total.to_push += info.ahead;
+            }
+            RepoStatus::Missing | RepoStatus::NotARepository => total.unreadable += 1,
         }
     }
     total
@@ -447,10 +453,21 @@ mod tests {
             Aggregate {
                 with_changes: 2,
                 to_pull: 5,
-                to_push: 1
+                to_push: 1,
+                unreadable: 2
             }
         );
         assert!(!total.is_clean());
+    }
+
+    #[test]
+    fn a_project_with_unreadable_repositories_is_not_clean() {
+        let partial = aggregate(&[with_info(0, 0, 0), RepoStatus::Missing]);
+        assert!(!partial.is_clean(), "one folder is missing");
+        assert_eq!(partial.unreadable, 1);
+        let none_read = aggregate(&[RepoStatus::Missing, RepoStatus::NotARepository]);
+        assert!(!none_read.is_clean());
+        assert_eq!(none_read.unreadable, 2);
     }
 
     #[test]

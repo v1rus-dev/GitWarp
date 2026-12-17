@@ -24,8 +24,12 @@ use crate::workspace::repo_name;
 pub(crate) enum Scanned {
     /// The folder is gone.
     Missing,
-    /// The repositories below it (none when the folder is itself one).
-    Repos(Vec<FoundRepo>),
+    /// The repositories below it (none when the folder is itself one);
+    /// `truncated` when the scan stopped early and may have missed some.
+    Repos {
+        repos: Vec<FoundRepo>,
+        truncated: bool,
+    },
 }
 
 /// Scans `folder` for repositories; runs off the UI thread.
@@ -34,7 +38,11 @@ pub(crate) fn scan(folder: &Path) -> Scanned {
         return Scanned::Missing;
     }
     let root = canonical_root(folder);
-    Scanned::Repos(git_core::find_repositories(&root, &ScanOptions::default()).repos)
+    let found = git_core::find_repositories(&root, &ScanOptions::default());
+    Scanned::Repos {
+        repos: found.repos,
+        truncated: found.truncated,
+    }
 }
 
 /// Adds the ticked repositories to the project.

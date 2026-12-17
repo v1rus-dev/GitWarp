@@ -84,3 +84,25 @@ fn last_fetch_time_follows_fetch_head() {
     assert!(repo.last_fetch_time().is_some());
     assert_eq!(repo.last_fetch_time(), linked.last_fetch_time());
 }
+
+#[test]
+fn a_cancelled_scan_stops_and_reports_truncated() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["a", "b", "c"] {
+        fs::create_dir_all(root.join(name).join(".git")).unwrap();
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let options = ScanOptions {
+        cancel: Some(flag.clone()),
+        ..ScanOptions::default()
+    };
+    assert_eq!(find_repositories(&root, &options).repos.len(), 3);
+
+    flag.store(true, Ordering::Relaxed);
+    let stopped = find_repositories(&root, &options);
+    assert!(stopped.repos.is_empty(), "the walk did not start");
+    assert!(stopped.truncated, "a cancelled scan is incomplete");
+}

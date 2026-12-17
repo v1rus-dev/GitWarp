@@ -186,7 +186,7 @@ impl Job {
 /// The refspec that pushes local `branch` to `upstream_branch`. A bare name
 /// means src = dst for git, so a branch tracking a differently named remote
 /// branch needs the explicit `src:dst` form or it would push the wrong ref.
-fn branch_refspec(branch: &str, upstream_branch: &str) -> String {
+pub(crate) fn branch_refspec(branch: &str, upstream_branch: &str) -> String {
     if branch == upstream_branch {
         upstream_branch.to_owned()
     } else {

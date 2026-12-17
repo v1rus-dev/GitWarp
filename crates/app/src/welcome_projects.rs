@@ -4,6 +4,7 @@
 //! [`ProjectsState`] is a field of the welcome view; it re-reads the projects
 //! from the settings global and owns the dialogs opened from the section.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,8 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    div, px, transparent_black, App, AppContext, ClickEvent, Context, ElementId, Entity,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    canvas, div, px, transparent_black, App, AppContext, Bounds, ClickEvent, Context, ElementId,
+    Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Subscription, WeakEntity, Window,
 };
@@ -233,6 +234,7 @@ impl ProjectsState {
         &self,
         id: &str,
         position: Point<Pixels>,
+        from_keyboard: bool,
         window: &mut Window,
         cx: &mut Context<WelcomeView>,
     ) {
@@ -269,7 +271,11 @@ impl ProjectsState {
                     })),
             ),
         ];
-        menu::open_context_menu(position, entries, window, cx);
+        if from_keyboard {
+            menu::open_context_menu_from_keyboard(position, entries, window, cx);
+        } else {
+            menu::open_context_menu(position, entries, window, cx);
+        }
     }
 
     /// Forgets dialogs whose layer was closed with Esc or the scrim.
@@ -425,10 +431,16 @@ fn project_row(
     });
 
     let (open_id, key_id, menu_id) = (id.clone(), id.clone(), id.clone());
-    let (open_view, key_view, menu_view) = (view.clone(), view.clone(), view);
+    let (remove_id, menu_key_id) = (id.clone(), id.clone());
+    let (open_view, key_view, menu_view) = (view.clone(), view.clone(), view.clone());
+    let (remove_view, menu_key_view) = (view.clone(), view);
+    // Where the row was painted: the keyboard menu opens under it.
+    let painted = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let paint_slot = painted.clone();
     let mut row = div()
         .id(ElementId::named_usize("project-row", index))
         .debug_selector(move || format!("project-row-{index}"))
+        .relative()
         .w_full()
         .h(px(ROW_H))
         .flex_none()
@@ -451,7 +463,7 @@ fn project_row(
                 let (id, position) = (menu_id.clone(), event.position);
                 menu_view
                     .update(cx, |view, cx| {
-                        view.projects.open_menu(&id, position, window, cx)
+                        view.projects.open_menu(&id, position, false, window, cx)
                     })
                     .ok();
             },
@@ -465,6 +477,25 @@ fn project_row(
                 key_view
                     .update(cx, |view, cx| view.projects.open(&id, window, cx))
                     .ok();
+            })
+            // Del and Shift+F10 / Menu act on this project, not on the Recent
+            // list behind it: handling them here stops them going on.
+            .on_action(move |_: &crate::welcome::RemoveSelected, window, cx| {
+                let id = remove_id.clone();
+                remove_view
+                    .update(cx, |view, cx| view.projects.confirm_remove(&id, window, cx))
+                    .ok();
+            })
+            .on_action(move |_: &crate::welcome::OpenRowMenu, window, cx| {
+                let id = menu_key_id.clone();
+                let bounds = painted.get();
+                // Past the icon, level with the name.
+                let position = gpui::point(bounds.left() + px(48.), bounds.bottom());
+                menu_key_view
+                    .update(cx, |view, cx| {
+                        view.projects.open_menu(&id, position, true, window, cx)
+                    })
+                    .ok();
             });
     }
     if let Some(tip) = tip {
@@ -475,6 +506,14 @@ fn project_row(
     }
 
     row.child(
+        canvas(
+            |bounds, _, _| bounds,
+            move |_, bounds, _, _| paint_slot.set(bounds),
+        )
+        .absolute()
+        .inset_0(),
+    )
+    .child(
         div()
             .w(px(24.))
             .flex_none()
@@ -532,17 +571,16 @@ fn project_row(
 }
 
 /// What the aggregate column says about a project, once every repository of it
-/// was read; `None` while some answer is missing or none could be read.
+/// was answered (read, missing or not a repository); `None` while some answer
+/// is still to come. Repositories that could not be read are counted in
+/// [`Aggregate::unreadable`], so the cell is never blank for them.
 fn project_aggregate(project: &ProjectRecord, status: &ProjectStatus) -> Option<Aggregate> {
     let statuses: Vec<&crate::project_status::RepoStatus> = project
         .repos
         .iter()
         .map(|repo| status.status(&repo.path))
         .collect::<Option<_>>()?;
-    statuses
-        .iter()
-        .any(|status| matches!(status, crate::project_status::RepoStatus::Ok(_)))
-        .then(|| aggregate(statuses))
+    (!statuses.is_empty()).then(|| aggregate(statuses))
 }
 
 /// The parts of the aggregate line: "3 with changes", "↓5 to pull", "↑1 to push",
@@ -572,6 +610,17 @@ pub(crate) fn aggregate_parts(
             ui::t!("projects.welcome.agg.push_tip"),
         ));
     }
+    if aggregate.unreadable > 0 {
+        parts.push((
+            AggregatePart::Missing,
+            ui::i18n::t_count(
+                "projects.welcome.agg.missing",
+                aggregate.unreadable as u64,
+                &[],
+            ),
+            ui::t!("projects.hint.missing"),
+        ));
+    }
     parts
 }
 
@@ -580,6 +629,8 @@ pub(crate) enum AggregatePart {
     Changes,
     Pull,
     Push,
+    /// Folders that could not be read.
+    Missing,
 }
 
 /// The aggregate column of a project row.
@@ -625,6 +676,15 @@ fn aggregate_cell(
                 .text_color(colors.warning)
                 .child(
                     Icon::new(IconName::Edit)
+                        .size(px(12.))
+                        .color(colors.warning),
+                )
+                .child(text),
+            // A glyph and words: the warning does not rest on the colour.
+            AggregatePart::Missing => chip
+                .text_color(colors.warning)
+                .child(
+                    Icon::new(IconName::Warn)
                         .size(px(12.))
                         .color(colors.warning),
                 )
@@ -1011,6 +1071,89 @@ mod tests {
         assert!(cx.debug_bounds("project-row-1").is_none());
     }
 
+    /// The welcome window with two Recent entries (the first is the cursor row)
+    /// and the project `p1`; the project's row has the keyboard.
+    fn open_with_recent_and_a_focused_project(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::VisualTestContext, Entity<Workspace>) {
+        cx.update(|cx| {
+            cx.set_global(crate::AppSettings {
+                path: None,
+                settings: crate::settings::Settings {
+                    projects: vec![record("p1", "only", 100)],
+                    recent: ["a", "b"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| crate::settings::RecentRepo {
+                            path: PathBuf::from(format!("/nonexistent-recent/{name}")),
+                            last_opened: 50 - i as u64,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                save_in_flight: false,
+                dirty: false,
+            });
+        });
+        let (mut cx, workspace) =
+            crate::test_support::open_workspace(crate::test_support::git(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = welcome_view(window, cx);
+            let focus = view.read(cx).projects.focus[0].clone();
+            window.focus(&focus, cx);
+        });
+        (cx, workspace)
+    }
+
+    fn recent_len(cx: &mut gpui::VisualTestContext) -> usize {
+        cx.update(|_, cx| cx.global::<crate::AppSettings>().settings.recent.len())
+    }
+
+    #[gpui::test]
+    fn del_on_a_focused_project_row_removes_the_project_not_a_recent_entry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut cx, _workspace) = open_with_recent_and_a_focused_project(cx);
+        assert_eq!(recent_len(&mut cx), 2);
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::welcome::RemoveSelected), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(recent_len(&mut cx), 2, "Recent lost its selected entry");
+        assert_eq!(
+            stored(&mut cx).len(),
+            1,
+            "removal waits for the confirmation"
+        );
+        cx.update(crate::confirm_dialog::confirm_last_for_test);
+        cx.run_until_parked();
+        assert!(stored(&mut cx).is_empty(), "the project was removed");
+        assert_eq!(recent_len(&mut cx), 2);
+    }
+
+    #[gpui::test]
+    fn the_menu_key_on_a_project_row_opens_the_projects_menu(cx: &mut gpui::TestAppContext) {
+        let (mut cx, workspace) = open_with_recent_and_a_focused_project(cx);
+        cx.update(|window, cx| window.dispatch_action(Box::new(crate::welcome::OpenRowMenu), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, cx| overlay::layer_count(window, cx)),
+            1,
+            "one menu opened"
+        );
+        // The project menu's first item is Open: Enter opens the project. The
+        // Recent row's menu would have opened (or tried to open) a repository.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.run_until_parked();
+        assert!(
+            workspace.read_with(&cx, |w, _| w.welcome_for_test().is_none()),
+            "the project did not open"
+        );
+        assert!(workspace.read_with(&cx, |w, _| w.repository_for_test().is_none()));
+    }
+
     #[gpui::test]
     fn rename_keeps_the_id_and_refuses_a_taken_name(cx: &mut gpui::TestAppContext) {
         let mut cx = open_welcome(
@@ -1092,7 +1235,8 @@ mod tests {
             Aggregate {
                 with_changes: 1,
                 to_pull: 0,
-                to_push: 0
+                to_push: 0,
+                unreadable: 0
             }
         );
         let texts: Vec<String> = aggregate_parts(&aggregate)
@@ -1115,17 +1259,24 @@ mod tests {
             texts(Aggregate {
                 with_changes: 3,
                 to_pull: 5,
-                to_push: 1
+                to_push: 1,
+                unreadable: 2
             }),
-            ["3 with changes", "↓5 to pull", "↑1 to push"]
+            [
+                "3 with changes",
+                "↓5 to pull",
+                "↑1 to push",
+                "2 folders missing"
+            ]
         );
         assert_eq!(
             texts(Aggregate {
                 with_changes: 0,
                 to_pull: 0,
-                to_push: 2
+                to_push: 2,
+                unreadable: 1
             }),
-            ["↑2 to push"]
+            ["↑2 to push", "1 folder missing"]
         );
         assert!(texts(Aggregate::default()).is_empty());
     }

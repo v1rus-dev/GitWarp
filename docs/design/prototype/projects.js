@@ -533,19 +533,22 @@
         <button class="act" data-w="open" data-tip="Open an existing repository">${ic('folder', 16)}Open repository…<span class="kbd">Ctrl+O</span></button>
         <button class="act" data-w="clone" data-tip="Clone a repository from a URL">${ic('clone', 16)}Clone repository…<span class="kbd">Ctrl+Shift+O</span></button>
         <button class="act" data-w="init" data-tip="Create a new repository">${ic('init', 16)}Init new repository…<span class="kbd">Ctrl+N</span></button>
+        <button class="act" data-w="newproj" data-tip="Create a project from a folder or from repositories anywhere">${ic('box', 16)}New project…</button>
         <span class="od-fill"></span><button class="act" data-w="settings" data-tip="Open Settings">${ic('gear', 16)}Settings<span class="kbd">Ctrl+,</span></button></aside>
       <main><section class="wact-sec" id="wact" aria-label="Your activity"></section>
-        <div class="od-row"><h2 class="od-fill">Projects</h2><button class="btn btn-sm" data-w="newproj" data-tip="Create a project from a folder or from repositories anywhere">${ic('plus', 14)}New project…</button></div>
-        <div class="pw-list" id="pw-proj" role="listbox" aria-label="Projects"></div>
+        <div id="pw-sec" style="display:contents"><div class="od-row"><h2 class="od-fill">Projects</h2><button class="btn btn-sm" data-w="newproj" data-tip="Create a project from a folder or from repositories anywhere">${ic('plus', 14)}New project…</button></div>
+        <div class="pw-list" id="pw-proj" role="listbox" aria-label="Projects"></div></div>
         <div class="od-row" style="margin-top:4px"><h2 class="od-fill">Recent repositories</h2><label class="input-wrap" style="width:240px">${ic('search', 14)}<input class="input" id="pw-flt" placeholder="Filter recent…" aria-label="Filter recent repositories"></label></div>
         <div class="pw-list recent" id="pw-rec" role="listbox" tabindex="0" aria-label="Recent repositories"></div>
-        <div class="muted" style="font-size:12px">Projects open at the repository you used last. Recent keeps single repositories. <span class="kbd">Enter</span> open · <span class="kbd">Del</span> remove from list</div></main></div>
+        <div class="muted" style="font-size:12px"><span id="pw-note">Projects open at the repository you used last. Recent keeps single repositories. </span><span class="kbd">Enter</span> open · <span class="kbd">Del</span> remove from list</div></main></div>
       <footer class="statusbar"><span class="sb-btn">GitWarp v0.2.1</span><span class="od-fill"></span><span class="sb-btn">${ic('git', 12)} git 2.47.1 · bundled</span></footer></div>`);
     host.appendChild(win); sh = null;
     const list = win.querySelector('#pw-proj');
     const aggHTML = (p) => { const [chg, pull, push] = p.agg; const bits = []; if (chg) bits.push(`<span class="st-chg">${ic('edit', 12)}${chg} with changes</span>`); if (pull) bits.push(`<span class="st-ab">↓${pull} to pull</span>`); if (push) bits.push(`<span class="st-ab">↑${push} to push</span>`); return bits.length ? bits.join('') : `<span class="cnt">${ic('check', 12)}All clean</span>`; };
     const draw = () => {
-      list.innerHTML = PROJECTS.length ? PROJECTS.map((p) => `<div class="pw-row proj" role="option" tabindex="0" data-p="${esc(p.name)}" data-tip="Open ${esc(p.name)} at ${esc(p.last)}">${ic('box', 16)}<div style="min-width:0"><div class="n">${esc(p.name)}</div><div class="p od-truncate mono">${esc(p.where)}</div></div><span class="cnt">${p.repos} repositories</span><span class="agg">${aggHTML(p)}</span><span class="when">${esc(p.when)}</span></div>`).join('') : `<div class="empty" style="min-height:0;padding:20px">${ic('box', 22)}<b>No projects yet</b><span>Group several repositories into one window with New project…</span></div>`;
+      // No projects: no Projects section and no note about them; New project… stays in the left column.
+      win.querySelector('#pw-sec').hidden = !PROJECTS.length; win.querySelector('#pw-sec').style.display = PROJECTS.length ? 'contents' : 'none'; win.querySelector('#pw-note').hidden = !PROJECTS.length;
+      list.innerHTML = PROJECTS.length ? PROJECTS.map((p) => `<div class="pw-row proj" role="option" tabindex="0" data-p="${esc(p.name)}" data-tip="Open ${esc(p.name)} at ${esc(p.last)}">${ic('box', 16)}<div style="min-width:0"><div class="n">${esc(p.name)}</div><div class="p od-truncate mono">${esc(p.where)}</div></div><span class="cnt">${p.repos} repositories</span><span class="agg">${aggHTML(p)}</span><span class="when">${esc(p.when)}</span></div>`).join('') : '';
     };
     draw();
     const rec = win.querySelector('#pw-rec'), flt = win.querySelector('#pw-flt');

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use git_core::network::{CancelToken, FetchOptions, NetworkContext, NetworkOutcome};
+use git_core::network::{CancelToken, FetchOptions, NetworkContext, NetworkOutcome, PushOptions};
 use git_core::{Error, Git, Head, Ref, RefKind, Repo};
 use gpui::{
     percentage, svg, Animation, AnimationExt, App, ElementId, Hsla, IntoElement, Pixels,
@@ -555,16 +555,18 @@ pub(crate) struct LastRun {
     pub results: Vec<(PathBuf, RepoOutcome)>,
 }
 
-/// A run that was cancelled: the repositories whose job was running.
+/// A run that was cancelled; the repositories whose job was running are
+/// draining (see [`ProjectBulk::is_draining`]).
 pub(crate) struct Cancelled {
     pub kind: BulkKind,
-    pub running: Vec<PathBuf>,
 }
 
 /// What recording a repository's outcome did to the run.
 pub(crate) enum Finish {
     /// The answer belongs to a cancelled run: ignored.
     Stale,
+    /// The answer of a job that was cancelled and has now really stopped.
+    Drained,
     /// More repositories are left.
     More,
     Done(LastRun),
@@ -577,6 +579,9 @@ pub(crate) struct ProjectBulk {
     last: Option<LastRun>,
     cells: HashMap<PathBuf, CellState>,
     generation: u64,
+    /// Repositories whose job was cancelled but whose git process has not
+    /// stopped yet: they stay locked until the late answer arrives.
+    draining: HashSet<PathBuf>,
 }
 
 impl Drop for ProjectBulk {
@@ -591,6 +596,16 @@ impl Drop for ProjectBulk {
 impl ProjectBulk {
     pub(crate) fn is_busy(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// A cancelled job of `path` has not stopped yet.
+    pub(crate) fn is_draining(&self, path: &Path) -> bool {
+        self.draining.contains(path)
+    }
+
+    /// A job of the run (or a cancelled one still stopping) works in `path`.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        self.draining.contains(path) || self.run.as_ref().is_some_and(|r| r.running.contains(path))
     }
 
     /// Starts a run over `ids` (the repositories' old states are forgotten).
@@ -647,6 +662,12 @@ impl ProjectBulk {
         outcome: RepoOutcome,
     ) -> Finish {
         let Some(run) = self.run.as_mut().filter(|run| run.generation == generation) else {
+            // A cancelled job ended (its answer carries the old generation, so
+            // it is never taken for the newer run's): the repository drains no
+            // more. A newer run holding it is told apart by `holds`.
+            if self.draining.remove(path) {
+                return Finish::Drained;
+            }
             return Finish::Stale;
         };
         if !run.running.remove(path) {
@@ -688,11 +709,9 @@ impl ProjectBulk {
         run.cancel.cancel();
         for path in &run.running {
             self.cells.remove(path);
+            self.draining.insert(path.clone());
         }
-        Some(Cancelled {
-            kind: run.kind,
-            running: run.running.into_iter().collect(),
-        })
+        Some(Cancelled { kind: run.kind })
     }
 
     pub(crate) fn last_run(&self) -> Option<&LastRun> {
@@ -914,13 +933,24 @@ pub(crate) fn run_blocking(input: JobInput) -> RepoOutcome {
         Ok(repo) => repo,
         Err(error) => return classify(kind, &Err(error), None),
     };
+    // Bulk Push never creates an upstream: the branch and its upstream are read
+    // once, right here, and exactly that pair is pushed (so a branch that moved
+    // on since the facts were read cannot get an upstream either).
+    let mut push = None;
     if kind == BulkKind::Push {
-        // Bulk Push never creates an upstream: look once more right before.
-        let tracked = network_ops::current_branch(&repo)
-            .and_then(|branch| network_ops::upstream(&repo, &branch));
+        let tracked = network_ops::current_branch(&repo).and_then(|branch| {
+            let upstream = network_ops::upstream(&repo, &branch)?;
+            Ok((branch, upstream))
+        });
         match tracked {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+            Ok((branch, Some((remote, upstream_branch)))) => {
+                push = Some(PushOptions {
+                    remote: Some(remote),
+                    refspec: Some(network_ops::branch_refspec(&branch, &upstream_branch)),
+                    set_upstream: false,
+                });
+            }
+            Ok((_, None)) => {
                 return RepoOutcome::Skipped(ui::t!("projects.bulk.skip.no_upstream").to_string())
             }
             Err(error) => return classify(kind, &Err(error), None),
@@ -929,9 +959,14 @@ pub(crate) fn run_blocking(input: JobInput) -> RepoOutcome {
     let before = (kind == BulkKind::Pull)
         .then(|| head_target(&repo))
         .flatten();
-    let result = kind
-        .job()
-        .run(&repo, &context, &asker, &cancel, |_progress| {});
+    let result = match &push {
+        Some(options) => {
+            network_ops::push(&repo, options, &context, &asker, &cancel, |_progress| {})
+        }
+        None => kind
+            .job()
+            .run(&repo, &context, &asker, &cancel, |_progress| {}),
+    };
     let commits = match kind {
         BulkKind::Fetch => None,
         BulkKind::Pull => result
@@ -1381,6 +1416,53 @@ mod tests {
     }
 
     #[test]
+    fn a_late_answer_before_the_newer_runs_skip_leaves_nothing_draining() {
+        let mut bulk = ProjectBulk::default();
+        let path = PathBuf::from("/r0");
+        let old = bulk.begin(BulkKind::Fetch, vec![path.clone()], test_support::git());
+        assert_eq!(bulk.next_start(), Some(path.clone()));
+        bulk.cancel().expect("a run was going");
+        let new = bulk.begin(BulkKind::Pull, vec![path.clone()], test_support::git());
+        assert_eq!(bulk.next_start(), Some(path.clone()));
+        assert!(matches!(
+            bulk.finish_repo(old, &path, RepoOutcome::Ok("late".to_owned())),
+            Finish::Drained
+        ));
+        assert!(!bulk.is_draining(&path));
+        assert!(bulk.holds(&path), "the newer run still has it");
+        let skipped = RepoOutcome::Skipped("busy".to_owned());
+        assert!(matches!(
+            bulk.finish_repo(new, &path, skipped),
+            Finish::Done(_)
+        ));
+        assert!(!bulk.is_draining(&path) && !bulk.holds(&path));
+    }
+
+    #[test]
+    fn a_draining_repository_stays_locked_through_a_newer_run() {
+        let mut bulk = ProjectBulk::default();
+        let ids: Vec<PathBuf> = (0..2).map(|n| PathBuf::from(format!("/r{n}"))).collect();
+        let old = bulk.begin(BulkKind::Fetch, ids.clone(), test_support::git());
+        while bulk.next_start().is_some() {}
+        bulk.cancel().expect("a run was going");
+        let new = bulk.begin(BulkKind::Pull, ids.clone(), test_support::git());
+        assert!(bulk.is_draining(&ids[0]) && bulk.is_draining(&ids[1]));
+        // The newer run skips one of them as busy.
+        assert_eq!(bulk.next_start(), Some(ids[0].clone()));
+        let skipped = RepoOutcome::Skipped("busy".to_owned());
+        assert!(matches!(
+            bulk.finish_repo(new, &ids[0], skipped),
+            Finish::More
+        ));
+        assert!(bulk.is_draining(&ids[0]), "the old git process still runs");
+        assert!(matches!(
+            bulk.finish_repo(old, &ids[0], RepoOutcome::Ok("late".to_owned())),
+            Finish::Drained
+        ));
+        assert!(!bulk.is_draining(&ids[0]));
+    }
+
+    #[test]
     fn cancelling_a_run_forgets_the_running_states() {
         let mut bulk = ProjectBulk::default();
         let ids: Vec<PathBuf> = (0..6).map(|n| PathBuf::from(format!("/r{n}"))).collect();
@@ -1388,7 +1470,12 @@ mod tests {
         while bulk.next_start().is_some() {}
         let _ = bulk.finish_repo(generation, &ids[0], RepoOutcome::Ok("Fetched".to_owned()));
         let cancelled = bulk.cancel().expect("a run was going");
-        assert_eq!(cancelled.running.len(), 3);
+        assert_eq!(cancelled.kind, BulkKind::Fetch);
+        assert_eq!(
+            ids.iter().filter(|id| bulk.is_draining(id)).count(),
+            3,
+            "the running jobs drain"
+        );
         let view = bulk.view();
         assert!(view.active.is_none());
         assert_eq!(
@@ -1396,10 +1483,23 @@ mod tests {
             1,
             "only the finished repository keeps a state"
         );
+        assert!(
+            bulk.holds(&ids[1]),
+            "a cancelled job still holds its repository"
+        );
+        assert!(!bulk.holds(&ids[0]));
         assert!(matches!(
             bulk.finish_repo(generation, &ids[1], RepoOutcome::Ok("late".to_owned())),
-            Finish::Stale
+            Finish::Drained
         ));
+        assert!(!bulk.holds(&ids[1]));
+        assert!(
+            matches!(
+                bulk.finish_repo(generation, &ids[1], RepoOutcome::Ok("late".to_owned())),
+                Finish::Stale
+            ),
+            "an answer counts once"
+        );
     }
 
     /// Reads, preflights and runs one repository like the session does, with
@@ -1510,6 +1610,35 @@ mod tests {
             RepoOutcome::Ok("Pushed 2 commits".to_owned())
         );
         assert_eq!(remote.run_git(&["rev-list", "--count", "main"]).trim(), "3");
+    }
+
+    #[test]
+    fn push_pushes_the_tracked_pair_and_never_sets_an_upstream() {
+        let (a, remote) = tracked("bulk-pair");
+        // A second branch without an upstream: after switching to it the run
+        // must skip it and leave the remote without that branch.
+        a.run_git(&["checkout", "-q", "-b", "side"]);
+        a.commit("s.txt", "side");
+        assert_eq!(
+            process(BulkKind::Push, a.path()),
+            RepoOutcome::Skipped("No upstream branch".to_owned())
+        );
+        assert!(
+            remote
+                .run_git(&["branch", "--list", "side"])
+                .trim()
+                .is_empty(),
+            "no branch was created on the remote"
+        );
+        let branches = a.run_git(&["branch", "-vv"]);
+        let side = branches
+            .lines()
+            .find(|line| line.contains("side"))
+            .expect("the branch is listed");
+        assert!(
+            !side.contains("[origin"),
+            "no upstream was configured: {side}"
+        );
     }
 
     #[test]

@@ -43,6 +43,42 @@ const CHECK_W: f32 = 18.;
 /// The file rows of the changes list are indented under the group header.
 const FILE_INDENT: f32 = 36.;
 
+/// Most changed files one repository's group lists; the rest is "+N more".
+const GROUP_FILES_MAX: usize = 50;
+
+/// How many of `total` changed files a group lists, and how many it leaves out.
+fn group_split(total: usize) -> (usize, usize) {
+    let shown = total.min(GROUP_FILES_MAX);
+    (shown, total - shown)
+}
+
+/// What the local changes section says when no repository has changes.
+#[derive(Debug, PartialEq, Eq)]
+enum CleanNote {
+    /// Some repository is still being read: nothing is said yet.
+    Pending,
+    /// Every repository was read and none has changes.
+    Clean,
+    /// This many folders could not be read: the project is not known clean.
+    Unread(usize),
+}
+
+fn clean_note<'a>(statuses: impl IntoIterator<Item = Option<&'a RepoStatus>>) -> CleanNote {
+    let mut unread = 0;
+    for status in statuses {
+        match status {
+            None => return CleanNote::Pending,
+            Some(RepoStatus::Ok(_)) => {}
+            Some(RepoStatus::Missing | RepoStatus::NotARepository) => unread += 1,
+        }
+    }
+    if unread == 0 {
+        CleanNote::Clean
+    } else {
+        CleanNote::Unread(unread)
+    }
+}
+
 /// Opens a repository at its History.
 pub(crate) type OpenHistoryFn = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 /// Opens a repository at its Changes view with a file selected.
@@ -520,7 +556,8 @@ impl Render for ProjectOverview {
                         ))),
                 );
             if open {
-                for (file_index, entry) in info.changes.iter().enumerate() {
+                let (shown, left_out) = group_split(info.changes.len());
+                for (file_index, entry) in info.changes.iter().take(shown).enumerate() {
                     let (letter, color, letter_tip) = status_letter(entry.status, colors);
                     let (open_file, repo_path, file) = (
                         data.open_file.clone(),
@@ -572,28 +609,73 @@ impl Render for ProjectOverview {
                             .child(div().min_w_0().truncate().child(entry.path.clone())),
                     );
                 }
+                if left_out > 0 {
+                    // The rest is in the repository's Changes view.
+                    let (open_file, repo_path, first_left) = (
+                        data.open_file.clone(),
+                        repo.path.clone(),
+                        info.changes[shown].path.clone(),
+                    );
+                    let index = *index;
+                    group = group.child(
+                        div()
+                            .id(ElementId::named_usize("overview-more", index))
+                            .debug_selector(move || format!("overview-more-{index}"))
+                            .w_full()
+                            .h(row_height)
+                            .flex()
+                            .items_center()
+                            .pl(px(FILE_INDENT))
+                            .pr(px(10.))
+                            .text_size(FS_SM)
+                            .text_color(colors.muted)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(colors.hover))
+                            .on_click(move |_, window, cx| {
+                                open_file(repo_path.clone(), first_left.clone(), window, cx)
+                            })
+                            .child(ui::i18n::t_count(
+                                "projects.overview.more",
+                                left_out as u64,
+                                &[],
+                            )),
+                    );
+                }
             }
             groups = groups.child(group);
         }
-        let all_loaded = data
-            .repos
-            .iter()
-            .all(|repo| status.status(&repo.path).is_some());
+        let note = clean_note(data.repos.iter().map(|repo| status.status(&repo.path)));
         let changes_body = if groups_count > 0 {
             groups.into_any_element()
-        } else if all_loaded {
-            div()
-                .id("overview-clean")
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(FS_SM)
-                .text_color(colors.muted)
-                .child(Icon::new(IconName::Check).size(px(14.)).color(colors.muted))
-                .child(ui::t!("projects.overview.clean"))
-                .into_any_element()
         } else {
-            div().into_any_element()
+            match note {
+                CleanNote::Clean => div()
+                    .id("overview-clean")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(FS_SM)
+                    .text_color(colors.muted)
+                    .child(Icon::new(IconName::Check).size(px(14.)).color(colors.muted))
+                    .child(ui::t!("projects.overview.clean"))
+                    .into_any_element(),
+                // A glyph and words: the warning does not rest on the colour.
+                CleanNote::Unread(n) => div()
+                    .id("overview-unread")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(FS_SM)
+                    .text_color(colors.warning)
+                    .child(
+                        Icon::new(IconName::Warn)
+                            .size(px(14.))
+                            .color(colors.warning),
+                    )
+                    .child(ui::i18n::t_count("projects.overview.unread", n as u64, &[]))
+                    .into_any_element(),
+                CleanNote::Pending => div().into_any_element(),
+            }
         };
         let section = div()
             .flex()
@@ -916,4 +998,54 @@ pub(crate) fn status_text(count: usize, project: &str) -> SharedString {
         count as u64,
         &[("project", &project)],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read() -> RepoStatus {
+        RepoStatus::Ok(RepoInfo {
+            branch: Some("main".into()),
+            detached: false,
+            ahead: 0,
+            behind: 0,
+            has_upstream: true,
+            changes: Vec::new(),
+            last_fetch: None,
+            last_commit: None,
+        })
+    }
+
+    #[test]
+    fn a_group_lists_fifty_files_and_counts_the_rest() {
+        assert_eq!(group_split(0), (0, 0));
+        assert_eq!(group_split(3), (3, 0));
+        assert_eq!(group_split(50), (50, 0));
+        assert_eq!(group_split(51), (50, 1));
+        assert_eq!(group_split(200), (50, 150), "50 rows and one more-row");
+    }
+
+    #[test]
+    fn clean_is_only_said_when_every_repository_was_read() {
+        let ok = read();
+        assert_eq!(clean_note([Some(&ok), Some(&ok)]), CleanNote::Clean);
+        assert_eq!(clean_note([Some(&ok), None]), CleanNote::Pending);
+        assert_eq!(
+            clean_note([Some(&ok), Some(&RepoStatus::Missing)]),
+            CleanNote::Unread(1)
+        );
+        assert_eq!(
+            clean_note([
+                Some(&RepoStatus::Missing),
+                Some(&RepoStatus::NotARepository)
+            ]),
+            CleanNote::Unread(2),
+            "no repository could be read"
+        );
+        assert_eq!(
+            clean_note([None, Some(&RepoStatus::Missing)]),
+            CleanNote::Pending
+        );
+    }
 }

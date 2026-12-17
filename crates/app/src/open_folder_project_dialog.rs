@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use gpui::{
@@ -50,12 +51,17 @@ pub(crate) struct RepoScan {
 
 /// Scans `folder` (runs off the UI thread). `None` when the folder holds no
 /// repository, or is a repository itself.
-pub(crate) fn scan_repos(folder: &Path) -> Option<RepoScan> {
+/// `cancel` set stops the walk early (the result is then `truncated`).
+pub(crate) fn scan_repos(folder: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<RepoScan> {
     if !folder.is_dir() {
         return None;
     }
     let root = canonical_root(folder);
-    let result = git_core::find_repositories(&root, &ScanOptions::default());
+    let options = ScanOptions {
+        cancel,
+        ..ScanOptions::default()
+    };
+    let result = git_core::find_repositories(&root, &options);
     if result.root_is_repo || result.repos.is_empty() {
         return None;
     }
@@ -113,8 +119,15 @@ pub(crate) fn classify_folder(
     let git = git.map_err(|error| message(&error))?;
     let probe = git_core::probe_folder(git, path).map_err(|error| message(&error))?;
     let (root, scan) = match probe {
-        FolderProbe::Repo { root, .. } | FolderProbe::Nested { root } => (Some(root), None),
-        FolderProbe::Plain => (None, scan_repos(path)),
+        FolderProbe::Repo { root, .. } => (Some(root), None),
+        // A folder inside a repository: repositories below it (a folder of
+        // clones kept inside another repo) make it a project; else the outer
+        // repository is what is opened.
+        FolderProbe::Nested { root } => match scan_repos(path, None) {
+            Some(scan) => (None, Some(scan)),
+            None => (Some(root), None),
+        },
+        FolderProbe::Plain => (None, scan_repos(path, None)),
         FolderProbe::Missing => (None, None),
     };
     Ok(route_folder(None, root, scan))
@@ -547,6 +560,22 @@ mod tests {
         assert_eq!(
             classify_folder(Ok(git()), &[], repo.path()),
             Ok(FolderRoute::Repository(canonical_root(repo.path())))
+        );
+        // A folder inside a repository: the repositories below it win, else
+        // the outer repository is opened.
+        let outer = crate::test_support::TempRepo::new("classify-outer");
+        let group = outer.path().join("group");
+        for name in ["api", "web"] {
+            std::fs::create_dir_all(group.join(name).join(".git")).expect("nested repository");
+        }
+        std::fs::create_dir_all(outer.path().join("plain")).expect("plain folder");
+        match classify_folder(Ok(git()), &[], &group) {
+            Ok(FolderRoute::Contains(found)) => assert_eq!(found.repos.len(), 2),
+            other => panic!("expected Contains, got {other:?}"),
+        }
+        assert_eq!(
+            classify_folder(Ok(git()), &[], &outer.path().join("plain")),
+            Ok(FolderRoute::Repository(canonical_root(outer.path())))
         );
         assert_eq!(
             classify_folder(Ok(git()), &[], empty.path()),
