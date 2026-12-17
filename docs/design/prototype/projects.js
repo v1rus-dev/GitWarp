@@ -27,9 +27,11 @@
   const NEWFOUND = [['deploy-scripts', 'tools/deploy-scripts', 'main'], ['spike-gql', 'experiments/spike-gql', 'main']];
 
   /* ---------- state ---------- */
-  const SCENES = [['window', 'Project window'], ['overview', 'Overview'], ['bulk', 'Bulk operation: Pull all'], ['new', 'New project dialog'], ['openfolder', 'Open folder with several repositories'], ['rescan', 'Rescan: new repositories, missing folder'], ['welcome', 'Welcome with projects'], ['add', 'Add repository to project']];
+  const SCENES = [['window', 'Project window'], ['overview', 'Overview'], ['bulk', 'Bulk operation: Pull all'], ['new', 'New project dialog'], ['openfolder', 'Open folder with several repositories'], ['rescan', 'Rescan: new repositories, missing folder'], ['welcome', 'Welcome with projects'], ['add', 'Add repository to project'], ['menus', 'Menu bar: File and Project (Planned)'], ['switch', 'Switch Project picker (Planned)']];
   const SUBS = {
     new: [['found', 'Found 5 repositories'], ['scanning', 'Scanning'], ['none', 'Nothing found'], ['self', 'Folder is a repository'], ['dup', 'Name already exists']],
+    menus: [['file', 'File menu open'], ['project', 'Project menu open'], ['project-none', 'Project menu, no project open']],
+    switch: [['list', 'List'], ['filter', 'Filter "home"'], ['empty', 'No saved projects']],
     add: [['ok', 'Valid folder'], ['notgit', 'Not a git repository'], ['dup', 'Already in this project'], ['linked', 'Linked worktree']]
   };
   let scene = SCENES.some((s) => s[0] === Q.get('scene')) ? Q.get('scene') : 'window';
@@ -65,7 +67,7 @@
   const stage = G.h('<div class="stage"><div class="winwrap"></div></div>');
   document.body.appendChild(stage);
   host = stage.firstChild;
-  document.body.appendChild(G.h(`<p class="cap-line">A project is a named group of repositories that GitWarp stores itself (nothing is written into your repositories). Create one from a folder scan, from repositories anywhere on disk, or both. One window shows one repository at a time; switching in the Project panel (or the tab strip, see Layout) is instant and every repository keeps its own state: selected commit, filters, scroll. Fetch all, Pull all and Push all run per repository in parallel (at most 4 at a time) and report one outcome per repository, with skipped and failed repositories explained. Nothing is ever committed across repositories: the overview lists local changes of all of them, but each commit is made in its own repository. The switcher shortcut is Ctrl+Alt+R (free in Settings → Keybindings).</p>`));
+  document.body.appendChild(G.h(`<p class="cap-line">A project is a named group of repositories that GitWarp stores itself (nothing is written into your repositories). Create one from a folder scan, from repositories anywhere on disk, or both. One window shows one repository at a time; switching in the Project panel (or the tab strip, see Layout) is instant and every repository keeps its own state: selected commit, filters, scroll. Fetch all, Pull all and Push all run per repository in parallel (at most 4 at a time) and report one outcome per repository, with skipped and failed repositories explained. Nothing is ever committed across repositories: the overview lists local changes of all of them, but each commit is made in its own repository. The switcher shortcut is Ctrl+Alt+R (free in Settings → Keybindings). File holds windows and single repositories; the Project menu holds everything about projects; Switch Project (Ctrl+Alt+P) lists saved projects from any window. The Repository menu is unchanged: in a project window its items act on the shown repository.</p>`));
   document.title = 'GitWarp — Projects';
   const selScene = document.getElementById('s-scene'), selLayout = document.getElementById('s-layout'), selSub = document.getElementById('s-sub'), lSub = document.getElementById('l-sub'), bRep = document.getElementById('b-replay');
 
@@ -90,6 +92,7 @@
   function render() {
     stopRun(); if (scene === 'bulk') resetRepos();
     if (scene !== 'bulk' && scene !== 'overview') { REPOS.forEach((r) => { r.st = ''; r.msg = ''; }); }
+    if (closePk) closePk();
     host.innerHTML = ''; host.style.width = host.style.height = '';
     banner = scene === 'rescan';
     REPOS.forEach((r) => { if (r.id === 'docsite') r.missing = scene === 'rescan'; });
@@ -99,6 +102,8 @@
     if (scene === 'new') newDialog(sub);
     else if (scene === 'openfolder') openFolderDialog();
     else if (scene === 'add') addDialog(sub);
+    else if (scene === 'menus') menusScene(sub);
+    else if (scene === 'switch') switchPicker(sub);
     else if (scene === 'bulk') setTimeout(() => { if (win && win.isConnected && scene === 'bulk') runBulk('pull'); }, 350);
   }
 
@@ -134,11 +139,13 @@
       q('.titlebar').after(t); sh.tabs = t;
       win.style.gridTemplateRows = 'var(--bar) 30px minmax(0, 1fr) var(--status)';
     }
+
     win.addEventListener('click', onClick);
     win.addEventListener('dblclick', onDbl);
     win.addEventListener('contextmenu', onCtx);
     win.addEventListener('auxclick', (e) => { const t = e.target.closest('.pj-tab'); if (t && e.button === 1) { e.preventDefault(); hideTab(t.dataset.repo); } });
     win.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const n = e.target.closest('.pj-row,.pj-tab'); if (n) openRepo(n.dataset.repo); } });
+    if (scene === 'menus' || scene === 'switch') addMenuBar();
     drawAll();
   }
 
@@ -227,6 +234,7 @@
       { label: 'Rescan folder', icon: 'sync', onClick: () => { toast('Scanning ' + PROJ.folder + '…', 'info'); setTimeout(() => { banner = true; drawAll(); toast('2 new repositories found', 'info'); }, 800); } },
       { label: 'Rename project…', icon: 'edit', onClick: () => renameDialog() },
       { label: 'Open overview', icon: 'tasklist', onClick: () => { if (!inOverview()) setScene('overview'); } },
+      { label: 'Switch Project…', icon: 'box', key: 'Ctrl Alt P', planned: true, onClick: () => switchPicker('list') },
       { sep: 1 },
       { label: 'Close project', icon: 'x', onClick: () => { toast('Project closed. Back to Welcome.', 'info'); setTimeout(() => setScene('welcome'), 500); } },
       { label: 'Remove project…', icon: 'trash', danger: true, onClick: () => removeProjectDialog(PROJ.name, () => { PROJECTS = PROJECTS.filter((p) => p.name !== PROJ.name); setScene('welcome'); }) });
@@ -294,7 +302,8 @@
   const selIds = () => (ovSel.size && ovSel.size < REPOS.length && inOverview() ? REPOS.filter((r) => ovSel.has(r.id)).map((r) => r.id) : null);
   document.addEventListener('keydown', (e) => {
     if (!win || !win.isConnected || scene === 'welcome') return;
-    if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'r') { e.preventDefault(); const b = win.querySelector('[data-act=repo]'); if (b) switcherMenu(b); }
+    if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'p') { e.preventDefault(); switchPicker('list'); }
+    else if (e.ctrlKey && e.altKey && e.key.toLowerCase() === 'r') { e.preventDefault(); const b = win.querySelector('[data-act=repo]'); if (b) switcherMenu(b); }
     else if (e.ctrlKey && (e.key === 'Tab' || e.key === 'PageDown') && layout === 'tabs' && !inOverview()) {
       const v = shown(); if (!v.length) return; e.preventDefault();
       const i = v.findIndex((r) => r.id === cur); openRepo(v[(i + (e.shiftKey ? v.length - 1 : 1)) % v.length].id);
@@ -522,6 +531,83 @@
       view: () => ({ title: `Remove project`, icon: 'trash', body: `<div>Remove the project <b>${esc(name)}</b> from GitWarp?</div><div class="muted">The repositories on disk are not touched.</div>`, foot: `${D.btn('Cancel')}${D.btn('Remove project', { kind: 'danger', act: 'ok' })}` }),
       actions: { ok: (s, api) => { api.close(); done(); toast(`Removed project ${name}. The repositories on disk are not touched.`, 'info'); return false; } }
     });
+  }
+
+  /* ---------- menu bar and Switch Project picker (Planned) ---------- */
+  const projOpen = () => sub !== 'project-none';
+  function fileMenu() {
+    return [{ label: 'Open Repository…', icon: 'folder', key: 'Ctrl O', onClick: () => D.openIn('open', win) }, { label: 'Clone…', icon: 'clone', key: 'Ctrl Shift O', onClick: () => D.openIn('clone', win) },
+      { label: 'New Repository…', icon: 'init', disabled: true, hint: 'Welcome only' }, { sep: 1 },
+      { label: 'Close Repository', icon: 'x', key: 'Ctrl Shift W', disabled: projOpen() }, { label: 'Close Window', key: 'Ctrl W' }, { sep: 1 },
+      { label: 'Settings…', icon: 'gear', key: 'Ctrl ,' }, { sep: 1 }, { label: 'Exit', key: 'Ctrl Q' }];
+  }
+  function projectMenu() {
+    const off = !projOpen();
+    return [{ label: 'New Project…', icon: 'plus', planned: true, onClick: () => newDialog('found') }, { label: 'Open Project Folder…', icon: 'folder', planned: true, onClick: () => openFolderDialog() },
+      { label: 'Switch Project…', icon: 'box', key: 'Ctrl Alt P', planned: true, onClick: () => switchPicker('list') }, { sep: 1 },
+      { label: 'Overview', icon: 'tasklist', planned: true, disabled: off, onClick: () => setScene('overview') }, { label: 'Fetch All', icon: 'fetch', planned: true, disabled: off }, { label: 'Pull All', icon: 'down', planned: true, disabled: off }, { label: 'Push All', icon: 'up', planned: true, disabled: off }, { sep: 1 },
+      { label: 'Add Repository…', icon: 'plus', planned: true, disabled: off, onClick: () => addDialog('ok') }, { label: 'Rescan Folder', icon: 'sync', planned: true, disabled: off }, { label: 'Rename Project…', icon: 'edit', planned: true, disabled: off, onClick: () => renameDialog() }, { sep: 1 },
+      { label: 'Close Project', icon: 'x', key: 'Ctrl Shift W', planned: true, disabled: off }, { label: 'Remove Project…', icon: 'trash', danger: true, planned: true, disabled: off }];
+  }
+  const BAR = [['file', 'File', fileMenu], ['view', 'View', () => [{ label: 'Toggle Sidebar', key: 'Ctrl B' }, { label: 'History', key: 'Ctrl 1' }, { label: 'Changes', key: 'Ctrl 2' }, { label: 'Worktrees', key: 'Ctrl 3' }]],
+    ['repo', 'Repository', () => [{ label: 'Refresh', key: 'F5' }, { sep: 1 }, { label: 'Fetch', key: 'Ctrl Shift F' }, { label: 'Pull', key: 'Ctrl Shift L' }, { label: 'Push', key: 'Ctrl Shift P' }, { sep: 1 }, { label: 'Stash Changes', key: 'Ctrl Shift S' }, { sep: 1 }, { label: 'Switch Branch…', key: 'Ctrl Shift B' }, { label: 'Switch Worktree…', key: 'Ctrl Alt W' }, { sep: 1 }, { header: 'In a project window these act on the shown repository' }]],
+    ['project', 'Project', projectMenu, true], ['window', 'Window', () => [{ label: 'New Window', key: 'Ctrl Shift N' }, { label: 'Minimise' }, { label: 'Maximise' }]], ['help', 'Help', () => [{ label: 'Keyboard Shortcuts' }, { label: 'About GitWarp' }]]];
+  function addMenuBar() {
+    const bar = G.h(`<div class="pj-menubar" role="menubar" aria-label="Menu bar">${BAR.map(([k, l, , pl]) => `<button class="mb" role="menuitem" aria-haspopup="menu" data-mb="${k}">${l}${pl ? '<span class="planned-tag">Planned</span>' : ''}</button>`).join('')}</div>`);
+    win.prepend(bar);
+    win.style.gridTemplateRows = (layout === 'tabs' && scene === 'window' ? '30px var(--bar) 30px' : '30px var(--bar)') + ' minmax(0, 1fr) var(--status)';
+    const open = (b) => { bar.querySelectorAll('.mb.open').forEach((x) => x.classList.remove('open')); b.classList.add('open'); G.menu(win, null, BAR.find((x) => x[0] === b.dataset.mb)[2](), under(b)); };
+    let was = null;
+    document.addEventListener('mousedown', (e) => { const b = e.target.closest && e.target.closest('.pj-menubar .mb'); was = b && b.classList.contains('open') ? b : null; }, true);
+    bar.addEventListener('click', (e) => { const b = e.target.closest('.mb'); if (!b) return; if (was === b) { win.querySelectorAll('.menu').forEach((m) => m.remove()); b.classList.remove('open'); was = null; } else open(b); });
+    bar.addEventListener('mouseover', (e) => { const b = e.target.closest('.mb'); if (b && !b.classList.contains('open') && win.querySelector('.menu')) open(b); });
+    new MutationObserver(() => { if (!win.querySelector('.menu')) bar.querySelectorAll('.mb.open').forEach((x) => x.classList.remove('open')); }).observe(G.layer(win), { childList: true });
+  }
+  function menusScene(state) {
+    const b = win.querySelector(`.mb[data-mb=${state === 'file' ? 'file' : 'project'}]`);
+    if (b) { b.classList.add('open'); G.menu(win, null, state === 'file' ? fileMenu() : projectMenu(), under(b)); }
+  }
+
+  const SAVED = [
+    { name: 'web-platform', repos: 6, where: '~/work/web-platform', chg: 3, pull: 5, cur: true },
+    { name: 'home-lab', repos: 3, where: '~/lab', gone: 1 },
+    { name: 'client-acme', repos: 4, where: '2 locations', push: 2 }
+  ];
+  let closePk = null;
+  function switchPicker(state) {
+    if (!win || !win.isConnected || scene === 'welcome') return;
+    if (closePk) closePk();
+    win.querySelectorAll('.menu').forEach((m) => m.remove());
+    const all = state === 'empty' ? [] : SAVED;
+    let q = state === 'filter' ? 'home' : '', k = 0;
+    const el = G.h('<div class="pj-pick" role="dialog" aria-label="Switch project"></div>');
+    G.layer(win).appendChild(el);
+    el.style.left = Math.round((win.offsetWidth - 520) / 2) + 'px'; el.style.top = Math.round(win.offsetHeight * 0.15) + 'px';
+    const vis = () => { const f = q.trim().toLowerCase(); return all.filter((p) => !f || (p.name + ' ' + p.where).toLowerCase().includes(f)); };
+    const right = (p) => (p.gone ? `<span class="st-gone" aria-label="${p.gone} folder missing">${ic('warn', 12)}${p.gone} folder missing</span>` : [p.chg ? `<span class="st-chg" data-tip="${plural(p.chg, 'repository')} with changes">${ic('edit', 12)}${p.chg}</span>` : '', p.pull || p.push ? `<span class="st-ab">${p.push ? '↑' + p.push : ''}${p.pull ? '↓' + p.pull : ''}</span>` : ''].join(''));
+    const close = () => { el.remove(); document.removeEventListener('mousedown', out, true); document.removeEventListener('keydown', key, true); closePk = null; };
+    const out = (e) => { if (!el.contains(e.target)) close(); };
+    const choose = (p) => { close(); if (p.cur) toast(`${p.name} is already open in this window`, 'info'); else toast(`Opened ${p.name} in this window (not drawn in this prototype)`, 'info'); };
+    const draw = () => {
+      if (!all.length) { el.innerHTML = `<div class="pj-pk-empty">${ic('box', 22)}<b>No projects yet</b><span class="m">A project groups repositories that you work on together.</span><button class="btn btn-primary" data-pk="new">${ic('plus', 14)}New Project…</button></div>`; return; }
+      const v = vis(); k = Math.min(k, Math.max(0, v.length - 1));
+      el.innerHTML = `<div class="pj-pk-top"><label class="input-wrap">${ic('search', 14)}<input class="input" type="text" placeholder="Search projects…" aria-label="Search projects" autocomplete="off" value="${esc(q)}"></label><span class="planned-tag">Planned</span></div>
+        <div class="pj-pk-list" role="listbox" aria-label="Saved projects">${v.length ? v.map((p, i) => `<div class="pj-pk-row${i === k ? ' hi' : ''}" role="option" aria-selected="${i === k}" data-i="${i}"><span class="ck">${p.cur ? ic('check', 14) : ''}</span>${ic('box', 14)}<span class="tx"><b>${esc(p.name)}</b><span class="sub">${plural(p.repos, 'repository')} · ${esc(p.where)}</span></span><span class="rt">${p.cur ? '<em class="cur">current</em>' : ''}${right(p)}</span></div>`).join('') : '<div class="pj-pk-none">No projects match</div>'}</div>
+        <div class="pj-pk-foot"><button class="btn btn-ghost btn-sm" data-pk="new">${ic('plus', 14)}New Project…</button><span class="hints">↑↓ move · Enter open · Esc close</span></div>`;
+      const inp = el.querySelector('input'); inp.focus(); inp.setSelectionRange(q.length, q.length);
+    };
+    const key = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); close(); return; }
+      const v = vis(); if (!all.length) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (v.length) { k = (k + (e.key === 'ArrowDown' ? 1 : v.length - 1)) % v.length; draw(); } }
+      else if (e.key === 'Enter') { e.preventDefault(); if (v[k]) choose(v[k]); }
+    };
+    el.addEventListener('input', (e) => { if (e.target.matches('input')) { q = e.target.value; k = 0; draw(); } });
+    el.addEventListener('click', (e) => { if (e.target.closest('[data-pk=new]')) { close(); newDialog('found'); return; } const r = e.target.closest('.pj-pk-row'); if (r) choose(vis()[+r.dataset.i]); });
+    el.addEventListener('mousemove', (e) => { const r = e.target.closest('.pj-pk-row'); if (r && +r.dataset.i !== k) { k = +r.dataset.i; el.querySelectorAll('.pj-pk-row').forEach((x, i) => { x.classList.toggle('hi', i === k); x.setAttribute('aria-selected', i === k); }); } });
+    document.addEventListener('keydown', key, true);
+    setTimeout(() => { if (el.isConnected) document.addEventListener('mousedown', out, true); }, 0);
+    closePk = close; draw();
   }
 
   /* ---------- welcome with projects ---------- */
