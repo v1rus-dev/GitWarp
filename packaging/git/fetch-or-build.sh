@@ -9,7 +9,7 @@
 # windows:      download and unpack the pinned MinGit (git/cmd/git.exe).
 #
 # Needs: bash, curl, sha256sum (shasum on macOS), tar + xz (linux/macos) or
-# unzip (windows); linux/macos also make, a C compiler and the dev headers for
+# unzip or 7z (windows); linux/macos also make, a C compiler and the dev headers for
 # libcurl, expat, zlib and OpenSSL. Nothing is installed by this script.
 set -euo pipefail
 
@@ -102,7 +102,16 @@ build_unix() {
 build_windows() {
   fetch "$MINGIT_URL" "$MINGIT_SHA256" mingit.zip
   mkdir -p "$dest"
-  unzip -q "$work/dl/mingit.zip" -d "$dest"
+  # The windows-latest image no longer puts unzip on Git Bash's PATH; 7-Zip
+  # is preinstalled there and takes Windows paths.
+  if command -v unzip > /dev/null 2>&1; then
+    unzip -q "$work/dl/mingit.zip" -d "$dest"
+  elif command -v 7z > /dev/null 2>&1; then
+    7z x -y -bd -o"$(cygpath -w "$dest")" "$(cygpath -w "$work/dl/mingit.zip")" > /dev/null
+  else
+    echo "need unzip or 7z to unpack MinGit" >&2
+    exit 1
+  fi
   [ -f "$dest/cmd/git.exe" ] || { echo "MinGit layout unexpected: no cmd/git.exe" >&2; exit 1; }
   # MinGit ships its licences under etc/ and usr/ (LICENSE.txt at the root).
   write_source_offer "${MINGIT_TAG#v}" \
