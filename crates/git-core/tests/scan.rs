@@ -52,7 +52,9 @@ fn linked_worktree_is_excluded_and_names_its_main_repository() {
     let wt = root.join("wt");
     git(
         &main,
-        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+        // Relative to `main`: git on Windows rejects the `\\?\` form that
+        // `canonicalize` gives `wt` there.
+        &["worktree", "add", "-q", "../wt", "-b", "feat"],
     );
 
     let found = find_repositories(&root, &ScanOptions::default());
@@ -72,7 +74,9 @@ fn last_fetch_time_follows_fetch_head() {
     let wt = root.join("wt");
     git(
         &main,
-        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+        // Relative to `main`: git on Windows rejects the `\\?\` form that
+        // `canonicalize` gives `wt` there.
+        &["worktree", "add", "-q", "../wt", "-b", "feat"],
     );
 
     let repo = open(&main);
