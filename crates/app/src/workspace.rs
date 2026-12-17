@@ -32,6 +32,8 @@ use crate::host_key_dialog::HostKeyDialog;
 use crate::network_service::NetworkService;
 use crate::open_dialog::OpenRepoDialog;
 use crate::palette::OpenPalette;
+use crate::project_bulk::BulkKind;
+use crate::project_panel::ProjectAction;
 use crate::project_session::ProjectSession;
 use crate::repo_view::{
     FocusSearch, OpenBranchSwitcher, OpenRepoSwitcher, OpenWorktreeSwitcher, PullBranch,
@@ -46,7 +48,17 @@ actions!(
         OpenRepositoryDialog,
         OpenCloneDialog,
         NewProject,
-        OpenProject,
+        OpenProjectFolder,
+        SwitchProject,
+        OpenProjectOverview,
+        FetchAllRepos,
+        PullAllRepos,
+        PushAllRepos,
+        AddRepositoryToProject,
+        RescanProjectFolder,
+        RenameProject,
+        CloseProject,
+        RemoveProject,
         OpenSettings,
         ShowAbout,
         ShowKeyboardShortcuts,
@@ -98,6 +110,8 @@ pub struct Workspace {
     /// The New project dialog opened from a project window's dropdown; on the
     /// welcome screen the welcome view owns it.
     project_dialog: Option<Entity<crate::new_project_dialog::NewProjectDialog>>,
+    /// The Switch Project picker, while one is open.
+    project_picker: Option<Entity<crate::project_picker::ProjectPicker>>,
     /// The "This folder contains N git repositories" dialog.
     open_folder_dialog: Option<Entity<crate::open_folder_project_dialog::OpenFolderProjectDialog>>,
     /// The Open-from-folder dialog was opened in a project window: what it
@@ -168,6 +182,7 @@ impl Workspace {
             dialog: None,
             clone_dialog: None,
             project_dialog: None,
+            project_picker: None,
             open_folder_dialog: None,
             leave_project_on_open: false,
             credential: None,
@@ -282,7 +297,7 @@ impl Workspace {
         ));
     }
 
-    /// The File menu's "New project…": the welcome screen owns its dialog
+    /// The Project menu's "New Project…": the welcome screen owns its dialog
     /// state, every other window uses the workspace's.
     pub fn new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Content::Welcome(view) = &self.content {
@@ -292,7 +307,7 @@ impl Workspace {
         self.open_new_project_dialog(window, cx);
     }
 
-    /// "Open project…": asks for a folder and routes it (see
+    /// "Open Project Folder…": asks for a folder and routes it (see
     /// [`crate::open_folder_project_dialog::route_folder`]). An explicit way
     /// out of a project: a repository replaces it.
     pub fn open_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -752,13 +767,80 @@ impl Workspace {
         }
     }
 
-    /// Runs `f` on the open repository, if there is one.
-    /// Whether a repository (not the welcome screen) is shown; the menu bar
-    /// greys out File > Close Repository otherwise.
-    pub(crate) fn shows_repository(&self) -> bool {
-        matches!(self.content, Content::Repository(_) | Content::Project(_))
+    /// The picker's test handle, while one is open.
+    #[cfg(test)]
+    pub(crate) fn project_picker_for_test(
+        &self,
+    ) -> Option<Entity<crate::project_picker::ProjectPicker>> {
+        self.project_picker.clone()
     }
 
+    /// Whether a single repository is shown (not the welcome screen, not a
+    /// project); the menu bar greys out File > Close Repository otherwise.
+    pub(crate) fn shows_repository(&self) -> bool {
+        matches!(self.content, Content::Repository(_))
+    }
+
+    /// Whether a project is shown; the menu bar greys out the project-only
+    /// items of the Project menu otherwise.
+    pub(crate) fn shows_project(&self) -> bool {
+        matches!(self.content, Content::Project(_))
+    }
+
+    /// What the Project menu greys its items by (all off outside a project).
+    pub(crate) fn project_menu_state(&self, cx: &App) -> crate::project_session::ProjectMenuState {
+        match &self.content {
+            Content::Project(session) => session.read(cx).menu_state(),
+            _ => Default::default(),
+        }
+    }
+
+    /// The id of the project this window shows.
+    fn current_project_id(&self, cx: &App) -> Option<String> {
+        match &self.content {
+            Content::Project(session) => Some(session.read(cx).project_id().to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Opens the Switch Project picker (Ctrl Alt P); an open one is left alone.
+    pub fn open_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.project_picker {
+            if !picker.read(cx).layer_gone(window, cx) {
+                return;
+            }
+        }
+        let current = self.current_project_id(cx);
+        let git = self.git.as_ref().ok().cloned();
+        self.project_picker = Some(crate::project_picker::open(
+            cx.weak_entity(),
+            current,
+            git,
+            window,
+            cx,
+        ));
+    }
+
+    /// Runs a project action of the Project menu on the open project's session.
+    fn project_action(
+        &self,
+        action: crate::project_panel::ProjectAction,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Content::Project(session) = &self.content {
+            ProjectSession::request_action(&session.downgrade(), action, window, cx);
+        }
+    }
+
+    /// Runs Fetch / Pull / Push over every repository of the open project.
+    fn project_bulk(&self, kind: crate::project_bulk::BulkKind, window: &mut Window, cx: &mut App) {
+        if let Content::Project(session) = &self.content {
+            ProjectSession::request_bulk(&session.downgrade(), kind, None, window, cx);
+        }
+    }
+
+    /// Runs `f` on the open repository, if there is one.
     fn with_repository<R>(
         &self,
         cx: &mut App,
@@ -1143,8 +1225,40 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewProject, window, cx| {
                 this.new_project_dialog(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+            .on_action(cx.listener(|this, _: &OpenProjectFolder, window, cx| {
                 this.open_project_folder(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchProject, window, cx| {
+                this.open_project_picker(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenProjectOverview, window, cx| {
+                if let Content::Project(session) = &this.content {
+                    ProjectSession::request_overview(&session.downgrade(), true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FetchAllRepos, window, cx| {
+                this.project_bulk(BulkKind::Fetch, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PullAllRepos, window, cx| {
+                this.project_bulk(BulkKind::Pull, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PushAllRepos, window, cx| {
+                this.project_bulk(BulkKind::Push, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddRepositoryToProject, window, cx| {
+                this.project_action(ProjectAction::AddRepo, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RescanProjectFolder, window, cx| {
+                this.project_action(ProjectAction::Rescan, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameProject, window, cx| {
+                this.project_action(ProjectAction::Rename, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
+                this.project_action(ProjectAction::Close, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RemoveProject, window, cx| {
+                this.project_action(ProjectAction::RemoveProject, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 // The palette searches the open repository; settings cover it.

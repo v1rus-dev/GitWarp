@@ -346,6 +346,7 @@
   "settings.keybindings.action.settings": "Открыть настройки",
   "settings.keybindings.action.sidebar": "Переключить боковую панель",
   "settings.keybindings.action.stage": "Проиндексировать / убрать файл из индекса",
+  "settings.keybindings.action.switch_project": "Переключить проект",
   "settings.keybindings.action.worktree_switcher": "Переключить рабочее дерево",
   "settings.keybindings.cancel": "Отмена",
   "settings.keybindings.change": "Изменить сочетание",

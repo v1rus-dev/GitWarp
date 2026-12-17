@@ -184,6 +184,13 @@ pub(crate) struct ProjectSession {
     _settings: Subscription,
 }
 
+/// See [`ProjectSession::menu_state`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProjectMenuState {
+    pub has_folder: bool,
+    pub bulk_busy: bool,
+}
+
 impl ProjectSession {
     /// Opens the project at the repository it was used at last (else its
     /// first one). The folders are looked at off the UI thread first.
@@ -443,6 +450,20 @@ impl ProjectSession {
                 view.select_changed_path(&file, cx);
             }
         });
+    }
+
+    /// The id of the open project.
+    pub(crate) fn project_id(&self) -> &str {
+        &self.record.id
+    }
+
+    /// What the Project menu greys its items by: whether the project has a
+    /// folder to rescan and whether a bulk run is going.
+    pub(crate) fn menu_state(&self) -> ProjectMenuState {
+        ProjectMenuState {
+            has_folder: self.record.folder.is_some(),
+            bulk_busy: self.bulk.view().busy(),
+        }
     }
 
     /// Asks to show (`true`) or leave (`false`) the Overview. Deferred: the
@@ -1044,7 +1065,7 @@ impl ProjectSession {
 
     /// Asks to run `kind` over `ids` (`None`: every repository whose folder
     /// exists). Deferred: the Overview asks from inside its own update.
-    fn request_bulk(
+    pub(crate) fn request_bulk(
         session: &WeakEntity<Self>,
         kind: BulkKind,
         ids: Option<Vec<PathBuf>>,
@@ -1459,7 +1480,7 @@ impl ProjectSession {
         cx: &mut Context<Self>,
     ) {
         let chrome = self.chrome(cx);
-        let entries = project_panel::project_entries(&chrome, top);
+        let entries = project_panel::project_entries(&chrome, top, cx);
         menu::open_dropdown(anchor, entries, window, cx);
     }
 
@@ -1558,7 +1579,7 @@ impl ProjectSession {
 
     /// Runs a project action (deferred: the menus and the banner call it from
     /// inside handlers of the shown view).
-    fn request_action(
+    pub(crate) fn request_action(
         session: &WeakEntity<Self>,
         action: ProjectAction,
         window: &mut Window,
@@ -3245,6 +3266,45 @@ mod tests {
             .read_with(&win.cx, |s, _| s.bulk_view_for_test())
     }
 
+    fn dispatch(win: &mut Window, action: impl gpui::Action) {
+        win.cx
+            .update(|window, cx| window.dispatch_action(Box::new(action), cx));
+        settle(win);
+    }
+
+    #[gpui::test]
+    fn the_project_menu_actions_reach_the_session(cx: &mut TestAppContext) {
+        use crate::workspace::{
+            AddRepositoryToProject, CloseProject, FetchAllRepos, OpenProjectOverview,
+        };
+        let ((a, _ra), (b, _rb)) = (tracked("menu-act-a"), tracked("menu-act-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+
+        dispatch(&mut win, OpenProjectOverview);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.overview_active_for_test()));
+
+        dispatch(&mut win, AddRepositoryToProject);
+        assert!(win
+            .session
+            .read_with(&win.cx, |s, _| s.add_dialog_for_test().is_some()));
+
+        dispatch(&mut win, FetchAllRepos);
+        let last = win
+            .session
+            .read_with(&win.cx, |s, _| s.last_bulk_for_test())
+            .expect("Fetch All ran over the project");
+        assert_eq!(last.kind, BulkKind::Fetch);
+        assert_eq!(last.ids.len(), 2);
+
+        dispatch(&mut win, CloseProject);
+        assert!(win
+            .workspace
+            .read_with(&win.cx, |w, _| w.welcome_for_test().is_some()));
+    }
+
     #[gpui::test]
     fn cancelling_a_run_clears_the_running_states_and_says_so(cx: &mut TestAppContext) {
         let ((a, _ra), (b, _rb)) = (tracked("cancel-a"), tracked("cancel-b"));
@@ -3900,8 +3960,11 @@ mod tests {
         let a = tree.repo("a");
         let mut win = open_in(Some(tree.0.clone()), std::slice::from_ref(&a), cx);
         let labels = |win: &mut Window, top: bool| -> Vec<String> {
-            let chrome = win.session.update_in(&mut win.cx, |s, _, cx| s.chrome(cx));
-            project_panel::project_entries(&chrome, top)
+            let entries = win.session.update_in(&mut win.cx, |s, _, cx| {
+                let chrome = s.chrome(cx);
+                project_panel::project_entries(&chrome, top, cx)
+            });
+            entries
                 .into_iter()
                 .filter_map(|entry| match entry {
                     ui::MenuEntry::Item(item) => Some(item.label.to_string()),
@@ -3917,6 +3980,7 @@ mod tests {
                 "Rescan folder",
                 "Rename project…",
                 "Open overview",
+                "Switch Project…",
                 "Close project",
                 "Remove project…"
             ]

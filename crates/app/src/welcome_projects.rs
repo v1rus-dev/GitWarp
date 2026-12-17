@@ -55,6 +55,15 @@ pub(crate) fn with_projects<R>(cx: &App, f: impl FnOnce(&[ProjectRecord]) -> R) 
     }
 }
 
+/// The saved projects, most recently opened first. Stable: projects never
+/// opened keep their creation order. The Welcome list and the Switch Project
+/// picker share this order.
+pub(crate) fn ordered_projects(cx: &App) -> Vec<ProjectRecord> {
+    let mut projects = with_projects(cx, <[ProjectRecord]>::to_vec);
+    projects.sort_by_key(|project| std::cmp::Reverse(project.last_opened));
+    projects
+}
+
 /// The section's state, kept by the welcome view.
 pub(crate) struct ProjectsState {
     /// The projects as listed: most recently opened first.
@@ -153,9 +162,7 @@ impl ProjectsState {
 
     /// Re-reads the projects from the settings; returns whether the list changed.
     pub(crate) fn sync(&mut self, cx: &mut Context<WelcomeView>) -> bool {
-        let mut projects = with_projects(cx, <[ProjectRecord]>::to_vec);
-        // Stable: projects never opened keep their creation order.
-        projects.sort_by_key(|project| std::cmp::Reverse(project.last_opened));
+        let projects = ordered_projects(cx);
         if projects == self.projects {
             return false;
         }
@@ -574,7 +581,10 @@ fn project_row(
 /// was answered (read, missing or not a repository); `None` while some answer
 /// is still to come. Repositories that could not be read are counted in
 /// [`Aggregate::unreadable`], so the cell is never blank for them.
-fn project_aggregate(project: &ProjectRecord, status: &ProjectStatus) -> Option<Aggregate> {
+pub(crate) fn project_aggregate(
+    project: &ProjectRecord,
+    status: &ProjectStatus,
+) -> Option<Aggregate> {
     let statuses: Vec<&crate::project_status::RepoStatus> = project
         .repos
         .iter()

@@ -157,15 +157,14 @@
 .pj-welcome .wact .heat-wd { color: var(--muted); }
 .pj-welcome .wl main { overflow: hidden; }
 
-/* ---------- in-window menu bar (Planned: Project menu) ---------- */
+/* ---------- in-window menu bar (File and Project menus) ---------- */
 .pj-menubar { display: flex; align-items: center; gap: 2px; height: 30px; padding: 0 6px; background: var(--bg); border-bottom: 1px solid var(--border); user-select: none; min-width: 0; }
 .pj-menubar .mb { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 10px; border-radius: var(--r-sm); font-size: var(--fs-base); color: var(--text); cursor: default; }
 .pj-menubar .mb:hover { background: var(--hover); }
 .pj-menubar .mb.open { background: var(--active); }
 .pj-menubar .mb:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.pj-menubar .planned-tag { margin: 0; }
 
-/* ---------- Switch Project picker (Planned) ---------- */
+/* ---------- Switch Project picker ---------- */
 .pj-pick { position: absolute; width: 520px; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-md); box-shadow: var(--shadow-pop); z-index: 70; overflow: hidden; }
 .pj-pk-top { display: flex; align-items: center; gap: 10px; padding: 10px; border-bottom: 1px solid var(--border); }
 .pj-pk-top .input-wrap { flex: 1; }

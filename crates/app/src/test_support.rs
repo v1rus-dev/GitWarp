@@ -286,6 +286,43 @@ pub(crate) fn seed_project_in(
     })
 }
 
+/// Stores one project per `(name, repos)` in a fresh settings global (no file,
+/// no background fetch, empty Recent) and returns their ids in the same order.
+/// The projects count as opened at 10, 20, … seconds, so the later one is
+/// listed first. Call it before [`open_workspace`].
+pub(crate) fn seed_projects(
+    cx: &mut TestAppContext,
+    projects: &[(&str, Vec<PathBuf>)],
+) -> Vec<String> {
+    cx.update(|cx| {
+        let mut settings = crate::settings::Settings {
+            background_fetch: false,
+            ..crate::settings::Settings::default()
+        };
+        let ids = projects
+            .iter()
+            .enumerate()
+            .map(|(index, (name, repos))| {
+                crate::projects::create_project(
+                    &mut settings.projects,
+                    name,
+                    None,
+                    repos,
+                    (index as u64 + 1) * 10,
+                )
+                .expect("a valid project")
+            })
+            .collect();
+        cx.set_global(crate::AppSettings {
+            path: None,
+            settings,
+            save_in_flight: false,
+            dirty: false,
+        });
+        ids
+    })
+}
+
 /// Opens the project `id` in `workspace` and waits for its first repository.
 pub(crate) fn open_project(
     workspace: &Entity<Workspace>,

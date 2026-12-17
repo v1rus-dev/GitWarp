@@ -1116,9 +1116,9 @@ fn tab(
 
 /// The project menu. With `top` (the tab strip's chip) it starts with Fetch all
 /// and Pull all; both menus go on with Push all, Add repository…, Rescan folder
-/// (only for a project with a folder), Rename project…, Open overview, then
-/// Close project and Remove project….
-pub(crate) fn project_entries(chrome: &ProjectChrome, top: bool) -> Vec<MenuEntry> {
+/// (only for a project with a folder), Rename project…, Open overview,
+/// Switch Project…, then Close project and Remove project….
+pub(crate) fn project_entries(chrome: &ProjectChrome, top: bool, cx: &gpui::App) -> Vec<MenuEntry> {
     let busy = chrome.bulk.busy();
     let mut entries = Vec::new();
     let kinds: &[BulkKind] = if top {
@@ -1166,6 +1166,19 @@ pub(crate) fn project_entries(chrome: &ProjectChrome, top: bool) -> Vec<MenuEntr
             .icon(IconName::Tasklist)
             .action(move |window, cx| set_overview(true, window, cx)),
     ));
+    let mut switch = MenuItem::new(ui::t!("app.menu.switch_project"))
+        .icon(IconName::Box)
+        // The picker belongs to the window: ask it by action, once the menu
+        // has closed and the focus is back in the workspace.
+        .action(|window, cx| {
+            window.defer(cx, |window, cx| {
+                window.dispatch_action(Box::new(crate::workspace::SwitchProject), cx)
+            })
+        });
+    if let Some(cap) = crate::settings_ui::keybindings::key_cap(cx, "switch_project") {
+        switch = switch.shortcut(cap);
+    }
+    entries.push(MenuEntry::Item(switch));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::Item(
         act(

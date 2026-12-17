@@ -10,9 +10,11 @@ use crate::repo_view::{
     Refresh, StashChanges, ToggleDetails, ToggleSidebar,
 };
 use crate::workspace::{
-    CheckForUpdates, CloseRepository, CloseWindow, MinimizeWindow, NewProject, OpenCloneDialog,
-    OpenIssueTracker, OpenProject, OpenReleaseNotes, OpenRepositoryDialog, OpenSettings, ShowAbout,
-    ShowKeyboardShortcuts, ZoomWindow,
+    AddRepositoryToProject, CheckForUpdates, CloseProject, CloseRepository, CloseWindow,
+    FetchAllRepos, MinimizeWindow, NewProject, OpenCloneDialog, OpenIssueTracker,
+    OpenProjectFolder, OpenProjectOverview, OpenReleaseNotes, OpenRepositoryDialog, OpenSettings,
+    PullAllRepos, PushAllRepos, RemoveProject, RenameProject, RescanProjectFolder, ShowAbout,
+    ShowKeyboardShortcuts, SwitchProject, ZoomWindow,
 };
 
 /// One row of a menu.
@@ -51,8 +53,6 @@ pub(crate) fn menus(mac: bool) -> Vec<MenuSpec> {
             ui::t!("app.menu.new_repository"),
             crate::welcome::NewRepository,
         ),
-        item(ui::t!("app.menu.new_project"), NewProject),
-        item(ui::t!("app.menu.open_project"), OpenProject),
         Separator,
         item(ui::t!("app.menu.close_repository"), CloseRepository),
         item(ui::t!("app.menu.close_window"), CloseWindow),
@@ -93,6 +93,26 @@ pub(crate) fn menus(mac: bool) -> Vec<MenuSpec> {
                 Separator,
                 item(ui::t!("app.menu.switch_branch"), OpenBranchSwitcher),
                 item(ui::t!("app.menu.switch_worktree"), OpenWorktreeSwitcher),
+            ],
+        },
+        MenuSpec {
+            name: ui::t!("app.menu.project"),
+            entries: vec![
+                item(ui::t!("app.menu.new_project"), NewProject),
+                item(ui::t!("app.menu.open_project_folder"), OpenProjectFolder),
+                item(ui::t!("app.menu.switch_project"), SwitchProject),
+                Separator,
+                item(ui::t!("app.menu.project_overview"), OpenProjectOverview),
+                item(ui::t!("app.menu.project_fetch_all"), FetchAllRepos),
+                item(ui::t!("app.menu.project_pull_all"), PullAllRepos),
+                item(ui::t!("app.menu.project_push_all"), PushAllRepos),
+                Separator,
+                item(ui::t!("app.menu.add_repository"), AddRepositoryToProject),
+                item(ui::t!("app.menu.rescan_folder"), RescanProjectFolder),
+                item(ui::t!("app.menu.rename_project"), RenameProject),
+                Separator,
+                item(ui::t!("app.menu.close_project"), CloseProject),
+                item(ui::t!("app.menu.remove_project"), RemoveProject),
             ],
         },
         MenuSpec {
@@ -176,16 +196,6 @@ mod tests {
 
     #[test]
     fn help_content_and_order_per_platform() {
-        fn names(spec: &MenuSpec) -> Vec<String> {
-            spec.entries
-                .iter()
-                .map(|e| match e {
-                    Entry::Separator => "-".to_string(),
-                    Entry::Item { action, .. } => action.name().rsplit("::").next().unwrap().into(),
-                    Entry::Submenu(_) => "submenu".to_string(),
-                })
-                .collect()
-        }
         let mac = menus(true);
         let help = mac.last().unwrap();
         assert_eq!(&*help.name, &*ui::t!("app.menu.help"));
@@ -222,8 +232,71 @@ mod tests {
     fn actions_are_wired() {
         let f = file(false);
         assert!(has_action(&f, "OpenCloneDialog"));
-        assert!(has_action(&f, "NewProject"));
-        assert!(has_action(&f, "OpenProject"));
         assert!(has_action(&f, "Quit"));
+    }
+
+    fn names(spec: &MenuSpec) -> Vec<String> {
+        spec.entries
+            .iter()
+            .map(|e| match e {
+                Entry::Separator => "-".to_string(),
+                Entry::Item { action, .. } => action.name().rsplit("::").next().unwrap().into(),
+                Entry::Submenu(_) => "submenu".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn file_menu_has_no_project_actions() {
+        for mac in [true, false] {
+            let f = file(mac);
+            assert!(!has_action(&f, "NewProject"));
+            assert!(!has_action(&f, "OpenProject"));
+            assert!(!has_action(&f, "OpenProjectFolder"));
+            let mut expected = vec![
+                "OpenRepositoryDialog",
+                "OpenCloneDialog",
+                "NewRepository",
+                "-",
+                "CloseRepository",
+                "CloseWindow",
+            ];
+            if !mac {
+                expected.extend(["-", "OpenSettings", "-", "Quit"]);
+            }
+            assert_eq!(names(&f), expected);
+        }
+    }
+
+    #[test]
+    fn project_menu_sits_between_repository_and_window() {
+        for mac in [true, false] {
+            let all = menus(mac);
+            let titles: Vec<&str> = all.iter().map(|m| &*m.name).collect();
+            let at = |title: SharedString| titles.iter().position(|t| **t == *title).unwrap();
+            let project = at(ui::t!("app.menu.project"));
+            assert_eq!(project, at(ui::t!("app.menu.repository")) + 1);
+            assert_eq!(at(ui::t!("app.menu.window")), project + 1);
+            assert_eq!(
+                names(&all[project]),
+                [
+                    "NewProject",
+                    "OpenProjectFolder",
+                    "SwitchProject",
+                    "-",
+                    "OpenProjectOverview",
+                    "FetchAllRepos",
+                    "PullAllRepos",
+                    "PushAllRepos",
+                    "-",
+                    "AddRepositoryToProject",
+                    "RescanProjectFolder",
+                    "RenameProject",
+                    "-",
+                    "CloseProject",
+                    "RemoveProject",
+                ]
+            );
+        }
     }
 }

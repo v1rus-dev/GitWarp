@@ -27,7 +27,7 @@
   const NEWFOUND = [['deploy-scripts', 'tools/deploy-scripts', 'main'], ['spike-gql', 'experiments/spike-gql', 'main']];
 
   /* ---------- state ---------- */
-  const SCENES = [['window', 'Project window'], ['overview', 'Overview'], ['bulk', 'Bulk operation: Pull all'], ['new', 'New project dialog'], ['openfolder', 'Open folder with several repositories'], ['rescan', 'Rescan: new repositories, missing folder'], ['welcome', 'Welcome with projects'], ['add', 'Add repository to project'], ['menus', 'Menu bar: File and Project (Planned)'], ['switch', 'Switch Project picker (Planned)']];
+  const SCENES = [['window', 'Project window'], ['overview', 'Overview'], ['bulk', 'Bulk operation: Pull all'], ['new', 'New project dialog'], ['openfolder', 'Open folder with several repositories'], ['rescan', 'Rescan: new repositories, missing folder'], ['welcome', 'Welcome with projects'], ['add', 'Add repository to project'], ['menus', 'Menu bar: File and Project'], ['switch', 'Switch Project picker']];
   const SUBS = {
     new: [['found', 'Found 5 repositories'], ['scanning', 'Scanning'], ['none', 'Nothing found'], ['self', 'Folder is a repository'], ['dup', 'Name already exists']],
     menus: [['file', 'File menu open'], ['project', 'Project menu open'], ['project-none', 'Project menu, no project open']],
@@ -234,7 +234,7 @@
       { label: 'Rescan folder', icon: 'sync', onClick: () => { toast('Scanning ' + PROJ.folder + '…', 'info'); setTimeout(() => { banner = true; drawAll(); toast('2 new repositories found', 'info'); }, 800); } },
       { label: 'Rename project…', icon: 'edit', onClick: () => renameDialog() },
       { label: 'Open overview', icon: 'tasklist', onClick: () => { if (!inOverview()) setScene('overview'); } },
-      { label: 'Switch Project…', icon: 'box', key: 'Ctrl Alt P', planned: true, onClick: () => switchPicker('list') },
+      { label: 'Switch Project…', icon: 'box', key: 'Ctrl Alt P', onClick: () => switchPicker('list') },
       { sep: 1 },
       { label: 'Close project', icon: 'x', onClick: () => { toast('Project closed. Back to Welcome.', 'info'); setTimeout(() => setScene('welcome'), 500); } },
       { label: 'Remove project…', icon: 'trash', danger: true, onClick: () => removeProjectDialog(PROJ.name, () => { PROJECTS = PROJECTS.filter((p) => p.name !== PROJ.name); setScene('welcome'); }) });
@@ -533,7 +533,7 @@
     });
   }
 
-  /* ---------- menu bar and Switch Project picker (Planned) ---------- */
+  /* ---------- menu bar and Switch Project picker ---------- */
   const projOpen = () => sub !== 'project-none';
   function fileMenu() {
     return [{ label: 'Open Repository…', icon: 'folder', key: 'Ctrl O', onClick: () => D.openIn('open', win) }, { label: 'Clone…', icon: 'clone', key: 'Ctrl Shift O', onClick: () => D.openIn('clone', win) },
@@ -543,17 +543,17 @@
   }
   function projectMenu() {
     const off = !projOpen();
-    return [{ label: 'New Project…', icon: 'plus', planned: true, onClick: () => newDialog('found') }, { label: 'Open Project Folder…', icon: 'folder', planned: true, onClick: () => openFolderDialog() },
-      { label: 'Switch Project…', icon: 'box', key: 'Ctrl Alt P', planned: true, onClick: () => switchPicker('list') }, { sep: 1 },
-      { label: 'Overview', icon: 'tasklist', planned: true, disabled: off, onClick: () => setScene('overview') }, { label: 'Fetch All', icon: 'fetch', planned: true, disabled: off }, { label: 'Pull All', icon: 'down', planned: true, disabled: off }, { label: 'Push All', icon: 'up', planned: true, disabled: off }, { sep: 1 },
-      { label: 'Add Repository…', icon: 'plus', planned: true, disabled: off, onClick: () => addDialog('ok') }, { label: 'Rescan Folder', icon: 'sync', planned: true, disabled: off }, { label: 'Rename Project…', icon: 'edit', planned: true, disabled: off, onClick: () => renameDialog() }, { sep: 1 },
-      { label: 'Close Project', icon: 'x', key: 'Ctrl Shift W', planned: true, disabled: off }, { label: 'Remove Project…', icon: 'trash', danger: true, planned: true, disabled: off }];
+    return [{ label: 'New Project…', icon: 'plus', onClick: () => newDialog('found') }, { label: 'Open Project Folder…', icon: 'folder', onClick: () => openFolderDialog() },
+      { label: 'Switch Project…', icon: 'box', key: 'Ctrl Alt P', onClick: () => switchPicker('list') }, { sep: 1 },
+      { label: 'Overview', icon: 'tasklist', disabled: off, onClick: () => setScene('overview') }, { label: 'Fetch All', icon: 'fetch', disabled: off }, { label: 'Pull All', icon: 'down', disabled: off }, { label: 'Push All', icon: 'up', disabled: off }, { sep: 1 },
+      { label: 'Add Repository…', icon: 'plus', disabled: off, onClick: () => addDialog('ok') }, { label: 'Rescan Folder', icon: 'sync', disabled: off }, { label: 'Rename Project…', icon: 'edit', disabled: off, onClick: () => renameDialog() }, { sep: 1 },
+      { label: 'Close Project', icon: 'x', key: 'Ctrl Shift W', disabled: off }, { label: 'Remove Project…', icon: 'trash', danger: true, disabled: off }];
   }
   const BAR = [['file', 'File', fileMenu], ['view', 'View', () => [{ label: 'Toggle Sidebar', key: 'Ctrl B' }, { label: 'History', key: 'Ctrl 1' }, { label: 'Changes', key: 'Ctrl 2' }, { label: 'Worktrees', key: 'Ctrl 3' }]],
     ['repo', 'Repository', () => [{ label: 'Refresh', key: 'F5' }, { sep: 1 }, { label: 'Fetch', key: 'Ctrl Shift F' }, { label: 'Pull', key: 'Ctrl Shift L' }, { label: 'Push', key: 'Ctrl Shift P' }, { sep: 1 }, { label: 'Stash Changes', key: 'Ctrl Shift S' }, { sep: 1 }, { label: 'Switch Branch…', key: 'Ctrl Shift B' }, { label: 'Switch Worktree…', key: 'Ctrl Alt W' }, { sep: 1 }, { header: 'In a project window these act on the shown repository' }]],
-    ['project', 'Project', projectMenu, true], ['window', 'Window', () => [{ label: 'New Window', key: 'Ctrl Shift N' }, { label: 'Minimise' }, { label: 'Maximise' }]], ['help', 'Help', () => [{ label: 'Keyboard Shortcuts' }, { label: 'About GitWarp' }]]];
+    ['project', 'Project', projectMenu], ['window', 'Window', () => [{ label: 'New Window', key: 'Ctrl Shift N' }, { label: 'Minimise' }, { label: 'Maximise' }]], ['help', 'Help', () => [{ label: 'Keyboard Shortcuts' }, { label: 'About GitWarp' }]]];
   function addMenuBar() {
-    const bar = G.h(`<div class="pj-menubar" role="menubar" aria-label="Menu bar">${BAR.map(([k, l, , pl]) => `<button class="mb" role="menuitem" aria-haspopup="menu" data-mb="${k}">${l}${pl ? '<span class="planned-tag">Planned</span>' : ''}</button>`).join('')}</div>`);
+    const bar = G.h(`<div class="pj-menubar" role="menubar" aria-label="Menu bar">${BAR.map(([k, l]) => `<button class="mb" role="menuitem" aria-haspopup="menu" data-mb="${k}">${l}</button>`).join('')}</div>`);
     win.prepend(bar);
     win.style.gridTemplateRows = (layout === 'tabs' && scene === 'window' ? '30px var(--bar) 30px' : '30px var(--bar)') + ' minmax(0, 1fr) var(--status)';
     const open = (b) => { bar.querySelectorAll('.mb.open').forEach((x) => x.classList.remove('open')); b.classList.add('open'); G.menu(win, null, BAR.find((x) => x[0] === b.dataset.mb)[2](), under(b)); };
@@ -591,7 +591,7 @@
     const draw = () => {
       if (!all.length) { el.innerHTML = `<div class="pj-pk-empty">${ic('box', 22)}<b>No projects yet</b><span class="m">A project groups repositories that you work on together.</span><button class="btn btn-primary" data-pk="new">${ic('plus', 14)}New Project…</button></div>`; return; }
       const v = vis(); k = Math.min(k, Math.max(0, v.length - 1));
-      el.innerHTML = `<div class="pj-pk-top"><label class="input-wrap">${ic('search', 14)}<input class="input" type="text" placeholder="Search projects…" aria-label="Search projects" autocomplete="off" value="${esc(q)}"></label><span class="planned-tag">Planned</span></div>
+      el.innerHTML = `<div class="pj-pk-top"><label class="input-wrap">${ic('search', 14)}<input class="input" type="text" placeholder="Search projects…" aria-label="Search projects" autocomplete="off" value="${esc(q)}"></label></div>
         <div class="pj-pk-list" role="listbox" aria-label="Saved projects">${v.length ? v.map((p, i) => `<div class="pj-pk-row${i === k ? ' hi' : ''}" role="option" aria-selected="${i === k}" data-i="${i}"><span class="ck">${p.cur ? ic('check', 14) : ''}</span>${ic('box', 14)}<span class="tx"><b>${esc(p.name)}</b><span class="sub">${plural(p.repos, 'repository')} · ${esc(p.where)}</span></span><span class="rt">${p.cur ? '<em class="cur">current</em>' : ''}${right(p)}</span></div>`).join('') : '<div class="pj-pk-none">No projects match</div>'}</div>
         <div class="pj-pk-foot"><button class="btn btn-ghost btn-sm" data-pk="new">${ic('plus', 14)}New Project…</button><span class="hints">↑↓ move · Enter open · Esc close</span></div>`;
       const inp = el.querySelector('input'); inp.focus(); inp.setSelectionRange(q.length, q.length);

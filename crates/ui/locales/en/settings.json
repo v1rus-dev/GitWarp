@@ -344,6 +344,7 @@
   "settings.keybindings.action.settings": "Open settings",
   "settings.keybindings.action.sidebar": "Toggle sidebar",
   "settings.keybindings.action.stage": "Stage / unstage file",
+  "settings.keybindings.action.switch_project": "Switch project",
   "settings.keybindings.action.worktree_switcher": "Switch worktree",
   "settings.keybindings.cancel": "Cancel",
   "settings.keybindings.change": "Change shortcut",

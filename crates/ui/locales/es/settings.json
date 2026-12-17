@@ -344,6 +344,7 @@
   "settings.keybindings.action.settings": "Abrir configuración",
   "settings.keybindings.action.sidebar": "Mostrar u ocultar barra lateral",
   "settings.keybindings.action.stage": "Preparar / quitar archivo de preparados",
+  "settings.keybindings.action.switch_project": "Cambiar de proyecto",
   "settings.keybindings.action.worktree_switcher": "Cambiar árbol de trabajo",
   "settings.keybindings.cancel": "Cancelar",
   "settings.keybindings.change": "Cambiar atajo",

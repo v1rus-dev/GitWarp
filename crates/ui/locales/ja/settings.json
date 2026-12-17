@@ -342,6 +342,7 @@
   "settings.keybindings.action.settings": "設定を開く",
   "settings.keybindings.action.sidebar": "サイドバーの表示切り替え",
   "settings.keybindings.action.stage": "ファイルのステージ / ステージ解除",
+  "settings.keybindings.action.switch_project": "プロジェクトを切り替え",
   "settings.keybindings.action.worktree_switcher": "ワークツリーを切り替え",
   "settings.keybindings.cancel": "キャンセル",
   "settings.keybindings.change": "ショートカットを変更",

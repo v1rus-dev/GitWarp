@@ -344,6 +344,7 @@
   "settings.keybindings.action.settings": "Ouvrir les paramètres",
   "settings.keybindings.action.sidebar": "Afficher/masquer le panneau latéral",
   "settings.keybindings.action.stage": "Indexer / désindexer le fichier",
+  "settings.keybindings.action.switch_project": "Changer de projet",
   "settings.keybindings.action.worktree_switcher": "Changer d’arbre de travail",
   "settings.keybindings.cancel": "Annuler",
   "settings.keybindings.change": "Modifier le raccourci",

@@ -43,6 +43,7 @@ mod pr_panel;
 mod project_bulk;
 mod project_overview;
 mod project_panel;
+mod project_picker;
 mod project_session;
 mod project_status;
 mod projects;
@@ -412,6 +413,13 @@ fn main() {
                     repo_view::OpenRepoSwitcher,
                     None,
                 ),
+                // The Switch Project… picker, from any window content.
+                ui::actions::key_binding(
+                    cx,
+                    &keys("switch_project", "ctrl-alt-p"),
+                    workspace::SwitchProject,
+                    None,
+                ),
                 ui::actions::key_binding(cx, "secondary-shift-s", repo_view::StashChanges, None),
                 // Fetch every remote, as the sidebar's menu advertises.
                 ui::actions::key_binding(
@@ -483,6 +491,8 @@ fn main() {
             palette::bind_keys(cx);
             // The worktree switcher's own keys (Alt 1…9) live in its context.
             worktree_switcher::bind_keys(cx);
+            // The Switch Project picker's own keys (Tab) live in its context.
+            project_picker::bind_keys(cx);
             // The history list's extra keys (j/k, PgUp/PgDn, Ctrl+C) live in
             // the list's own context.
             history_view::bind_history_keys(cx, &loaded);
