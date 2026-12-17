@@ -1274,11 +1274,12 @@ pub(crate) fn titlebar_button(
     repo: SharedString,
     repo_name_max: Option<f32>,
     padding: f32,
-    kbd: Option<String>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
     colors: ThemeColors,
 ) -> impl IntoElement {
+    let kbd = crate::settings_ui::keybindings::key_cap(cx, "repo_switcher");
     let label = ui::t!("projects.switcher.tip");
     let mut row = div()
         .id("repo-switcher")
@@ -1327,6 +1328,52 @@ pub(crate) fn titlebar_button(
             .absolute()
             .inset_0(),
         )
+}
+
+/// The Overview row above the panel (a repository view's nav list and the
+/// missing-folder state have it): the row only, each caller pads it.
+pub(crate) fn overview_nav_row(chrome: &ProjectChrome, colors: ThemeColors) -> impl IntoElement {
+    let active = chrome.overview_active;
+    let set_overview = chrome.set_overview.clone();
+    crate::repo_view::view_nav_row(
+        "view-nav-overview",
+        IconName::Tasklist,
+        ui::t!("projects.overview.row"),
+        active,
+        Some(Tooltip::new(ui::t!("projects.overview.row_tip"))),
+        None,
+        colors,
+        move |_, window, cx| set_overview(!active, window, cx),
+    )
+}
+
+/// The status bar's git item: the version label, the tooltip with the source,
+/// and a click that opens Settings at Git.
+pub(crate) fn git_status_item(
+    label: SharedString,
+    tooltip: SharedString,
+    workspace: WeakEntity<Workspace>,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    div()
+        .id("status-git")
+        .h(px(20.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(R_SM)
+        .text_color(colors.muted)
+        .cursor_pointer()
+        .hover(move |this| this.bg(colors.hover))
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.open_settings_at(crate::settings_ui::Page::Git, window, cx)
+            });
+        })
+        .child(Icon::new(IconName::Git).size(px(12.)).color(colors.muted))
+        .child(label)
 }
 
 /// The single repositories of Recent as the dropdown lists them: path and the

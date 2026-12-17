@@ -1340,6 +1340,14 @@ impl RepositoryView {
         self.reloads
     }
 
+    /// The repository and the repositories the view last got from its project.
+    #[cfg(test)]
+    pub(crate) fn project_rows_for_test(&self) -> Option<(PathBuf, usize)> {
+        self.project
+            .as_ref()
+            .map(|chrome| (chrome.current.clone(), chrome.rows.len()))
+    }
+
     /// Whether the project's Overview is what the centre shows.
     fn overview_shown(&self) -> bool {
         self.project
@@ -5444,9 +5452,9 @@ impl RepositoryView {
                 self.repo_name.clone(),
                 layout.repo_name,
                 layout.item_pad,
-                crate::settings_ui::keybindings::key_cap(cx, "repo_switcher"),
                 self.repo_bounds.clone(),
                 repo_click,
+                cx,
                 colors,
             )
             .into_any_element(),
@@ -5720,20 +5728,10 @@ impl RepositoryView {
             }
         };
         let overview_shown = self.overview_shown();
-        let overview_row = self.project.as_ref().map(|chrome| {
-            let set_overview = chrome.set_overview.clone();
-            let active = chrome.overview_active;
-            view_nav_row(
-                "view-nav-overview",
-                IconName::Tasklist,
-                ui::t!("projects.overview.row"),
-                active,
-                Some(Tooltip::new(ui::t!("projects.overview.row_tip"))),
-                None,
-                colors,
-                move |_, window, cx| set_overview(!active, window, cx),
-            )
-        });
+        let overview_row = self
+            .project
+            .as_ref()
+            .map(|chrome| project_panel::overview_nav_row(chrome, colors));
         div()
             .w_full()
             .flex_none()
@@ -7157,30 +7155,12 @@ impl RepositoryView {
             ));
         }
 
-        let workspace = self.workspace.clone();
-        bar = bar.child(
-            div()
-                .id("status-git")
-                .h(px(20.))
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .rounded(R_SM)
-                .text_color(colors.muted)
-                .cursor_pointer()
-                .hover(|this| this.bg(colors.hover))
-                .tooltip(Tooltip::text(self.git_tooltip.clone()))
-                .on_click(
-                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-                        let _ = workspace.update(cx, |workspace, cx| {
-                            workspace.open_settings_at(crate::settings_ui::Page::Git, window, cx)
-                        });
-                    },
-                )
-                .child(Icon::new(IconName::Git).size(px(12.)).color(colors.muted))
-                .child(self.git_label.clone()),
-        );
+        bar = bar.child(project_panel::git_status_item(
+            self.git_label.clone(),
+            self.git_tooltip.clone(),
+            self.workspace.clone(),
+            colors,
+        ));
 
         // The details dock toggle (like Fork's) sits to the right of the git
         // version. The dock belongs to History only, so it shows there; it

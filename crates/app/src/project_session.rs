@@ -23,14 +23,14 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, point, px, size, App, AppContext, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, ParentElement, Point, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, WeakEntity, Window,
+    IntoElement, ParentElement, Point, Render, SharedString, Styled, Subscription, Task,
+    WeakEntity, Window,
 };
 
 use git_core::{Error, FoundRepo, Git, Repo};
-use ui::metrics::{FONT_UI, FS_BASE, FS_SM, R_SM, STATUS};
+use ui::metrics::{FONT_UI, FS_BASE, FS_SM, STATUS};
 use ui::theme::ActiveTheme;
-use ui::{menu, toast, Button, Icon, IconName, ToastKind, Tooltip};
+use ui::{menu, toast, Button, IconName, ToastKind};
 
 use crate::add_repo_dialog::{self, AddFn, AddRepoDialog};
 use crate::format::{display_path, home_dir};
@@ -172,6 +172,13 @@ pub(crate) struct ProjectSession {
     add_dialog: Option<Entity<AddRepoDialog>>,
     found_dialog: Option<Entity<NewFoundDialog>>,
     rename_dialog: Option<Entity<RenameDialog>>,
+    /// A chrome flush is queued for the end of this effect cycle.
+    chrome_dirty: bool,
+    /// The chrome of the last flush, for the missing-folder screen's renders.
+    chrome_cache: Option<ProjectChrome>,
+    /// How many times the shown view was handed the chrome.
+    #[cfg(test)]
+    flushes: usize,
     _status: Subscription,
     _activation: Subscription,
     _settings: Subscription,
@@ -229,6 +236,10 @@ impl ProjectSession {
             add_dialog: None,
             found_dialog: None,
             rename_dialog: None,
+            chrome_dirty: false,
+            chrome_cache: None,
+            #[cfg(test)]
+            flushes: 0,
             _status: status_observer,
             _activation: activation,
             _settings: settings,
@@ -507,7 +518,7 @@ impl ProjectSession {
             // The folder vanished while the view was parked.
             self.views.retain(|live| live.path != path);
             self.active = Active::Missing(path.clone());
-            self.push_chrome(cx);
+            self.flush_chrome(cx);
         } else {
             self.tick += 1;
             let tick = self.tick;
@@ -535,7 +546,8 @@ impl ProjectSession {
                 }
             };
             self.active = Active::Repo(path.clone());
-            self.push_chrome(cx);
+            // The view gets the current chrome before it is shown.
+            self.flush_chrome(cx);
             // A job of a bulk run (or a cancelled one still stopping) works in
             // this repository: the view must not start a second git process.
             let held = self.bulk.holds(&path);
@@ -775,8 +787,23 @@ impl ProjectSession {
         }
     }
 
-    /// Hands every built view the current project snapshot.
+    /// Asks for the project snapshot to reach the shown view: coalesced, so
+    /// any number of requests in one effect cycle build it once.
     fn push_chrome(&mut self, cx: &mut Context<Self>) {
+        if self.chrome_dirty {
+            return;
+        }
+        self.chrome_dirty = true;
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| this.flush_chrome(cx)).ok();
+        });
+    }
+
+    /// Builds the snapshot and hands it to the shown view (a parked view gets
+    /// it when it is shown, in [`Self::activate`]).
+    fn flush_chrome(&mut self, cx: &mut Context<Self>) {
+        self.chrome_dirty = false;
         // The tab of the shown repository scrolls into view once the strip
         // lays out.
         if let Some(path) = self.current_path() {
@@ -793,11 +820,15 @@ impl ProjectSession {
         let data = self.overview_data(cx);
         self.overview
             .update(cx, |overview, cx| overview.set_data(data, cx));
-        let views: Vec<Entity<RepositoryView>> =
-            self.views.iter().map(|live| live.view.clone()).collect();
-        for view in views {
-            let chrome = chrome.clone();
+        self.chrome_cache = Some(chrome.clone());
+        if let Some(view) = self.active_view() {
+            #[cfg(test)]
+            {
+                self.flushes += 1;
+            }
             view.update(cx, |view, cx| view.set_project(Some(chrome), cx));
+        } else {
+            cx.notify();
         }
     }
 
@@ -1912,7 +1943,14 @@ impl ProjectSession {
     ) -> impl IntoElement {
         let colors = cx.theme().colors;
         let client = inline_window_controls(window);
-        let chrome = self.chrome(cx);
+        let chrome = match &self.chrome_cache {
+            Some(chrome) => chrome.clone(),
+            None => {
+                let chrome = self.chrome(cx);
+                self.chrome_cache = Some(chrome.clone());
+                chrome
+            }
+        };
         let name = repo_name(&path);
         let weak = cx.weak_entity();
         let open = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
@@ -1924,9 +1962,9 @@ impl ProjectSession {
             name.clone(),
             Some(200.),
             8.,
-            crate::settings_ui::keybindings::key_cap(cx, "repo_switcher"),
             self.repo_bounds.clone(),
             open,
+            cx,
             colors,
         );
         let settings_workspace = self.workspace.clone();
@@ -1949,7 +1987,6 @@ impl ProjectSession {
                 ),
             );
         let bar = titlebar_end(bar, client);
-        let git_workspace = self.workspace.clone();
         let status = div()
             .h(STATUS)
             .w_full()
@@ -1964,32 +2001,12 @@ impl ProjectSession {
             .text_size(FS_SM)
             .text_color(colors.muted)
             .child(div().flex_1())
-            .child(
-                div()
-                    .id("status-git")
-                    .h(px(20.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded(R_SM)
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(colors.hover))
-                    .tooltip(Tooltip::text(git_tooltip(&self.git)))
-                    .on_click(move |_, window, cx| {
-                        git_workspace
-                            .update(cx, |workspace, cx| {
-                                workspace.open_settings_at(
-                                    crate::settings_ui::Page::Git,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .ok();
-                    })
-                    .child(Icon::new(IconName::Git).size(px(12.)).color(colors.muted))
-                    .child(git_label(&self.git)),
-            );
+            .child(project_panel::git_status_item(
+                git_label(&self.git),
+                git_tooltip(&self.git),
+                self.workspace.clone(),
+                colors,
+            ));
         let remove_weak = cx.weak_entity();
         let on_remove: CallbackFn = Rc::new(move |window, cx| {
             remove_weak
@@ -2015,7 +2032,15 @@ impl ProjectSession {
             .bg(colors.sidebar)
             .border_r_1()
             .border_color(colors.border)
-            .child(self.overview_nav_row(&chrome, colors))
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(6.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .child(project_panel::overview_nav_row(&chrome, colors)),
+            )
             .child(project_panel::panel(
                 &chrome,
                 None,
@@ -2062,33 +2087,6 @@ impl ProjectSession {
             .child(status)
     }
 
-    /// The Overview row above the panel of the missing-folder state, as the
-    /// view nav of a repository view has it.
-    fn overview_nav_row(
-        &self,
-        chrome: &ProjectChrome,
-        colors: ui::theme::ThemeColors,
-    ) -> impl IntoElement {
-        let active = chrome.overview_active;
-        let set_overview = chrome.set_overview.clone();
-        div()
-            .w_full()
-            .flex_none()
-            .px(px(6.))
-            .pt(px(10.))
-            .pb(px(4.))
-            .child(crate::repo_view::view_nav_row(
-                "view-nav-overview",
-                IconName::Tasklist,
-                ui::t!("projects.overview.row"),
-                active,
-                Some(Tooltip::new(ui::t!("projects.overview.row_tip"))),
-                None,
-                colors,
-                move |_, window, cx| set_overview(!active, window, cx),
-            ))
-    }
-
     /// Lets tests pick a small cap.
     #[cfg(test)]
     pub(crate) fn set_max_live_for_test(&mut self, max: usize) {
@@ -2105,6 +2103,12 @@ impl ProjectSession {
     #[cfg(test)]
     pub(crate) fn view_for_test(&self, path: &Path) -> Option<Entity<RepositoryView>> {
         self.live(path).map(|live| live.view.clone())
+    }
+
+    /// How many times the shown view was handed the chrome.
+    #[cfg(test)]
+    pub(crate) fn flushes_for_test(&self) -> usize {
+        self.flushes
     }
 
     /// Whether the Overview takes the centre.
@@ -3947,5 +3951,51 @@ mod tests {
             .update(|window, cx| ProjectSession::request_overview(&weak, true, window, cx));
         settle(&mut win);
         assert!(win.cx.debug_bounds("project-found").is_some());
+    }
+
+    #[gpui::test]
+    fn pushes_of_one_cycle_reach_the_shown_view_once(cx: &mut TestAppContext) {
+        let (a, b) = (repo("co-a"), repo("co-b"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        let before = win.session.read_with(&win.cx, |s, _| s.flushes_for_test());
+        win.session.update_in(&mut win.cx, |session, _, cx| {
+            for _ in 0..5 {
+                session.push_chrome(cx);
+            }
+        });
+        settle(&mut win);
+        let after = win.session.read_with(&win.cx, |s, _| s.flushes_for_test());
+        assert_eq!(after - before, 1, "five requests, one flush");
+    }
+
+    #[gpui::test]
+    fn a_parked_view_gets_the_current_chrome_when_it_is_shown(cx: &mut TestAppContext) {
+        let (a, b, c) = (repo("pk-a"), repo("pk-b"), repo("pk-c"));
+        let mut win = open(&[&a, &b], cx);
+        settle(&mut win);
+        win.switch(b.path());
+        settle(&mut win);
+        let parked = win.view(a.path()).expect("A is parked, built");
+        let rows = |win: &mut Window, view: &Entity<RepositoryView>| {
+            view.read_with(&win.cx, |view, _| view.project_rows_for_test())
+        };
+        assert_eq!(rows(&mut win, &parked), Some((a.path().to_path_buf(), 2)));
+        let added = vec![c.path().to_path_buf()];
+        win.cx.update(|window, cx| {
+            win.session
+                .update(cx, |session, cx| session.add_repos(added, window, cx))
+        });
+        settle(&mut win);
+        let shown = win.active().expect("B is shown");
+        assert_eq!(rows(&mut win, &shown), Some((b.path().to_path_buf(), 3)));
+        assert_eq!(
+            rows(&mut win, &parked),
+            Some((a.path().to_path_buf(), 2)),
+            "a parked view is not pushed to"
+        );
+        win.switch(a.path());
+        settle(&mut win);
+        assert_eq!(rows(&mut win, &parked), Some((a.path().to_path_buf(), 3)));
     }
 }
