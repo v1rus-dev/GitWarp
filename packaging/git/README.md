@@ -11,7 +11,7 @@ packaging/git/fetch-or-build.sh <linux|windows|macos> <out-dir>   # writes <out-
 Copy `<out-dir>/git` to the lookup location of the target OS
 (`<app dir>/git`, `<app dir>/../lib/gitwarp/git`, or
 `<App>.app/Contents/Resources/git`). The script installs nothing; it needs
-`curl`, `tar`+`xz` (or `unzip` for Windows), and for Linux/macOS `make`, a C
+`curl`, `tar`+`xz` (or `unzip` or `7z` for Windows), and for Linux/macOS `make`, a C
 compiler and the development headers of libcurl, expat, zlib and OpenSSL.
 
 ## What is bundled
