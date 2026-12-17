@@ -7,8 +7,8 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, Div, ElementId, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    div, px, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled,
 };
 
 use ui::metrics::FS_SM;
@@ -80,6 +80,63 @@ pub fn glyphs_of(entry: &WorktreeEntry) -> Vec<WorktreeGlyph> {
     glyphs
 }
 
+/// The "N files changed" glyph: the edit icon (or a dot) and the count, in
+/// `color`. Shared with the project panel and tabs.
+pub(crate) fn changes_glyph(
+    id: ElementId,
+    count: usize,
+    dot: bool,
+    color: Hsla,
+    tip: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let mark = if dot {
+        div()
+            .size(px(6.))
+            .flex_none()
+            .rounded_full()
+            .bg(color)
+            .into_any_element()
+    } else {
+        Icon::new(IconName::Edit)
+            .size(px(12.))
+            .color(color)
+            .into_any_element()
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .text_size(FS_SM)
+        .line_height(FS_SM)
+        .text_color(color)
+        .child(mark)
+        .child(count.to_string())
+        .tooltip(Tooltip::text(tip))
+}
+
+/// The "↑a ↓b" glyph; a zero side is left out. Shared with the project panel,
+/// tabs and Overview.
+pub(crate) fn ahead_behind_glyph(
+    id: ElementId,
+    ahead: usize,
+    behind: usize,
+    color: Hsla,
+    tip: impl Into<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(FS_SM)
+        .line_height(FS_SM)
+        .text_color(color)
+        .when(ahead > 0, |this| this.child(format!("↑{ahead}")))
+        .when(behind > 0, |this| this.child(format!("↓{behind}")))
+        .tooltip(Tooltip::text(tip))
+}
+
 /// The glyph row of `entry`. `id` must be unique per row; `selected` recolours
 /// the glyphs for a selection background (the missing-folder glyph keeps its
 /// error colour, as in the design).
@@ -103,31 +160,28 @@ pub fn worktree_glyphs(
     for (index, glyph) in glyphs_of(entry).into_iter().enumerate() {
         let tip = glyph.tooltip();
         let element_id = ElementId::named_usize(format!("{id}-glyph"), index);
-        let body = div()
-            .id(element_id)
-            .flex()
-            .items_center()
-            .gap(px(3.))
-            .text_size(FS_SM)
-            .line_height(FS_SM);
-        let body = match &glyph {
-            WorktreeGlyph::Locked(_) => {
-                body.child(Icon::new(IconName::Lock).size(px(12.)).color(warn))
+        row = match &glyph {
+            WorktreeGlyph::Locked(_) | WorktreeGlyph::Missing => {
+                let (icon, color) = match &glyph {
+                    WorktreeGlyph::Locked(_) => (IconName::Lock, warn),
+                    _ => (IconName::Warn, colors.error),
+                };
+                row.child(
+                    div()
+                        .id(element_id)
+                        .flex()
+                        .items_center()
+                        .child(Icon::new(icon).size(px(12.)).color(color))
+                        .tooltip(Tooltip::text(tip)),
+                )
             }
-            WorktreeGlyph::Missing => {
-                body.child(Icon::new(IconName::Warn).size(px(12.)).color(colors.error))
+            WorktreeGlyph::Changed(count) => {
+                row.child(changes_glyph(element_id, *count, false, warn, tip))
             }
-            WorktreeGlyph::Changed(count) => body
-                .text_color(warn)
-                .child(Icon::new(IconName::Edit).size(px(12.)).color(warn))
-                .child(count.to_string()),
-            WorktreeGlyph::AheadBehind { ahead, behind } => body
-                .gap(px(6.))
-                .text_color(quiet)
-                .when(*ahead > 0, |this| this.child(format!("↑{ahead}")))
-                .when(*behind > 0, |this| this.child(format!("↓{behind}"))),
+            WorktreeGlyph::AheadBehind { ahead, behind } => {
+                row.child(ahead_behind_glyph(element_id, *ahead, *behind, quiet, tip))
+            }
         };
-        row = row.child(body.tooltip(Tooltip::text(tip)));
     }
     row
 }

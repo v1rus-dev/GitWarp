@@ -862,6 +862,9 @@ pub struct HistoryView {
     workspace: WeakEntity<Workspace>,
     /// What the shell does with a row action (branch/tag/reset dialogs).
     on_action: RefActionHandler,
+    /// Whether a successful open bumps the repository in Recent. Off for the
+    /// repositories of a project window, which Recent must not collect.
+    record_recent: bool,
     /// What the shell does with a sidebar action chosen from a ref's menu
     /// (a branch submenu of the row menu, or a badge's menu); `None` until the
     /// shell installs it, and then those items do nothing.
@@ -1341,6 +1344,7 @@ impl HistoryView {
         git: Result<Arc<Git>, Arc<Error>>,
         workspace: WeakEntity<Workspace>,
         on_action: RefActionHandler,
+        record_recent: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (graph_width, author_width, date_width, hash_width, collapse) = cx
@@ -1372,6 +1376,7 @@ impl HistoryView {
             git,
             workspace,
             on_action,
+            record_recent,
             sidebar_action: None,
             remote_targets: Vec::new(),
             operation: Operation::None,
@@ -1467,8 +1472,9 @@ impl HistoryView {
             }
         };
         let path = self.path.clone();
+        let record_recent = self.record_recent;
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = Self::run(git, path, generation, &this, cx).await;
+            let result = Self::run(git, path, generation, record_recent, &this, cx).await;
             this.update(cx, |view, cx| view.finish(generation, result, cx))
                 .ok();
         }));
@@ -1491,6 +1497,7 @@ impl HistoryView {
         git: Arc<Git>,
         path: PathBuf,
         generation: u64,
+        record_recent: bool,
         this: &WeakEntity<Self>,
         cx: &mut AsyncApp,
     ) -> Result<(), Failure> {
@@ -1508,24 +1515,26 @@ impl HistoryView {
         // worktrees are opened from their repository's Worktrees view.
         let root = repo.root().to_path_buf();
         let recent_root = root.clone();
-        cx.spawn(async move |cx| {
-            let (canonical, linked) = cx
-                .background_executor()
-                .spawn(async move {
-                    let linked = git_core::is_linked_worktree(&recent_root);
-                    (recent_root.canonicalize().unwrap_or(recent_root), linked)
-                })
-                .await;
-            if linked {
-                return;
-            }
-            cx.update(|cx| {
-                crate::update_settings(cx, |settings| {
-                    settings.touch_recent(canonical, unix_now());
+        if record_recent {
+            cx.spawn(async move |cx| {
+                let (canonical, linked) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let linked = git_core::is_linked_worktree(&recent_root);
+                        (recent_root.canonicalize().unwrap_or(recent_root), linked)
+                    })
+                    .await;
+                if linked {
+                    return;
+                }
+                cx.update(|cx| {
+                    crate::update_settings(cx, |settings| {
+                        settings.touch_recent(canonical, unix_now());
+                    });
                 });
-            });
-        })
-        .detach();
+            })
+            .detach();
+        }
 
         // HEAD and the refs feed the toolbar and the sidebar; read them in the
         // background so the log is not held back.
@@ -5947,6 +5956,7 @@ mod tests {
                             Ok(git.clone()),
                             workspace.downgrade(),
                             Rc::new(|_, _, _| {}),
+                            true,
                             cx,
                         )
                     });
@@ -6062,6 +6072,7 @@ mod tests {
                             Ok(git.clone()),
                             workspace.downgrade(),
                             Rc::new(|_, _, _| {}),
+                            true,
                             cx,
                         )
                     });

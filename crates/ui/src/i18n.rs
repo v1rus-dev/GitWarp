@@ -53,7 +53,7 @@ macro_rules! embed_catalogs {
 pub const CATALOGS: &[(&str, &str)] = embed_catalogs!(
     ["en" "de" "fr" "es" "ru" "ja"]
     ["kit" "format" "settings" "app" "history" "changes" "repo" "sidebar" "palette"
-     "activity" "welcome" "dialogs" "network" "worktrees"]
+     "activity" "welcome" "dialogs" "network" "worktrees" "projects"]
 );
 
 /// Supported language codes; `en` is the fallback.

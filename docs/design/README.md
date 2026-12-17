@@ -33,6 +33,7 @@ both themes are in `screens/` (`<page>.dark.png` and `<page>.light.png`).
 | `dialogs-ref.html` | Dialogs: branch / tag here — create branch here and create tag here, with validation states. | 7 — ref operations |
 | `dialogs-worktree.html` | Worktrees: worktree list, add and remove dialogs, locked / dirty / missing states. | 9 — worktrees |
 | `worktrees.html` | Worktrees workspace: titlebar switcher (Ctrl+Alt+W) with create-on-type, sidebar worktree panel, detail pane, quick create from a branch name. | post-10 — W3–W5 |
+| `projects.html` | Projects (shipped): several repositories in one window — Project panel or tab strip, overview, Fetch / Pull / Push all with per-repository results, New project, open a folder with several repositories, rescan, Welcome with projects, Add repository; Project menu and Switch Project picker. | post-11 — Projects P1–P9 |
 | `settings-worktrees.html` | Settings → Worktrees: base folder, folder template, behaviour after creating, confirmations. | post-10 — W2 |
 | `settings-general.html` | Settings → General: language, startup, updates, background fetch, confirmations, privacy. | 10 — settings |
 | `settings-appearance.html` | Settings → Appearance: theme, accent, density, fonts, graph style, live preview. | 10 — settings |

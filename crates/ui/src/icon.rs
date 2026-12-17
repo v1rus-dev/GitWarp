@@ -75,11 +75,12 @@ pub enum IconName {
     RepoForked,
     Archive,
     Filter,
+    Tasklist,
 }
 
 impl IconName {
-    /// All 64 icons, in the design's order.
-    pub const ALL: [IconName; 64] = [
+    /// All 65 icons, in the design's order.
+    pub const ALL: [IconName; 65] = [
         Self::Branch,
         Self::Tag,
         Self::Cloud,
@@ -144,6 +145,7 @@ impl IconName {
         Self::Archive,
         Self::Restore,
         Self::Filter,
+        Self::Tasklist,
     ];
 
     /// Asset path, e.g. `icons/chev-r.svg`.
@@ -213,6 +215,7 @@ impl IconName {
             Self::RepoForked => "icons/repo-forked.svg",
             Self::Archive => "icons/archive.svg",
             Self::Filter => "icons/filter.svg",
+            Self::Tasklist => "icons/tasklist.svg",
         }
     }
 }

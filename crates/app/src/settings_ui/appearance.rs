@@ -12,6 +12,7 @@ use ui::{Icon, IconName};
 use super::form;
 use super::{group, heading, SettingsView};
 use crate::format::{absolute_time, relative_time};
+use crate::projects::ProjectLayout;
 use crate::settings::{DateFormat, Density, ThemePref, ACCENT_VALUES};
 
 /// Theme, the stable element-id suffix, and the catalog key of its label.
@@ -260,6 +261,39 @@ pub(super) fn render(
                 false,
             ),
         ],
+    ));
+
+    let project_layout = {
+        let entity = cx.entity();
+        form::segmented(
+            "settings-project-layout".into(),
+            [
+                ui::t!("settings.appearance.project_layout.panel"),
+                ui::t!("settings.appearance.project_layout.tabs"),
+            ],
+            usize::from(settings.project_layout == ProjectLayout::Tabs),
+            false,
+            move |index, _, cx| {
+                let layout = if index == 1 {
+                    ProjectLayout::Tabs
+                } else {
+                    ProjectLayout::Panel
+                };
+                entity.update(cx, |view, cx| {
+                    view.change(cx, |settings| settings.project_layout = layout);
+                });
+            },
+        )
+    };
+    page = page.child(group(
+        ui::t!("settings.appearance.group.projects"),
+        vec![form::row(
+            "settings-project-layout-row",
+            ui::t!("settings.appearance.project_layout.title"),
+            ui::t!("settings.appearance.project_layout.desc"),
+            project_layout,
+            false,
+        )],
     ));
 
     let colored = {

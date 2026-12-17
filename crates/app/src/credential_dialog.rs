@@ -23,6 +23,8 @@ pub(crate) struct CredentialDialog {
     layer: Option<overlay::LayerId>,
     host: Option<Entity<DialogHost>>,
     prompt: SharedString,
+    /// The repository the job belongs to, when it names one.
+    repo: Option<SharedString>,
     label: SharedString,
     input: Entity<TextInput>,
     _input_events: Subscription,
@@ -49,6 +51,7 @@ impl CredentialDialog {
             layer: None,
             host: None,
             prompt: prompt.prompt.into(),
+            repo: prompt.repo.map(SharedString::from),
             label,
             input,
             _input_events: input_events,
@@ -154,6 +157,12 @@ fn build(state: &Entity<CredentialDialog>, cx: &App) -> Dialog {
             Banner::new(BannerKind::Info, ui::t!("dialogs.credential.banner"))
                 .body(dialog.prompt.clone()),
         )
+        .children(dialog.repo.as_ref().map(|repo| {
+            div()
+                .text_size(FS_SM)
+                .text_color(colors.muted)
+                .child(ui::t!("projects.bulk.prompt_repo", name = repo.clone()))
+        }))
         .child(
             div()
                 .flex()

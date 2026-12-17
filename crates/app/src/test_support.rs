@@ -62,9 +62,160 @@ impl TempRepo {
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Runs git in the repository and returns what it printed; panics when it
+    /// fails.
+    pub(crate) fn run_git(&self, args: &[&str]) -> String {
+        run_git_in(&self.0, args)
+    }
+
+    /// Writes `file` with `message` as its content and commits it.
+    pub(crate) fn commit(&self, file: &str, message: &str) {
+        std::fs::write(self.0.join(file), message).expect("write the committed file");
+        self.run_git(&["add", "-A"]);
+        self.run_git(&["commit", "-q", "-m", message]);
+    }
+
+    /// Makes `main` track `remote` as `origin` and pushes it.
+    pub(crate) fn track(&self, remote: &BareRemote) {
+        self.run_git(&[
+            "remote",
+            "add",
+            "origin",
+            remote.path().to_str().expect("utf-8"),
+        ]);
+        self.run_git(&["push", "-q", "-u", "origin", "main"]);
+    }
+
+    /// Leaves local changes: `a.txt` (committed by the caller) is modified and
+    /// `new.txt` is untracked.
+    pub(crate) fn make_dirty(&self) {
+        std::fs::write(self.0.join("a.txt"), "changed").expect("modify a.txt");
+        std::fs::write(self.0.join("new.txt"), "new").expect("add new.txt");
+    }
 }
 
 impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A plain folder holding real repositories (`repos` are their folder names),
+/// removed on drop: what "Open as project" is offered for.
+pub(crate) struct TempFolder(PathBuf);
+
+impl TempFolder {
+    pub(crate) fn new(name: &str, repos: &[&str]) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("gitwarp-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the folder");
+        for repo in repos {
+            Repo::init(git(), &path.join(repo)).expect("init a repository in the folder");
+        }
+        Self(crate::projects::canonical_root(&path))
+    }
+
+    /// The canonical folder.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Installs a settings global without projects (no file, no background
+/// fetch, empty Recent). Call it before [`open_workspace`].
+pub(crate) fn seed_no_projects(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::AppSettings {
+            path: None,
+            settings: crate::settings::Settings {
+                background_fetch: false,
+                ..crate::settings::Settings::default()
+            },
+            save_in_flight: false,
+            dirty: false,
+        });
+    });
+}
+
+/// Runs git in `dir` with a fixed identity and no machine configuration;
+/// panics when it fails.
+fn run_git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A bare repository in a unique temp folder, removed on drop: the local
+/// stand-in for a remote.
+pub(crate) struct BareRemote(PathBuf);
+
+impl BareRemote {
+    pub(crate) fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "gitwarp-remote-{name}-{}-{n}.git",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the bare repository folder");
+        run_git_in(&path, &["init", "-q", "--bare", "-b", "main"]);
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn run_git(&self, args: &[&str]) -> String {
+        run_git_in(&self.0, args)
+    }
+
+    /// Pushes a commit of `file` to `main` from somebody else's clone.
+    pub(crate) fn push_commit(&self, file: &str, content: &str) {
+        let clone = self.0.with_extension("clone");
+        let _ = std::fs::remove_dir_all(&clone);
+        let url = self.0.to_str().expect("utf-8");
+        let parent = self.0.parent().expect("a parent folder");
+        run_git_in(
+            parent,
+            &["clone", "-q", url, clone.to_str().expect("utf-8")],
+        );
+        std::fs::write(clone.join(file), content).expect("write the file");
+        run_git_in(&clone, &["add", "-A"]);
+        run_git_in(&clone, &["commit", "-q", "-m", content]);
+        run_git_in(&clone, &["push", "-q", "origin", "main"]);
+        let _ = std::fs::remove_dir_all(&clone);
+    }
+}
+
+impl Drop for BareRemote {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -102,4 +253,87 @@ pub(crate) fn open_workspace(
         .update(|window, _| window.root::<Workspace>().flatten())
         .expect("the window's root view is the workspace");
     (cx, workspace)
+}
+
+/// Stores a project over `repos` in a fresh settings global (no file, no
+/// background fetch, empty Recent) and returns its id. Call it before
+/// [`open_workspace`].
+pub(crate) fn seed_project(cx: &mut TestAppContext, name: &str, repos: &[PathBuf]) -> String {
+    seed_project_in(cx, name, None, repos)
+}
+
+/// Like [`seed_project`], for a project that was scanned from `folder`.
+pub(crate) fn seed_project_in(
+    cx: &mut TestAppContext,
+    name: &str,
+    folder: Option<PathBuf>,
+    repos: &[PathBuf],
+) -> String {
+    cx.update(|cx| {
+        let mut settings = crate::settings::Settings {
+            background_fetch: false,
+            ..crate::settings::Settings::default()
+        };
+        let id = crate::projects::create_project(&mut settings.projects, name, folder, repos, 0)
+            .expect("a valid project");
+        cx.set_global(crate::AppSettings {
+            path: None,
+            settings,
+            save_in_flight: false,
+            dirty: false,
+        });
+        id
+    })
+}
+
+/// Stores one project per `(name, repos)` in a fresh settings global (no file,
+/// no background fetch, empty Recent) and returns their ids in the same order.
+/// The projects count as opened at 10, 20, … seconds, so the later one is
+/// listed first. Call it before [`open_workspace`].
+pub(crate) fn seed_projects(
+    cx: &mut TestAppContext,
+    projects: &[(&str, Vec<PathBuf>)],
+) -> Vec<String> {
+    cx.update(|cx| {
+        let mut settings = crate::settings::Settings {
+            background_fetch: false,
+            ..crate::settings::Settings::default()
+        };
+        let ids = projects
+            .iter()
+            .enumerate()
+            .map(|(index, (name, repos))| {
+                crate::projects::create_project(
+                    &mut settings.projects,
+                    name,
+                    None,
+                    repos,
+                    (index as u64 + 1) * 10,
+                )
+                .expect("a valid project")
+            })
+            .collect();
+        cx.set_global(crate::AppSettings {
+            path: None,
+            settings,
+            save_in_flight: false,
+            dirty: false,
+        });
+        ids
+    })
+}
+
+/// Opens the project `id` in `workspace` and waits for its first repository.
+pub(crate) fn open_project(
+    workspace: &Entity<Workspace>,
+    id: &str,
+    cx: &mut VisualTestContext,
+) -> Entity<crate::project_session::ProjectSession> {
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_project(id, window, cx))
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.update(|_, cx| workspace.read(cx).project_for_test())
+        .expect("the project is open")
 }

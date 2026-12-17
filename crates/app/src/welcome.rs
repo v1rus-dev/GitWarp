@@ -15,8 +15,9 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     actions, div, px, transparent_black, uniform_list, App, AppContext, ClickEvent, Context,
     ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, PathPromptOptions, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, WeakEntity, Window,
+    MouseDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 
 use git_core::{Error, Git, Repo};
@@ -25,8 +26,8 @@ use ui::theme::{ActiveTheme, ThemeColors};
 use ui::{
     dialog, focus, menu, overlay, toast, Banner, BannerKind, Button, ButtonSize, Checkbox, Chip,
     Dialog, DialogFocus, DialogHost, EmptyState, Icon, IconName, Kbd, MenuEntry, MenuItem,
-    Scrollbar, SearchField, Skeleton, TextInput, TextInputEvent, TextInputSubmit, ToastAction,
-    ToastBody, ToastId, ToastKind, Tooltip,
+    ScrollArea, Scrollbar, SearchField, Skeleton, TextInput, TextInputEvent, TextInputSubmit,
+    ToastAction, ToastBody, ToastId, ToastKind, Tooltip,
 };
 
 use crate::clone_dialog::CloneDialog;
@@ -36,6 +37,7 @@ use crate::init_flow::{banner_body, details, DialogKind, InitFlow, StatusKind};
 use crate::recent_state::{classify, OpenResult, RecentSelection, RowState};
 use crate::settings::RecentRepo;
 use crate::welcome_activity::WelcomeActivity;
+use crate::welcome_projects::{render_footnote, render_projects, ProjectsState};
 use crate::workspace::{
     git_label, git_tooltip, inline_window_controls, repo_name, title_strip, titlebar_end,
     titlebar_fill, uses_title_strip, window_titlebar, Workspace,
@@ -60,6 +62,8 @@ const LEFT_W: f32 = 300.;
 const ACTION_H: f32 = 36.;
 /// One recent repository row.
 const ROW_H: f32 = 44.;
+/// The least height of the recent list: four rows and the border.
+const RECENT_MIN_H: f32 = ROW_H * 4. + 2.;
 /// The branch column.
 const BRANCH_W: f32 = 150.;
 /// The relative-time column.
@@ -125,6 +129,8 @@ pub struct WelcomeView {
     /// unavailable: it opens as soon as its (re-)check says it is available.
     open_when_ready: Option<PathBuf>,
     list_scroll: UniformListScrollHandle,
+    /// Scrolls the whole right column when it cannot fit all its sections.
+    column_scroll: ScrollHandle,
     /// The list's focus: the screen starts here so ↑/↓ work at once.
     focus: FocusHandle,
     open_focus: FocusHandle,
@@ -137,6 +143,8 @@ pub struct WelcomeView {
     clone_dialog: Option<Entity<CloneDialog>>,
     /// The "Your activity" card above the recent list.
     activity: Entity<WelcomeActivity>,
+    /// The Projects section above the recent list.
+    pub(crate) projects: ProjectsState,
     _filter_events: Subscription,
     /// Re-checks every row when the window becomes active again.
     _activation: Subscription,
@@ -174,18 +182,28 @@ impl WelcomeView {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reprobe_all(window, cx);
+                this.projects.refresh_on_activation(cx);
             }
         });
         let settings = cx.observe_global::<crate::AppSettings>(|this, cx| {
-            if this.sync_recent(cx) {
+            let recent = this.sync_recent(cx);
+            let projects = this.projects.sync(cx);
+            if recent || projects {
                 cx.notify();
             }
         });
+        let home = home_dir();
+        let projects = ProjectsState::new(
+            workspace.clone(),
+            home.clone(),
+            git.as_ref().ok().cloned(),
+            cx,
+        );
         Self {
             git,
             workspace,
             recent: read_recent(cx),
-            home: home_dir(),
+            home,
             filter,
             filter_text: String::new(),
             selection: RecentSelection::default(),
@@ -199,6 +217,7 @@ impl WelcomeView {
             activity_sent: None,
             open_when_ready: None,
             list_scroll: UniformListScrollHandle::new(),
+            column_scroll: ScrollHandle::new(),
             focus: cx.focus_handle().tab_stop(true),
             open_focus: cx.focus_handle().tab_stop(true),
             clone_focus: cx.focus_handle().tab_stop(false),
@@ -207,6 +226,7 @@ impl WelcomeView {
             dialog: None,
             clone_dialog: None,
             activity,
+            projects,
             _filter_events: filter_events,
             _activation: activation,
             _settings: settings,
@@ -221,6 +241,7 @@ impl WelcomeView {
     /// Adopts a newly resolved git (after a Retry) and repaints the label.
     pub fn set_git(&mut self, git: Result<Arc<Git>, Arc<Error>>, cx: &mut Context<Self>) {
         self.git = git.clone();
+        self.projects.set_git(git.as_ref().ok().cloned(), cx);
         self.activity
             .update(cx, |activity, cx| activity.set_git(git, cx));
         cx.notify();
@@ -971,6 +992,26 @@ impl WelcomeView {
                 cx,
                 Some(init),
             ))
+            .child(action_row(
+                ActionSpec {
+                    id: "welcome-new-project",
+                    icon: IconName::Box,
+                    label: ui::t!("projects.welcome.new"),
+                    kbd: None,
+                    disabled: false,
+                    tooltip: ui::t!("projects.welcome.new_tip"),
+                },
+                self.projects.new_focus(),
+                false,
+                cx,
+                {
+                    let view = cx.entity().downgrade();
+                    Some(Rc::new(move |window: &mut Window, cx: &mut App| {
+                        view.update(cx, |view, cx| view.projects.open_new_dialog(window, cx))
+                            .ok();
+                    }))
+                },
+            ))
             // Spacer: pushes Settings to the bottom of the panel.
             .child(div().flex_1())
             .child(action_row(
@@ -1025,7 +1066,7 @@ impl WelcomeView {
         let panel = div()
             .w_full()
             .flex_1()
-            .min_h_0()
+            .min_h(px(RECENT_MIN_H))
             .flex()
             .track_focus(&self.focus)
             .bg(colors.bg)
@@ -1160,24 +1201,51 @@ impl WelcomeView {
                 .child(ui::t!("welcome.recent.hint.remove"))
         };
 
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+        let content = div()
+            .w_full()
+            .min_h_full()
             .flex()
             .flex_col()
             .gap(px(12.))
             .px(px(24.))
             .py(px(20.))
             .children(crate::activity_strip::enabled(cx).then(|| self.activity.clone()))
+            .children(
+                (!self.projects.is_empty())
+                    .then(|| render_projects(&self.projects, cx.entity().downgrade(), cx)),
+            )
             .child(header)
             .children(cleanup)
-            .child(panel)
-            .child(hint)
+            .child(panel);
+        // The column scrolls as a whole when the sections do not fit, instead
+        // of squeezing the recent list.
+        // The footnote and the key hints stay pinned below the scrolling part.
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().overflow_hidden().child(
+                ScrollArea::new("welcome-right-scroll", self.column_scroll.clone()).child(content),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(24.))
+                    .pb(px(20.))
+                    .pt(px(8.))
+                    .children((!self.projects.is_empty()).then(|| render_footnote(colors)))
+                    .child(hint),
+            )
     }
 
     /// Clears a dialog state whose layer was closed with Esc or the scrim.
     fn prune_dialog(&mut self, window: &Window, cx: &mut App) {
+        self.projects.prune(window, cx);
         if let Some(dialog) = &self.dialog {
             let open = dialog
                 .read(cx)
@@ -1193,6 +1261,11 @@ impl WelcomeView {
                 self.clone_dialog = None;
             }
         }
+    }
+
+    /// Opens the New project dialog (File → New project…).
+    pub(crate) fn open_new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects.open_new_dialog(window, cx);
     }
 
     /// Opens the Clone repository dialog; brings an existing one back if its
@@ -1292,6 +1365,7 @@ impl Render for WelcomeView {
             .update(cx, |activity, cx| activity.set_enabled(show_activity, cx));
         self.sync_activity(cx);
         self.ensure_states(window, cx);
+        self.projects.request_visible(cx);
 
         let client = inline_window_controls(window);
         let colors = cx.theme().colors;
@@ -1895,8 +1969,10 @@ fn action_row(
     } else {
         colors.text
     };
+    let id = spec.id;
     let mut row = div()
-        .id(spec.id)
+        .id(id)
+        .debug_selector(move || id.to_owned())
         .relative()
         .w_full()
         .h(px(ACTION_H))
@@ -2387,7 +2463,7 @@ fn restore_recent(cx: &mut App, removed: Vec<(usize, RecentRepo)>) {
 
 /// What the background check of a Locate… pick found.
 #[derive(Debug, PartialEq, Eq)]
-enum LocateOutcome {
+pub(crate) enum LocateOutcome {
     /// The picked folder is itself a repository root.
     Repository(PathBuf),
     /// Not a repository, or only inside one (a parent dotfiles repository).
@@ -2401,7 +2477,7 @@ enum LocateOutcome {
 /// Classifies the result of `Repo::open(picked)`: the picked folder itself must be
 /// the repository root (the same rule as [`classify`]), because `Repo::open` searches
 /// upward and would accept an enclosing repository.
-fn locate_outcome(
+pub(crate) fn locate_outcome(
     picked: &Path,
     opened: Result<PathBuf, Error>,
     is_worktree: impl Fn(&Path) -> bool,
