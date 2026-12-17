@@ -1,8 +1,4 @@
-/* Projects (planned): sidebar Project panel, tab strip, overview, bulk results, welcome section, dialogs. Tokens only; no raw colours. */
-
-/* Planned marker fallback (same values as dialogs.css) */
-:where(.planned-tag) { display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border: 1px dashed var(--warning); border-radius: 3px; color: var(--warning); font-size: 10px; font-weight: 600; text-transform: uppercase; line-height: 1; flex: none; }
-.dialog-head .planned-tag { margin-left: 8px; }
+/* Projects: sidebar Project panel, tab strip, overview, bulk results, welcome section, dialogs. Tokens only; no raw colours. */
 
 /* status glyphs: icon + number, never colour alone */
 .st-chg { color: var(--warning); display: inline-flex; align-items: center; gap: 3px; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
@@ -26,7 +22,6 @@
 .pj-twisty:hover { background: var(--hover); color: var(--text); }
 .pj-twisty:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .pj-name { font-size: var(--fs-xs); font-weight: 700; color: var(--muted); font-size: var(--fs-xs); min-width: 0; flex: 0 1 auto; }
-.pj-head .planned-tag { margin-left: 2px; }
 .pj-head .od-fill { flex: 1; }
 .pj-dots { font-weight: 700; letter-spacing: 0; line-height: 1; margin-top: -4px; }
 .pj-list { max-height: calc(var(--row) * 6); overflow-y: auto; }
@@ -49,7 +44,6 @@
 .pj-chip:hover { background: var(--hover); }
 .pj-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .pj-chip .od-icon { color: var(--muted); }
-.pj-tabs .planned-tag { align-self: center; margin-left: 4px; }
 .pj-tsep { width: 1px; margin: 6px 6px; background: var(--border); flex: none; }
 .pj-tabscroll { display: flex; align-items: stretch; min-width: 0; overflow: hidden; }
 .pj-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 6px 0 10px; color: var(--muted); border-right: 1px solid var(--border); cursor: default; white-space: nowrap; flex: 0 0 auto; }

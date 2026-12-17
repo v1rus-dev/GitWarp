@@ -1,4 +1,4 @@
-/* Projects (planned) prototype.
+/* Projects prototype.
    A project is a named group of repositories stored by GitWarp. One window shows one repository at a time; the Project panel (sidebar) or the tab strip switches between them.
    Scenes: project window (panel | tabs), overview, bulk run, New project, Open folder with several repositories, rescan, Welcome with projects, Add repository.
    State lives in memory. URL params: ?scene=<id>&layout=tabs&theme=light&state=<dialog state>. */
@@ -43,7 +43,6 @@
   const plural = (n, w) => `${n} ${n === 1 ? w : w.replace(/y$/, 'ie') + 's'}`;
   const toast = (m, k, o) => G.toast(win, m, k || 'info', o);
   const base = (p) => p.replace(/\/+$/, '').split('/').pop();
-  const PT = '<span class="planned-tag">Planned</span>';
 
   /* ---------- glyphs: icon / number, never colour alone ---------- */
   const abHTML = (r) => (r.ahead || r.behind ? `<span class="st-ab" data-tip="${[r.ahead ? r.ahead + ' to push' : '', r.behind ? r.behind + ' to pull' : ''].filter(Boolean).join(', ')}">${r.ahead ? '↑' + r.ahead : ''}${r.behind ? '↓' + r.behind : ''}</span>` : '');
@@ -117,7 +116,7 @@
     nb.addEventListener('click', () => switcherMenu(nb));
     /* Overview row above History */
     const vn = q('.vnav');
-    vn.insertAdjacentHTML('afterbegin', `<button class="vrow${inOverview() ? ' on' : ''}" data-view="overview" data-tip="Overview of all repositories in the project (planned)"${inOverview() ? ' aria-current="page"' : ''}>${ic('tasklist', 14)}<span class="vl">Overview</span>${PT.replace('class="', 'style="margin-left:auto" class="')}</button>`);
+    vn.insertAdjacentHTML('afterbegin', `<button class="vrow${inOverview() ? ' on' : ''}" data-view="overview" data-tip="Overview of all repositories in the project"${inOverview() ? ' aria-current="page"' : ''}>${ic('tasklist', 14)}<span class="vl">Overview</span></button>`);
     const goNav = (e) => {
       const b = e.target.closest('[data-view]'); if (!b) return;
       e.stopImmediatePropagation(); e.preventDefault();
@@ -165,7 +164,7 @@
   }
   function drawPanel() {
     const p = sh.panel;
-    p.innerHTML = `<div class="pj-head"><button class="pj-twisty" data-pj="collapse" aria-expanded="${!collapsed}" aria-label="${collapsed ? 'Expand' : 'Collapse'} project panel" data-tip="${collapsed ? 'Expand' : 'Collapse'} the project panel">${ic(collapsed ? 'chevR' : 'chevD', 12)}</button><span class="pj-name od-truncate" data-tip="${esc(PROJ.folder)}">${esc(PROJ.name)}</span>${PT}<span class="od-fill"></span>
+    p.innerHTML = `<div class="pj-head"><button class="pj-twisty" data-pj="collapse" aria-expanded="${!collapsed}" aria-label="${collapsed ? 'Expand' : 'Collapse'} project panel" data-tip="${collapsed ? 'Expand' : 'Collapse'} the project panel">${ic(collapsed ? 'chevR' : 'chevD', 12)}</button><span class="pj-name od-truncate" data-tip="${esc(PROJ.folder)}">${esc(PROJ.name)}</span><span class="od-fill"></span>
       <button class="btn btn-icon btn-ghost btn-xs" data-pj="fetchall" data-tip="Fetch all repositories" aria-label="Fetch all repositories">${ic('fetch', 14)}</button>
       <button class="btn btn-icon btn-ghost btn-xs" data-pj="pullall" data-tip="Pull all repositories" aria-label="Pull all repositories">${ic('down', 14)}</button>
       <button class="btn btn-icon btn-ghost btn-xs" data-pj="more" data-tip="Project actions" aria-label="Project actions" aria-haspopup="menu"><span class="pj-dots" aria-hidden="true">…</span></button></div>
@@ -179,7 +178,7 @@
   }
   function drawTabs() {
     const t = sh.tabs;
-    t.innerHTML = `<button class="pj-chip" data-pj="chip" data-tip="Project actions" aria-haspopup="menu">${ic('box', 14)}<span>${esc(PROJ.name)}</span>${ic('chevD', 12)}</button>${PT}<span class="pj-tsep"></span>
+    t.innerHTML = `<button class="pj-chip" data-pj="chip" data-tip="Project actions" aria-haspopup="menu">${ic('box', 14)}<span>${esc(PROJ.name)}</span>${ic('chevD', 12)}</button><span class="pj-tsep"></span>
       <div class="pj-tabscroll">${shown().map(tabHTML).join('')}</div>
       <button class="btn btn-icon btn-ghost btn-xs pj-ovf" data-pj="overflow" data-tip="All repositories in the project" aria-label="All repositories" aria-haspopup="menu" hidden>${ic('chevD', 12)}</button>
       <button class="btn btn-icon btn-ghost btn-xs" data-pj="addtab" data-tip="Add repository…" aria-label="Add repository">${ic('plus', 14)}</button><span class="od-fill"></span>
@@ -217,30 +216,30 @@
     const items = [{ header: PROJ.name }].concat(REPOS.map((r) => ({ label: r.name, icon: r.id === cur ? 'check' : r.missing ? 'warn' : 'repo', hint: statusText(r), onClick: () => openRepo(r.id) })));
     items.push({ header: 'Recent' });
     RECENT_REPOS.forEach(([n, b]) => items.push({ label: n, icon: 'folder', hint: b, onClick: () => toast(`${n} opens as a single repository (no project)`, 'info') }));
-    items.push({ sep: 1 }, { label: 'Open repository…', icon: 'folder', key: 'Ctrl O', onClick: () => D.openIn('open', win) }, { label: 'Open project…', icon: 'box', planned: true, onClick: () => openFolderDialog() });
+    items.push({ sep: 1 }, { label: 'Open repository…', icon: 'folder', key: 'Ctrl O', onClick: () => D.openIn('open', win) }, { label: 'Open project…', icon: 'box', onClick: () => openFolderDialog() });
     G.menu(win, null, items, under(el));
   }
   function projMenu(el, top) {
     const items = [];
-    if (top) items.push({ label: 'Fetch all', icon: 'fetch', planned: true, onClick: () => runBulk('fetch') }, { label: 'Pull all', icon: 'down', planned: true, onClick: () => runBulk('pull') });
-    items.push({ label: 'Push all', icon: 'up', planned: true, onClick: () => runBulk('push') },
-      { label: 'Add repository…', icon: 'plus', planned: true, onClick: () => addDialog('ok') },
-      { label: 'Rescan folder', icon: 'sync', planned: true, onClick: () => { toast('Scanning ' + PROJ.folder + '…', 'info'); setTimeout(() => { banner = true; drawAll(); toast('2 new repositories found', 'info'); }, 800); } },
-      { label: 'Rename project…', icon: 'edit', planned: true, onClick: () => renameDialog() },
-      { label: 'Open overview', icon: 'tasklist', planned: true, onClick: () => { if (!inOverview()) setScene('overview'); } },
+    if (top) items.push({ label: 'Fetch all', icon: 'fetch', onClick: () => runBulk('fetch') }, { label: 'Pull all', icon: 'down', onClick: () => runBulk('pull') });
+    items.push({ label: 'Push all', icon: 'up', onClick: () => runBulk('push') },
+      { label: 'Add repository…', icon: 'plus', onClick: () => addDialog('ok') },
+      { label: 'Rescan folder', icon: 'sync', onClick: () => { toast('Scanning ' + PROJ.folder + '…', 'info'); setTimeout(() => { banner = true; drawAll(); toast('2 new repositories found', 'info'); }, 800); } },
+      { label: 'Rename project…', icon: 'edit', onClick: () => renameDialog() },
+      { label: 'Open overview', icon: 'tasklist', onClick: () => { if (!inOverview()) setScene('overview'); } },
       { sep: 1 },
-      { label: 'Close project', icon: 'x', planned: true, onClick: () => { toast('Project closed. Back to Welcome.', 'info'); setTimeout(() => setScene('welcome'), 500); } },
-      { label: 'Remove project…', icon: 'trash', danger: true, planned: true, onClick: () => removeProjectDialog(PROJ.name, () => { PROJECTS = PROJECTS.filter((p) => p.name !== PROJ.name); setScene('welcome'); }) });
+      { label: 'Close project', icon: 'x', onClick: () => { toast('Project closed. Back to Welcome.', 'info'); setTimeout(() => setScene('welcome'), 500); } },
+      { label: 'Remove project…', icon: 'trash', danger: true, onClick: () => removeProjectDialog(PROJ.name, () => { PROJECTS = PROJECTS.filter((p) => p.name !== PROJ.name); setScene('welcome'); }) });
     G.menu(win, null, items, under(el));
   }
   function repoCtx(e, id) {
     const r = byId(id); if (!r) return;
     const items = r.missing
-      ? [{ label: 'Locate…', icon: 'folder', onClick: () => { r.missing = false; drawAll(); toast(`Located ${r.name}: ${r.path}`, 'ok'); } }, { sep: 1 }, { label: 'Remove from project', icon: 'trash', danger: true, planned: true, onClick: () => removeRepo(id) }]
+      ? [{ label: 'Locate…', icon: 'folder', onClick: () => { r.missing = false; drawAll(); toast(`Located ${r.name}: ${r.path}`, 'ok'); } }, { sep: 1 }, { label: 'Remove from project', icon: 'trash', danger: true, onClick: () => removeRepo(id) }]
       : [{ label: 'Open in new window', icon: 'external', onClick: () => toast(`Opened ${r.name} in a new window`, 'info') }, { sep: 1 },
         { label: 'Fetch', icon: 'fetch', onClick: () => runBulk('fetch', [id]) }, { label: 'Pull', icon: 'down', onClick: () => runBulk('pull', [id]) }, { label: 'Push', icon: 'up', onClick: () => runBulk('push', [id]) }, { sep: 1 },
         { label: 'Reveal in file manager', icon: 'folder', onClick: () => toast('Revealed ' + r.path, 'info') }, { label: 'Copy path', icon: 'copy', onClick: () => toast('Copied ' + r.path, 'info') }, { sep: 1 },
-        { label: 'Remove from project', icon: 'trash', danger: true, planned: true, onClick: () => removeRepo(id) }];
+        { label: 'Remove from project', icon: 'trash', danger: true, onClick: () => removeRepo(id) }];
     const el = e.target.closest('.pj-row,.pj-tab,.pj-trow'); if (el) el.classList.add('rowmenu');
     G.menu(win, e, items);
     const clr = () => { document.querySelectorAll('.rowmenu').forEach((x) => x.classList.remove('rowmenu')); };
@@ -319,7 +318,7 @@
       return `<div class="grp"><button class="pj-grp" data-pj="grp" data-repo="${r.id}" aria-expanded="${open}">${ic(open ? 'chevD' : 'chevR', 12)}${ic('repo', 14)}<b>${esc(r.name)}</b><span class="cnt">· ${plural(r.chg, 'file')}</span></button>${open ? r.files.map(([s, f]) => `<div class="pj-file" data-repo="${r.id}" data-file="${esc(f)}" data-tip="Open ${esc(f)} in the Changes view of ${esc(r.name)}"><span class="stt ${s}" aria-label="${{ M: 'Modified', A: 'Added', D: 'Deleted', U: 'Untracked' }[s]}">${s}</span><span class="od-truncate">${esc(f)}</span></div>`).join('') : ''}</div>`;
     }).join('');
     return `<div class="pj-ov" aria-live="polite">
-      <div class="pj-ovhead">${ic('box', 20, 'big')}<div><h2>${esc(PROJ.name)} ${PT}</h2><div class="path">${esc(PROJ.folder)} · ${plural(total, 'repository')}</div></div><span class="od-fill"></span>
+      <div class="pj-ovhead">${ic('box', 20, 'big')}<div><h2>${esc(PROJ.name)}</h2><div class="path">${esc(PROJ.folder)} · ${plural(total, 'repository')}</div></div><span class="od-fill"></span>
         <div class="pj-acts"><button class="btn" data-pj="fetchall" ${busy ? 'disabled' : ''}>${ic('fetch', 14)}${lbl('Fetch')}</button><button class="btn" data-pj="pullall" ${busy ? 'disabled' : ''}>${ic('down', 14)}${lbl('Pull')}</button><button class="btn" data-pj="pushall" ${busy ? 'disabled' : ''}>${ic('up', 14)}${lbl('Push')}</button></div></div>
       <div class="pj-tbl" role="table" aria-label="Repositories">
         <div class="pj-trow head" role="row">${ckHTML(n === total, 'data-pj="selall"', 'Select all repositories', n > 0 && n < total)}<span>Repository</span><span>Branch</span><span>Changes</span><span data-tip="Ahead ↑ / behind ↓ the upstream branch">Sync</span><span>Last fetch</span><span>Last commit</span><span>State</span></div>${rows}</div>
@@ -382,7 +381,7 @@
       view: () => {
         const res = lastRun.ids.map(byId), failed = res.filter((r) => r.st === 'err').length;
         const rows = res.map((r) => { const k = r.st || 'up'; return `<div class="pj-res ${k}">${ic({ ok: 'check', up: 'check', skip: 'info', err: 'err' }[k] || 'check', 14)}<span class="n">${esc(r.name)}</span><span class="m">${esc(r.msg || 'Up to date')}</span></div>`; }).join('');
-        return { title: `${VERB[kind][1]} results ${PT}`, icon: 'tasklist', body: `<div class="picklist">${rows}</div><div class="muted" style="font-size:var(--fs-sm)">Skipped repositories are left exactly as they were. Failed ones can be retried on their own.</div>`, foot: `${D.btn('Close')}${D.btn('Retry failed', { kind: 'primary', act: 'retry', dis: !failed, icon: 'fetch' })}` };
+        return { title: `${VERB[kind][1]} results`, icon: 'tasklist', body: `<div class="picklist">${rows}</div><div class="muted" style="font-size:var(--fs-sm)">Skipped repositories are left exactly as they were. Failed ones can be retried on their own.</div>`, foot: `${D.btn('Close')}${D.btn('Retry failed', { kind: 'primary', act: 'retry', dis: !failed, icon: 'fetch' })}` };
       },
       actions: { retry: (s, api) => { api.close(); const ids = lastRun.ids.filter((id) => byId(id).st === 'err'); runBulk(kind, ids, true); return false; } }
     });
@@ -427,7 +426,7 @@
         const other = s.scan === 'found' || s.scan === 'none' ? `<div>${D.btn(s.extra ? 'Add another location…' : 'Add repository from another location…', { act: 'other', icon: 'plus' })}</div>` : '';
         const ok = name.trim() && !dup && n > 0;
         return {
-          title: `New project ${PT}`, icon: 'box',
+          title: `New project`, icon: 'box',
           body: `${D.f('Name', 'name', D.in('name', name, 'Project name', { err: !!nameErr }), { req: 1, err: nameErr, help: 'Stored by GitWarp, not in your repositories. Defaults to the folder name.' })}
             ${D.f('Folder', 'folder', `<div class="od-row" style="gap:6px">${D.in('folder', s.folder, '~/work/my-product', { mono: 1 })}${D.btn('Browse…', { act: 'browse' })}</div>`, { help: 'Scans up to 3 levels deep. node_modules, target and .git internals are skipped; linked worktrees are not listed as separate repositories.' })}
             ${scan}${other}`,
@@ -452,7 +451,7 @@
       view: (s) => {
         const n = checked(s, FOUND), nm = s.name.trim();
         return {
-          title: `This folder contains ${FOUND.length} git repositories ${PT}`, icon: 'box',
+          title: `This folder contains ${FOUND.length} git repositories`, icon: 'box',
           body: `<div><span class="mono">~/work/web-platform</span> is not a repository itself, but git repositories were found inside it. Open them together as one project?</div>
             ${pickHead(s, FOUND, '<b>Repositories</b> found in the folder')}${checklist(s, FOUND)}
             ${D.f('Project name', 'name', D.in('name', s.name, 'Project name'), { help: 'Named after the folder. You can rename it later.' })}
@@ -472,7 +471,7 @@
       st, width: 500,
       view: (s) => {
         const n = checked(s, NEWFOUND);
-        return { title: `New repositories found ${PT}`, icon: 'repo', body: `<div>These repositories appeared in <span class="mono">${esc(PROJ.folder)}</span> since the project was created.</div>${checklist(s, NEWFOUND)}`, foot: `<span class="foot-hint">${n ? plural(n, 'repository') + ' selected' : ''}</span>${D.btn('Cancel')}${D.btn('Add to project', { kind: 'primary', act: 'add', dis: !n, def: 1 })}` };
+        return { title: `New repositories found`, icon: 'repo', body: `<div>These repositories appeared in <span class="mono">${esc(PROJ.folder)}</span> since the project was created.</div>${checklist(s, NEWFOUND)}`, foot: `<span class="foot-hint">${n ? plural(n, 'repository') + ' selected' : ''}</span>${D.btn('Cancel')}${D.btn('Add to project', { kind: 'primary', act: 'add', dis: !n, def: 1 })}` };
       },
       actions: {
         add: (s, api) => {
@@ -498,7 +497,7 @@
       view: (s) => {
         const c = check(s.path), err = { notgit: 'This folder is not a git repository.', dup: `${c.name} is already in this project.`, linked: `This is a linked worktree of ${c.main}. Add the main repository instead.` }[c.k] || '';
         return {
-          title: `Add repository to project ${PT}`, icon: 'plus',
+          title: `Add repository to project`, icon: 'plus',
           body: `${D.f('Repository folder', 'path', `<div class="od-row" style="gap:6px">${D.in('path', s.path, '~/work/web-platform/tools', { mono: 1, err: !!err })}${D.btn('Browse…', { act: 'browse' })}</div>`, { err, help: c.k === 'ok' ? `<span class="od-row" style="gap:6px;color:var(--success)">${ic('check', 12)}<span style="color:var(--text)">Git repository found · <span class="mono">main</span></span></span>` : `It is added to <b>${esc(PROJ.name)}</b>; the folder can be anywhere on disk.` })}`,
           foot: `${D.btn('Cancel')}${D.btn('Add repository', { kind: 'primary', act: 'add', dis: c.k !== 'ok', def: 1 })}`
         };
@@ -513,14 +512,14 @@
     const st = { name: name || PROJ.name };
     D.open(win, {
       st, width: 440,
-      view: (s) => { const dup = s.name.trim().toLowerCase() !== (name || PROJ.name).toLowerCase() && PROJECTS.some((p) => p.name.toLowerCase() === s.name.trim().toLowerCase()); const err = dup ? 'A project with this name already exists.' : !s.name.trim() ? 'A project needs a name.' : ''; return { title: `Rename project ${PT}`, icon: 'edit', body: D.f('Name', 'name', D.in('name', s.name, 'Project name', { err: !!err }), { req: 1, err }), foot: `${D.btn('Cancel')}${D.btn('Rename', { kind: 'primary', act: 'ok', dis: !!err, def: 1 })}` }; },
+      view: (s) => { const dup = s.name.trim().toLowerCase() !== (name || PROJ.name).toLowerCase() && PROJECTS.some((p) => p.name.toLowerCase() === s.name.trim().toLowerCase()); const err = dup ? 'A project with this name already exists.' : !s.name.trim() ? 'A project needs a name.' : ''; return { title: `Rename project`, icon: 'edit', body: D.f('Name', 'name', D.in('name', s.name, 'Project name', { err: !!err }), { req: 1, err }), foot: `${D.btn('Cancel')}${D.btn('Rename', { kind: 'primary', act: 'ok', dis: !!err, def: 1 })}` }; },
       actions: { ok: (s, api) => { const old = name || PROJ.name, nn = s.name.trim(); api.close(); const p = PROJECTS.find((x) => x.name === old); if (p) p.name = nn; if (!name) { PROJ.name = nn; drawAll(); } if (done) done(); toast(`Renamed to ${nn}`, 'ok'); return false; } }
     });
   }
   function removeProjectDialog(name, done) {
     D.open(win, {
       st: {}, width: 460,
-      view: () => ({ title: `Remove project ${PT}`, icon: 'trash', body: `<div>Remove the project <b>${esc(name)}</b> from GitWarp?</div><div class="muted">The repositories on disk are not touched.</div>`, foot: `${D.btn('Cancel')}${D.btn('Remove project', { kind: 'danger', act: 'ok' })}` }),
+      view: () => ({ title: `Remove project`, icon: 'trash', body: `<div>Remove the project <b>${esc(name)}</b> from GitWarp?</div><div class="muted">The repositories on disk are not touched.</div>`, foot: `${D.btn('Cancel')}${D.btn('Remove project', { kind: 'danger', act: 'ok' })}` }),
       actions: { ok: (s, api) => { api.close(); done(); toast(`Removed project ${name}. The repositories on disk are not touched.`, 'info'); return false; } }
     });
   }
@@ -536,7 +535,7 @@
         <button class="act" data-w="init" data-tip="Create a new repository">${ic('init', 16)}Init new repository…<span class="kbd">Ctrl+N</span></button>
         <span class="od-fill"></span><button class="act" data-w="settings" data-tip="Open Settings">${ic('gear', 16)}Settings<span class="kbd">Ctrl+,</span></button></aside>
       <main><section class="wact-sec" id="wact" aria-label="Your activity"></section>
-        <div class="od-row"><h2 class="od-fill">Projects ${PT}</h2><button class="btn btn-sm" data-w="newproj" data-tip="Create a project from a folder or from repositories anywhere">${ic('plus', 14)}New project…</button></div>
+        <div class="od-row"><h2 class="od-fill">Projects</h2><button class="btn btn-sm" data-w="newproj" data-tip="Create a project from a folder or from repositories anywhere">${ic('plus', 14)}New project…</button></div>
         <div class="pw-list" id="pw-proj" role="listbox" aria-label="Projects"></div>
         <div class="od-row" style="margin-top:4px"><h2 class="od-fill">Recent repositories</h2><label class="input-wrap" style="width:240px">${ic('search', 14)}<input class="input" id="pw-flt" placeholder="Filter recent…" aria-label="Filter recent repositories"></label></div>
         <div class="pw-list recent" id="pw-rec" role="listbox" tabindex="0" aria-label="Recent repositories"></div>
@@ -565,7 +564,7 @@
     win.addEventListener('contextmenu', (e) => {
       const p = e.target.closest('.pw-row.proj'); if (!p) return;
       const name = p.dataset.p;
-      G.menu(win, e, [{ label: 'Open', icon: 'box', planned: true, onClick: () => openP(name) }, { label: 'Rename…', icon: 'edit', planned: true, onClick: () => renameDialog(name, draw) }, { sep: 1 }, { label: 'Remove…', icon: 'trash', danger: true, planned: true, onClick: () => removeProjectDialog(name, () => { PROJECTS = PROJECTS.filter((x) => x.name !== name); draw(); }) }]);
+      G.menu(win, e, [{ label: 'Open', icon: 'box', onClick: () => openP(name) }, { label: 'Rename…', icon: 'edit', onClick: () => renameDialog(name, draw) }, { sep: 1 }, { label: 'Remove…', icon: 'trash', danger: true, onClick: () => removeProjectDialog(name, () => { PROJECTS = PROJECTS.filter((x) => x.name !== name); draw(); }) }]);
     });
   }
 
