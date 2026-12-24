@@ -1,4 +1,6 @@
+use super::recent_row::MenuRun;
 use super::*;
+use ui::MenuEntry;
 
 #[test]
 fn the_filter_is_case_insensitive_on_the_name_or_the_path() {
