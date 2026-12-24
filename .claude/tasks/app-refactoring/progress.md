@@ -268,3 +268,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Tests: three for selection restore, one for the counters in the view, one for sidebar redraws. The "second page" and "gone commit" tests guard unchanged behaviour and pass without the change; the own-rows test and the sidebar counter test fail without it (the counter one checked by the implementer).
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (1918 passed, 0 failed).
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M4.S3 — Drop superseded detail and diff reads
+- `repo_view.rs`: the details and diff reads are kept in `details_task` / `diff_task`; `changes_view.rs`: the diff and conflict reads in `diff_task`. A new selection replaces the task and clearing drops it, so a read that has not started never runs. Generation checks unchanged.
+- Tests: three (commits, files of a commit, Changes files with conflicts), counting reads inside the background closure. All three fail with the superseded tasks detached again (checked).
+- Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1089 passed, 1 ignored).
+- Not verified: Windows and macOS; the app was not run (no visible change).

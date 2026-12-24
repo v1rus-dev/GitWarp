@@ -682,7 +682,8 @@
       "acceptance": "Selecting 20 commits without parking starts fewer than 20 detail reads and shows the last commit's details and diff; the same for 20 files in Changes, conflicted ones included; clearing the selection drops the pending read; the generation checks remain",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #4; repo_view.rs sync_details, start_details, start_diff; changes_view.rs start_diff_with. Count started reads with a cfg(test) counter inside the background closure; the test must fail with detach() restored. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S4",

@@ -536,12 +536,23 @@ pub struct RepositoryView {
     details_oid: Option<Oid>,
     /// Bumped per details load; an older result that finishes later is dropped.
     details_generation: u64,
+    /// The running details read. Replacing or dropping it cancels a read that
+    /// has not started; a git process already running still finishes.
+    details_task: Option<Task<()>>,
+    /// Details reads started on the background executor, for tests.
+    #[cfg(test)]
+    details_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// The row of `details.files()` the diff pane shows.
     selected_file: Option<usize>,
     /// The selected file's diff.
     diff: DiffState,
     /// Bumped per diff load; an older result that finishes later is dropped.
     diff_generation: u64,
+    /// The running diff read, dropped like `details_task`.
+    diff_task: Option<Task<()>>,
+    /// Diff reads started on the background executor, for tests.
+    #[cfg(test)]
+    diff_reads: Arc<std::sync::atomic::AtomicUsize>,
     diff_scroll: UniformListScrollHandle,
     /// Advance of one mono character at [`MONO`], for the diff's scroll width.
     mono_cell: Pixels,
@@ -1260,9 +1271,15 @@ impl RepositoryView {
             details: DetailsState::Empty,
             details_oid: None,
             details_generation: 0,
+            details_task: None,
+            #[cfg(test)]
+            details_reads: Arc::default(),
             selected_file: None,
             diff: DiffState::Empty,
             diff_generation: 0,
+            diff_task: None,
+            #[cfg(test)]
+            diff_reads: Arc::default(),
             diff_scroll: UniformListScrollHandle::new(),
             mono_cell: window
                 .text_system()
@@ -4996,6 +5013,8 @@ impl RepositoryView {
                 self.selected_file = None;
                 self.diff_generation = self.diff_generation.wrapping_add(1);
                 self.diff = DiffState::Empty;
+                self.details_task = None;
+                self.diff_task = None;
                 cx.notify();
             }
             return;
@@ -5012,6 +5031,8 @@ impl RepositoryView {
         self.selected_file = None;
         self.diff_generation = self.diff_generation.wrapping_add(1);
         self.diff = DiffState::Empty;
+        self.diff_task = None;
+        self.details_task = None;
         self.details_generation = self.details_generation.wrapping_add(1);
         let generation = self.details_generation;
         self.details = DetailsState::Loading;
@@ -5025,15 +5046,20 @@ impl RepositoryView {
             }
         };
         let root = self.root.clone();
-        cx.spawn(async move |this, cx| {
+        #[cfg(test)]
+        let reads = self.details_reads.clone();
+        self.details_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_details(git, &root, oid) })
+                .spawn(async move {
+                    #[cfg(test)]
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    read_details(git, &root, oid)
+                })
                 .await;
             this.update(cx, |view, cx| view.set_details(generation, result, cx))
                 .ok();
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -5095,6 +5121,7 @@ impl RepositoryView {
         let generation = self.diff_generation;
         self.diff_scroll = UniformListScrollHandle::new();
         self.diff = DiffState::Loading;
+        self.diff_task = None;
         let (Some(oid), Some(file)) = (
             self.details_oid,
             self.selected_file
@@ -5121,17 +5148,20 @@ impl RepositoryView {
         let diff_options = settings.diff_options();
         let word_highlight = settings.diff_word_highlight;
         let root = self.root.clone();
-        cx.spawn(async move |this, cx| {
+        #[cfg(test)]
+        let reads = self.diff_reads.clone();
+        self.diff_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    #[cfg(test)]
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     read_diff(git, &root, oid, &file, cached, diff_options, word_highlight)
                 })
                 .await;
             this.update(cx, |view, cx| view.set_diff(generation, result, cx))
                 .ok();
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -9739,6 +9769,114 @@ mod tests {
         view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(0)));
         cx.simulate_keystrokes("down");
         view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(1)));
+    }
+
+    /// The details and diff reads that reached the background executor.
+    fn reads_started(view: &RepositoryView) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+
+        (
+            view.details_reads.load(Ordering::SeqCst),
+            view.diff_reads.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Selections that arrive faster than the reads start leave only the last
+    /// read to run, and clearing the selection leaves none.
+    #[gpui::test]
+    fn superseded_commit_reads_are_dropped(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("details-superseded");
+        for index in 0..21 {
+            commit(repo.path(), &format!("f{index}.txt"), &format!("c{index}"));
+        }
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-list", "HEAD"])
+            .output()
+            .expect("git runs");
+        assert!(out.status.success());
+        let oids: Vec<Oid> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| Oid::from_hex(line).expect("an object id"))
+            .collect();
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let (details, diffs) = view.read_with(&cx, |view, _| reads_started(view));
+
+        // The newest commit is selected already: the other 20, newest first.
+        for &oid in &oids[1..] {
+            view.update(&mut cx, |view, cx| {
+                view.history
+                    .update(cx, |history, cx| history.reveal_commit(oid, cx))
+            });
+        }
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(reads_started(view), (details + 1, diffs + 1));
+            assert_eq!(view.details_oid, oids.last().copied());
+            assert_eq!(
+                view.details
+                    .details()
+                    .map(|details| details.summary.as_str()),
+                Some("c0")
+            );
+            let DiffState::Loaded(diff) = &view.diff else {
+                panic!("the last commit's diff did not load");
+            };
+            assert!(diff.rows.iter().any(|row| row.text.contains("c0")));
+        });
+
+        let (details, diffs) = view.read_with(&cx, |view, _| reads_started(view));
+        view.update(&mut cx, |view, cx| {
+            view.start_details(oids[0], cx);
+            view.sync_details(None, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(reads_started(view), (details, diffs));
+            assert!(matches!(view.details, DetailsState::Empty));
+            assert!(matches!(view.diff, DiffState::Empty));
+        });
+    }
+
+    #[gpui::test]
+    fn superseded_file_diff_reads_are_dropped(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("details-files-superseded");
+        for index in 0..21 {
+            let name = format!("f{index:02}.txt");
+            std::fs::write(repo.path().join(name), format!("body {index:02}\n")).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "many files"]);
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let (details, diffs) = view.read_with(&cx, |view, _| reads_started(view));
+
+        for index in 1..21 {
+            view.update(&mut cx, |view, cx| view.select_file(index, cx));
+        }
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(reads_started(view), (details, diffs + 1));
+            let DiffState::Loaded(diff) = &view.diff else {
+                panic!("the last file's diff did not load");
+            };
+            assert!(diff.rows.iter().any(|row| row.text.contains("body 20")));
+        });
     }
 
     /// Clicking a parent's short hash selects that commit in the history.

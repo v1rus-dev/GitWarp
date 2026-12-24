@@ -16,7 +16,7 @@ use gpui::{
     actions, canvas, div, px, uniform_list, AnyElement, App, AppContext, Bounds, Context, Div,
     Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription, Task,
     TextRun, UniformListScrollHandle, Window,
 };
 
@@ -244,6 +244,12 @@ pub struct ChangesView {
     selection: Option<Selection>,
     diff: DiffState,
     diff_generation: u64,
+    /// The running diff or conflict read. Replacing or dropping it cancels a
+    /// read that has not started; a git process already running still finishes.
+    diff_task: Option<Task<()>>,
+    /// Diff and conflict reads started on the background executor, for tests.
+    #[cfg(test)]
+    diff_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// A path the next loaded status should select (see [`Self::select_path`]).
     wanted: Option<String>,
     /// Picked `(hunk, line)` pairs for line-level staging.
@@ -332,6 +338,9 @@ impl ChangesView {
             selection: None,
             diff: DiffState::Empty,
             diff_generation: 0,
+            diff_task: None,
+            #[cfg(test)]
+            diff_reads: Arc::default(),
             wanted: None,
             picked: HashSet::new(),
             pick_anchor: None,
@@ -769,6 +778,7 @@ impl ChangesView {
         if !quiet {
             self.diff_scroll = UniformListScrollHandle::new();
         }
+        self.diff_task = None;
         let Some(selection) = self.selection else {
             self.diff = DiffState::Empty;
             return;
@@ -789,16 +799,21 @@ impl ChangesView {
             self.diff = DiffState::Loading;
         }
         let path = self.path.clone();
+        #[cfg(test)]
+        let reads = self.diff_reads.clone();
         if selection.side == Side::Conflicted {
-            cx.spawn(async move |this, cx| {
+            self.diff_task = Some(cx.spawn(async move |this, cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { read_conflict(git, &path, &file.path) })
+                    .spawn(async move {
+                        #[cfg(test)]
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        read_conflict(git, &path, &file.path)
+                    })
                     .await;
                 this.update(cx, |view, cx| view.set_conflict(generation, result, cx))
                     .ok();
-            })
-            .detach();
+            }));
             if !quiet {
                 cx.notify();
             }
@@ -811,15 +826,18 @@ impl ChangesView {
             .unwrap_or_default();
         let options = settings.diff_options();
         let word_highlight = settings.diff_word_highlight;
-        cx.spawn(async move |this, cx| {
+        self.diff_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_diff(git, &path, &file, staged, options, word_highlight) })
+                .spawn(async move {
+                    #[cfg(test)]
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    read_diff(git, &path, &file, staged, options, word_highlight)
+                })
                 .await;
             this.update(cx, |view, cx| view.set_diff(generation, result, cx))
                 .ok();
-        })
-        .detach();
+        }));
         if !quiet {
             cx.notify();
         }
@@ -4128,6 +4146,91 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, git_core::MergeOutcome::Stopped { .. }));
         repo
+    }
+
+    /// Selections that arrive faster than the reads start leave only the last
+    /// read to run, for plain and conflicted files alike, and clearing the
+    /// selection leaves none.
+    #[gpui::test]
+    fn superseded_file_reads_are_dropped(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        let repo = crate::test_support::TempRepo::new("changes-superseded");
+        let dir = repo.path();
+        git(dir, &["config", "core.autocrlf", "false"]);
+        let conflicted = ["a.txt", "b.txt", "c.txt"];
+        let write_all = |content: &str| {
+            for file in conflicted {
+                write(dir, file, content);
+            }
+        };
+        write_all("base\n");
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        git(dir, &["branch", "side"]);
+        write_all("one\n");
+        git(dir, &["commit", "-q", "-am", "main"]);
+        git(dir, &["switch", "-q", "side"]);
+        write_all("two\n");
+        git(dir, &["commit", "-q", "-am", "side"]);
+        git(dir, &["switch", "-q", "main"]);
+        let outcome = Repo::open(crate::test_support::git(), dir)
+            .unwrap()
+            .merge("side", git_core::MergeType::FastForwardIfPossible)
+            .unwrap();
+        assert!(matches!(outcome, git_core::MergeOutcome::Stopped { .. }));
+        for index in 0..17 {
+            write(
+                dir,
+                &format!("u{index:02}.txt"),
+                format!("body {index:02}\n"),
+            );
+        }
+
+        let (mut cx, view) = open_changes(&repo, cx);
+        let reads = view.read_with(&cx, |view, _| view.diff_reads.clone());
+        let conflicts = |index| (Side::Conflicted, index);
+        let unstaged = |index| (Side::Unstaged, index);
+
+        // 20 selections ending on a plain file, then 20 ending on a conflict.
+        let plain_last: Vec<_> = [1, 2, 0]
+            .map(conflicts)
+            .into_iter()
+            .chain((0..17).map(unstaged))
+            .collect();
+        let conflict_last: Vec<_> = (0..17)
+            .map(unstaged)
+            .chain([0, 2, 1].map(conflicts))
+            .collect();
+        for (files, is_conflict) in [(plain_last, false), (conflict_last, true)] {
+            let before = reads.load(Ordering::SeqCst);
+            for (side, index) in files {
+                view.update(&mut cx, |view, cx| view.select(side, index, cx));
+            }
+            cx.run_until_parked();
+            assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+            view.read_with(&cx, |view, _| match &view.diff {
+                DiffState::Conflict(file) if is_conflict => {
+                    assert!(file.lines.iter().any(|line| line.text.contains("two")));
+                }
+                DiffState::Loaded(diff) if !is_conflict => {
+                    assert!(diff.rows.iter().any(|row| row.text.contains("body 16")));
+                }
+                other => panic!("the last file did not load: {other:?}"),
+            });
+        }
+
+        let before = reads.load(Ordering::SeqCst);
+        view.update(&mut cx, |view, cx| {
+            view.select(Side::Unstaged, 3, cx);
+            view.selection = None;
+            view.start_diff(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(reads.load(Ordering::SeqCst), before);
+        view.read_with(&cx, |view, _| {
+            assert!(matches!(view.diff, DiffState::Empty))
+        });
     }
 
     /// Work done outside the editor is not overwritten silently: a file that
