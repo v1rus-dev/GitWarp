@@ -359,3 +359,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - New test `emphasis_without_spans_gives_byte_exact_runs` (multi-byte text; ranges at start, middle, end). Adjacent emphasis ranges now give one run instead of two (same look).
 - Verified by the main session: full diff; fmt, clippy `-D warnings`, `cargo test -p app` on the move commit (1131 passed, 1 ignored) and on the result (1132 passed, 1 ignored), `m5-tests.sh`, `cargo build -p app`.
 - Not verified: the look of the two panes (step S18); Windows and macOS.
+
+### M5.S4 — Split sidebar.rs
+- `sidebar/menu.rs`, `sidebar/tree.rs`, `sidebar/worktree_panel.rs`, one commit each (`f033fe3`, `4514d4f`, `76c59a7`); `sidebar.rs` 2073 → 218 lines. Callers outside `sidebar` unchanged. `sidebar_menu` and `sidebar_nodes` are now `pub(super)` (no caller outside). `sidebar_tree.rs` got a two-line module comment only.
+- `m5-moved.py a8acebc`: all gains are visibility words, `mod`/`use` lines with their names, module comments and punctuation of these; the only loss is one `[`sidebar_nodes`]` doc link, now `sidebar_nodes_with`.
+- Verified by the main session: line comparison of the old file with the four new ones ignoring visibility (only imports and module docs differ); fmt, clippy `-D warnings`, `cargo test -p app` (1132 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: Windows and macOS.
