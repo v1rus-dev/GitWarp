@@ -2112,7 +2112,7 @@ impl RepositoryView {
     }
 
     /// The worktree list shared with the sidebar panel and the switcher.
-    #[allow(dead_code)] // read by the switcher (W5)
+    #[cfg(test)] // only tests reach the model through the view
     pub(crate) fn worktrees_model(&self) -> Entity<WorktreesModel> {
         self.worktrees_model.clone()
     }

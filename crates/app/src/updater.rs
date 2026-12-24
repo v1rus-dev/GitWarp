@@ -238,12 +238,12 @@ impl std::error::Error for VerifyError {}
 /// Verifies `file` (published as `name`) against the signed checksums.
 // `stage` and the apply code go through `verify_with_key` with a key
 // parameter; this fixed-key entry point is only exercised by tests.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn verify(file: &Path, name: &str, sums_text: &str, sums_sig: &str) -> Result<(), VerifyError> {
     verify_with_key(UPDATE_PUBLIC_KEY, file, name, sums_text, sums_sig)
 }
 
-/// [`verify`] with an explicit minisign public key (base64 line).
+/// `verify` with an explicit minisign public key (base64 line).
 fn verify_with_key(
     key: &str,
     file: &Path,
