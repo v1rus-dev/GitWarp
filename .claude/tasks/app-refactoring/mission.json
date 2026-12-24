@@ -66,8 +66,9 @@
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
       "notes": "Findings U1-U12 in the order of architecture-plan.md. U7 needs no change of its own: capping frame rate is a product decision",
-      "status": "active",
-      "start": "d2ae0449323ada8066fbb5ff5367c7491ab41578"
+      "status": "done",
+      "start": "d2ae0449323ada8066fbb5ff5367c7491ab41578",
+      "end": "959527c1e9ed1dfebc5466c2647831fccf840abf"
     },
     {
       "id": "M5",
