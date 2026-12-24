@@ -41,3 +41,11 @@
 - Also checked: a temporary test (not kept) compared up to 6,000 random selections, both directions, 0, 1 and 3 context lines, with a byte model: no difference.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (363 passed), `cargo test -p app` (993 passed, 1 ignored), `cargo build -p app`, git 2.56.1.
 - Not verified: Windows and macOS; the app was not run, so the new refusal message was not checked on screen.
+
+### M1.S6 — Isolate git output from user config and environment
+- `git.rs`: `Git::command()` removes `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and overrides `i18n.logOutputEncoding`, `diff.suppressBlankEmpty`, `diff.mnemonicPrefix`, `diff.noprefix`, `diff.srcPrefix`, `diff.dstPrefix`.
+- `refs.rs`, `ops.rs`: `head()`, the upstream name in `refs()` and `remote_default_branch` read full ref names, so a same-named tag no longer changes them.
+- Done beyond the plan: the two prefix keys of git 2.45+, the upstream name and `remote_default_branch`.
+- Tests: 3 in `tests/user_config.rs`, 1 in `git.rs`, 1 in `status.rs`. On the old sources the first 4 failed; the scratch-index one passes there and guards the order of removal and set.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (all passed), `cargo test -p app` (993 passed, 1 ignored), git 2.56.1.
+- Not verified: Windows and macOS; a git older than 2.45; the app was not run (no visible change).

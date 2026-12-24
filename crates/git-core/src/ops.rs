@@ -930,7 +930,7 @@ pub(crate) fn ahead_behind(repo: &Repo, base: &str, head: &str) -> Result<(usize
 pub(crate) fn remote_default_branch(repo: &Repo, remote: &str) -> Result<Option<String>> {
     let out = repo
         .command()
-        .args(["symbolic-ref", "--quiet", "--short"])
+        .args(["symbolic-ref", "--quiet"])
         .arg(format!("refs/remotes/{remote}/HEAD"))
         .output()
         .map_err(Error::Spawn)?;
@@ -941,8 +941,7 @@ pub(crate) fn remote_default_branch(repo: &Repo, remote: &str) -> Result<Option<
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text
         .trim()
-        .strip_prefix(remote)
-        .and_then(|rest| rest.strip_prefix('/'))
+        .strip_prefix(&format!("refs/remotes/{remote}/"))
         .filter(|branch| !branch.is_empty())
         .map(str::to_owned))
 }

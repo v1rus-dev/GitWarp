@@ -237,8 +237,27 @@ impl Git {
             "color.ui=false",
             "-c",
             "log.showSignature=false",
+            "-c",
+            "i18n.logOutputEncoding=utf-8",
+            // Without these, blank context lines vanish from a patch and its
+            // paths get other prefixes than `a/` and `b/`.
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.srcPrefix=a/",
+            "-c",
+            "diff.dstPrefix=b/",
             "--no-pager",
         ])
+        // Inherited from a git alias or hook, they would redirect every
+        // command. A scratch index is set on top of this.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C");
         // Never pop up a console window on Windows.
@@ -434,6 +453,20 @@ mod tests {
             Git::resolve(GitChoice::Custom(missing)),
             Err(Error::GitNotFound { .. })
         ));
+    }
+
+    /// An app started from a git alias or hook inherits these, and they would
+    /// point every command at that repository.
+    #[test]
+    fn commands_drop_an_inherited_repository_location() {
+        let git = Git::resolve(GitChoice::System).unwrap().git;
+        let cmd = git.command();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == name && v.is_none()),
+                "{name} is not removed"
+            );
+        }
     }
 
     #[test]

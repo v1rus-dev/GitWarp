@@ -1269,6 +1269,19 @@ mod tests {
         assert!(!dir.path().join("probe").exists());
     }
 
+    #[test]
+    fn a_scratch_command_keeps_its_own_index() {
+        let git = crate::Git::resolve(crate::GitChoice::System).unwrap().git;
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ScratchIndex(dir.path().join("probe"));
+        // Built the same way as `Repo::command`, which drops an inherited one.
+        let mut command = git.command();
+        guard.apply(&mut command);
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "GIT_INDEX_FILE" && v == Some(guard.0.as_os_str())));
+    }
+
     fn file(kind: ChangeKind, path: &str) -> WorkingFile {
         WorkingFile {
             kind,

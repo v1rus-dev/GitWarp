@@ -170,7 +170,8 @@
       "acceptance": "Results equal an unconfigured repo with each of the four config keys set; Git::command() removes GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE (checked with Command::get_envs or a re-executed child, never std::env::set_var) and a scratch-index command still carries its own GIT_INDEX_FILE; head() returns the branch name when a tag shares it",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #5 #11; git.rs, refs.rs. Check scratch-index callers; read audit/red-team-m1.md gaps 10",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M1.S7",
@@ -211,6 +212,14 @@
       "milestone": "M1",
       "now": false,
       "text": "Staging single lines of a deleted file (offered by can_pick in changes_view.rs) always fails: build_patch writes 'deleted file mode' although lines remain, and git apply refuses ('removal patch leaves file contents'). No data is lost, only a false error (AC-2 area, hunk and line staging). Fix: write such a patch as a modification when content remains; add a test.",
+      "status": "open"
+    },
+    {
+      "id": "F2",
+      "step": "M1.S6",
+      "milestone": "M1",
+      "now": false,
+      "text": "crates/app/src/repo_watch.rs ignored_among runs git check-ignore with its own Command, so an inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE (app started from a git alias or hook) still redirects it and the wrong work-tree folders may be left unwatched (AC-1, AC-3). Fix: remove the three variables there or build the command through git-core.",
       "status": "open"
     }
   ]

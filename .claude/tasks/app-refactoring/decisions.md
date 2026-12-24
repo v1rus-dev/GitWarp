@@ -15,3 +15,5 @@
 - DECISION: M1.S5 does not shift the start of an empty result side, though the red-team review says to — git places the hunk by that number and could remove the wrong one of two equal lines — subtract one in `build_patch`.
 - ASSUMPTION: done in M1.S5: a kept or restored line without a newline gets one when another line follows it — the index got both lines joined — drop the special case in `push_lines`.
 - ASSUMPTION: with 0 context lines an insertion carries nothing git can check, so a diff that is already out of date is applied by line number — inherent to `--unidiff-zero`, and the view reloads on index changes — compare the index blob before applying.
+- ASSUMPTION: done in M1.S6: `diff.srcPrefix` and `diff.dstPrefix` are overridden too — they change parsed paths like the two planned prefix keys — drop the two `-c` pairs in `Git::command`.
+- ASSUMPTION: done in M1.S6: the upstream name in `refs()` and `remote_default_branch` no longer use git's short form — a same-named tag broke both, as it broke `head()` — restore `%(upstream:short)` and `--short`.
