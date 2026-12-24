@@ -697,7 +697,8 @@
       "acceptance": "Two highlights of the same language build its configuration once (cfg(test) counter or pointer equality), also from two threads; the spans equal those of a freshly built configuration for every language; all existing syntax tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #5; syntax.rs highlight, LanguageKind::config, highlight_text. Note config() against highlight_text times for Rust, TypeScript and C++ in progress.md, do not assert them. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S5",

@@ -274,3 +274,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Tests: three (commits, files of a commit, Changes files with conflicts), counting reads inside the background closure. All three fail with the superseded tasks detached again (checked).
 - Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1089 passed, 1 ignored).
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M4.S4 — Build each syntax configuration once
+- `syntax.rs`: one `static OnceLock` per language (`shared_config`); `highlight_text` takes `&HighlightConfiguration`; a failed build is remembered and logged once. `config()` still builds afresh, for the tests.
+- Tests: two — one build across two threads and a repeat call; shared spans equal fresh spans for all 17 languages. One existing test lost a `mut` (`&mut config` → `&config`), which clippy rejects with the new signature; its assertions are unchanged.
+- Measured (release, 300-line file, mean of 10): Rust config 18.2 ms / highlight_text 3.1 ms; TypeScript 5.5 / 4.0; C++ 19.5 / 4.3.
+- Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1091 passed, 1 ignored).
+- Not verified: Windows and macOS; the app was not run (no visible change).
