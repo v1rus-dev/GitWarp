@@ -1,5 +1,6 @@
 use super::recent_row::MenuRun;
 use super::*;
+use crate::init_flow::StatusKind;
 use ui::MenuEntry;
 
 #[test]
