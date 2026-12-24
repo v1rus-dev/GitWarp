@@ -18,7 +18,11 @@ pub struct Credential {
 fn command(git: &Git, action: &str) -> std::process::Command {
     let mut cmd = git.command();
     cmd.args(["credential", action])
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Without a helper answer git would run `GIT_ASKPASS`, `core.askPass`
+        // or `SSH_ASKPASS`, which may open a dialog. Set but empty skips all
+        // three.
+        .env("GIT_ASKPASS", "");
     cmd
 }
 

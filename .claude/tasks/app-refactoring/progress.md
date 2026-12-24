@@ -150,3 +150,10 @@
 - Tests: 3 new in `tests/ref_ops.rs` (lightweight with `tag.gpgSign=true`, exact annotated message, SSH-signed tag with a throwaway key); all 3 failed on the old code.
 - Verified: fmt, clippy `-D warnings`, `cargo test -p git-core`, `cargo test -p app` (1001 passed, 1 ignored), git 2.56.1.
 - Not verified: Windows and macOS, git 2.31, PGP-signed tags; the app was not run (no visible change).
+
+### M2.S10 — List submodules and read credentials safely
+- `submodule.rs`: when `submodule status` fails and some gitlink has no `.gitmodules` entry, it is asked again for the named gitlinks only (literal pathspecs; none named gives an empty list). Other failures keep their error.
+- `credential.rs`: an empty `GIT_ASKPASS`, so git runs no askpass program.
+- Tests: `tests/submodule_mapping.rs` (4), `tests/credential_fill.rs` (3, unix, isolated config and fake helper). Per the implementer, 4 failed on the old code; the other 3 guard kept behaviour.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed), git 2.56.1.
+- Not verified: Windows (also whether an empty variable reaches git there) and macOS; a credential helper with a window of its own; the app was not run (no visible change).

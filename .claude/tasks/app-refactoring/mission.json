@@ -419,7 +419,8 @@
       "acceptance": "submodules() lists the valid submodules when another gitlink has no .gitmodules entry, and is empty when there is no .gitmodules; other failures stay errors; credential::fill never runs SSH_ASKPASS or core.askPass (checked with a script that leaves a marker file) and still returns what a helper stored",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md 'Submodules' and 'credential::fill' under Below the cut; submodule.rs, credential.rs. Test credentials come from a fake helper in a temporary config, never the real one; set variables on the child only, never std::env::set_var. See 'M2 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     }
   ],
   "found": [
