@@ -21,3 +21,6 @@
 - DECISION: M1.S8 builds a replaced `known_hosts` in `known_hosts.gitwarp` and renames it into place — alternative: edit the file and restore it on failure, which can fail too — call `ssh-keygen -R` on the file itself in `write_replacement`.
 - ASSUMPTION: a scanned line `ssh-keygen` cannot read is neither shown nor saved, and the comment lines of `ssh-keyscan` are no longer saved — only what the user saw is approved — save all lines of the scan.
 - ASSUMPTION: done in M1.S8: a missing final newline in `known_hosts` is added before the new entry — the new key was glued to the last entry and broke it — drop `unterminated` in `append_lines`.
+- PLAN: replan M1 — added S9 (F1), S10 (F2) and S11 (F3) — found work that AC-1, AC-2 and AC-3 need: a false error when staging lines of a deleted file, a git call open to inherited `GIT_*` variables, an old host key that stays trusted.
+- PLAN: replan M1 — S9 also covers the fixed `100644` mode of deletion patches — same code; it blocks staging a deleted symlink, and unstaging a deletion turns an executable or a symlink into a plain file.
+- PLAN: replan M1 — F4 is a follow-up — it concerns only the speed of one settings page, which no AC covers.
