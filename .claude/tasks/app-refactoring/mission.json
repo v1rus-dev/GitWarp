@@ -470,7 +470,8 @@
       "acceptance": "Five outside-change reloads in a row start at most two reads of the worktrees and two of the sidebar lists, and the last state is shown; a reload after an in-app operation, a new root or the user's refresh still supersedes, and an older answer is not applied over it; a coalesced sidebar rerun runs hosting_sync with the trigger it was asked with",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #2; worktrees_model.rs reload, repo_view.rs start_sidebar, refresh_with, after_ref_change_with, flush_watch, resume. Use the rule of the design section, not a second invention. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S3",

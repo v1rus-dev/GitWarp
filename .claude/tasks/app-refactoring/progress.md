@@ -179,3 +179,9 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 5 in `changes_view.rs`; the five-calls one was seen failing on the old logic (5 reads), as reported by the implementer. The error path of `finish_commit` has no test of its own.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1006 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M3.S2 — Coalesce worktree and sidebar reloads
+- `worktrees_model.rs`: new `reload_quiet`, one more read after a running one; `reload` still supersedes. `repo_view.rs`: the same for the sidebar lists, the coalesced load keeps its own `PrTrigger`; `resume`, `flush_watch` and the fingerprint check (`Cause::Outside`) use the quiet paths.
+- Tests: 4 new; the five-reloads one was seen failing without the fix (5 reads), as reported by the implementer. `hosting_sync` is not observed, only the trigger bookkeeping.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1010 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; the app was not run (no visible change).

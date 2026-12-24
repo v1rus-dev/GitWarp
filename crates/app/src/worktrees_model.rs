@@ -141,6 +141,11 @@ pub struct WorktreesModel {
     recency: BTreeMap<String, u64>,
     loaded: bool,
     loading: bool,
+    /// A quiet reload was asked for while a read was running.
+    again: bool,
+    /// Reads started, for tests.
+    #[cfg(test)]
+    reads: usize,
     generation: u64,
     error: Option<String>,
     creating: bool,
@@ -174,6 +179,9 @@ impl WorktreesModel {
             recency: BTreeMap::new(),
             loaded: false,
             loading: false,
+            again: false,
+            #[cfg(test)]
+            reads: 0,
             generation: 0,
             error: None,
             creating: false,
@@ -285,6 +293,11 @@ impl WorktreesModel {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads
+    }
+
     // ----- selection -----
 
     pub fn select(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -308,8 +321,9 @@ impl WorktreesModel {
     }
 
     /// Reads the list, the branches and every worktree's state off the UI
-    /// thread.
+    /// thread. A running read is superseded: its answer is dropped.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.again = false;
         let git = match &self.git {
             Ok(git) => git.clone(),
             Err(error) => {
@@ -324,6 +338,10 @@ impl WorktreesModel {
         let generation = self.generation;
         let root = self.root.clone();
         self.loading = true;
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -334,6 +352,17 @@ impl WorktreesModel {
         })
         .detach();
         cx.notify();
+    }
+
+    /// [`Self::reload`] for changes made outside the app: never piles reads up
+    /// or drops a running one. While a read is in flight, any number of calls
+    /// make exactly one more read after it.
+    pub fn reload_quiet(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            self.again = true;
+            return;
+        }
+        self.reload(cx);
     }
 
     fn set_loaded(
@@ -392,6 +421,9 @@ impl WorktreesModel {
             }
         }
         cx.notify();
+        if self.again {
+            self.reload(cx);
+        }
     }
 
     /// Takes the persisted times (another window may have written newer ones).
@@ -1406,6 +1438,52 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[gpui::test]
+    fn a_reload_supersedes_a_running_quiet_read(cx: &mut gpui::TestAppContext) {
+        let repo = TempRepo::new("model-supersede");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, workspace) = open_workspace(git(), cx);
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| w.open_repository(path, window, cx));
+        });
+        cx.run_until_parked();
+        let model = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository_for_test()
+                .unwrap()
+                .read(cx)
+                .worktrees_model()
+        });
+        let before = model.read_with(&cx, |model, _| model.reads);
+        model.update(&mut cx, |model, cx| {
+            model.reload_quiet(cx);
+            model.reload_quiet(cx);
+            let superseded = model.generation;
+            model.operation_done(cx);
+            assert_eq!(model.reads - before, 2);
+            // The late answer neither shows nor unmarks the newer read.
+            let stale = Loaded {
+                entries: Vec::new(),
+                branches: Vec::new(),
+                remote_branches: Vec::new(),
+                current_branch: None,
+                main_line: None,
+                start_point: None,
+            };
+            model.set_loaded(superseded, Ok(stale), cx);
+            assert_eq!(model.entries().len(), 1);
+            assert!(model.is_loading());
+        });
+        cx.run_until_parked();
+        model.read_with(&cx, |model, _| {
+            assert_eq!(model.entries().len(), 1);
+            assert!(!model.is_loading());
+            assert_eq!(model.reads - before, 2, "reload clears the wanted read");
+        });
     }
 
     /// The add dialog's path: a worktree made outside the model is selected

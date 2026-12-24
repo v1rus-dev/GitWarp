@@ -512,6 +512,14 @@ pub struct RepositoryView {
     sidebar_root: Option<PathBuf>,
     /// Bumped per load; an older result that finishes later is dropped.
     sidebar_generation: u64,
+    /// The load of `sidebar_generation` has not answered yet.
+    sidebar_loading: bool,
+    /// A quiet reload was asked for while one was loading, with its trigger.
+    /// Kept apart from `hosting_trigger`, which the running load consumes.
+    sidebar_again: Option<PrTrigger>,
+    /// Sidebar loads started, for tests.
+    #[cfg(test)]
+    sidebar_reads: usize,
     /// The sidebar filter's text events.
     _sidebar_filter_events: Subscription,
     /// The resolved git, for the sidebar's own background reads.
@@ -899,6 +907,14 @@ enum RefChange {
     History,
 }
 
+/// Where a repository change came from. Reloads for outside changes are
+/// quiet: they wait for a running read instead of superseding it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    App,
+    Outside,
+}
+
 /// How much a ref dialog's operation can change. Checkout-like operations —
 /// switching branches, detaching, creating a branch or tag at an existing
 /// commit, renaming a branch — only move refs. Everything that can add or
@@ -1063,7 +1079,7 @@ impl RepositoryView {
                 // status and the badges are enough, not a history walk.
                 // `abort_merge` already applied a fresh status, so Changes is not re-read.
                 ChangesEvent::MergeAborted => {
-                    this.after_ref_change_with(RefChange::RefsOnly, false, cx)
+                    this.after_ref_change_with(RefChange::RefsOnly, false, Cause::App, cx)
                 }
             },
         );
@@ -1199,6 +1215,10 @@ impl RepositoryView {
             account_modal: None,
             sidebar_root: None,
             sidebar_generation: 0,
+            sidebar_loading: false,
+            sidebar_again: None,
+            #[cfg(test)]
+            sidebar_reads: 0,
             _sidebar_filter_events: sidebar_filter_events,
             git,
             selected_node: None,
@@ -1442,10 +1462,10 @@ impl RepositoryView {
         } else {
             self.check_external_changes(cx);
         }
-        self.worktrees
-            .update(cx, |worktrees, cx| worktrees.refresh(cx));
+        self.worktrees_model
+            .update(cx, |worktrees, cx| worktrees.reload_quiet(cx));
         // Re-reads the sidebar lists and remotes and runs the hosting sync.
-        self.refresh_with(hosting_status::INTERNAL_RELOAD, cx);
+        self.refresh_quiet_with(hosting_status::INTERNAL_RELOAD, cx);
         self.changes
             .update(cx, |changes, cx| changes.refresh_quiet(cx));
         self.start_background_fetch(cx);
@@ -1634,7 +1654,7 @@ impl RepositoryView {
                 if let Some(change) = decision.refs {
                     // The Changes status is re-read quietly below, not through
                     // the `Loading` state the in-app paths use.
-                    view.after_ref_change_with(change, false, cx);
+                    view.after_ref_change_with(change, false, Cause::Outside, cx);
                 }
                 if decision.changes {
                     view.changes
@@ -1836,15 +1856,15 @@ impl RepositoryView {
         }
         if kinds.contains(Kinds::RESCAN) {
             // The backend lost events: everything may have changed.
-            self.after_ref_change(RefChange::History, cx);
+            self.after_ref_change_with(RefChange::History, true, Cause::Outside, cx);
             return;
         }
         if kinds.intersects(Kinds::STASH | Kinds::CONFIG) {
-            self.refresh_with(hosting_status::INTERNAL_RELOAD, cx);
+            self.refresh_quiet_with(hosting_status::INTERNAL_RELOAD, cx);
         }
         if kinds.intersects(Kinds::WORKTREES) {
-            self.worktrees
-                .update(cx, |worktrees, cx| worktrees.refresh(cx));
+            self.worktrees_model
+                .update(cx, |worktrees, cx| worktrees.reload_quiet(cx));
         }
         if kinds.intersects(Kinds::HEAD | Kinds::REFS | Kinds::OPERATION) {
             // The fingerprint says whether anything the views show really changed.
@@ -3374,7 +3394,7 @@ impl RepositoryView {
                     // Switching to Changes reads its status itself; when the view
                     // is already there, `after_ref_change` has to.
                     let switching = done.show_changes && view.view != ViewMode::Changes;
-                    view.after_ref_change_with(change, !switching, cx);
+                    view.after_ref_change_with(change, !switching, Cause::App, cx);
                     if done.show_changes {
                         view.show_changes(window, cx);
                     }
@@ -3590,7 +3610,7 @@ impl RepositoryView {
     /// operation (a checkout, branch/tag creation, rename, upstream) leaves
     /// the rows in place; only a walk-changing one reloads the history.
     fn after_ref_change(&mut self, change: RefChange, cx: &mut Context<Self>) {
-        self.after_ref_change_with(change, true, cx);
+        self.after_ref_change_with(change, true, Cause::App, cx);
     }
 
     /// [`Self::after_ref_change`] that can skip re-reading the Changes status,
@@ -3599,6 +3619,7 @@ impl RepositoryView {
         &mut self,
         change: RefChange,
         refresh_changes: bool,
+        cause: Cause,
         cx: &mut Context<Self>,
     ) {
         match change {
@@ -3611,9 +3632,18 @@ impl RepositoryView {
         if refresh_changes {
             self.changes.update(cx, |changes, cx| changes.refresh(cx));
         }
-        self.worktrees
-            .update(cx, |worktrees, cx| worktrees.refresh(cx));
-        self.refresh_with(hosting_status::INTERNAL_RELOAD, cx);
+        match cause {
+            Cause::App => {
+                self.worktrees
+                    .update(cx, |worktrees, cx| worktrees.refresh(cx));
+                self.refresh_with(hosting_status::INTERNAL_RELOAD, cx);
+            }
+            Cause::Outside => {
+                self.worktrees_model
+                    .update(cx, |worktrees, cx| worktrees.reload_quiet(cx));
+                self.refresh_quiet_with(hosting_status::INTERNAL_RELOAD, cx);
+            }
+        }
         self.rebaseline_fingerprint(cx);
         cx.notify();
     }
@@ -4685,6 +4715,22 @@ impl RepositoryView {
         if let Some(root) = root {
             self.start_sidebar(root, cx);
         }
+        self.refresh_pull_requests(trigger, cx);
+    }
+
+    /// [`Self::refresh_with`] for changes made outside the app: while the
+    /// sidebar is loading it asks for one more load after it instead of
+    /// superseding the running one.
+    fn refresh_quiet_with(&mut self, trigger: PrTrigger, cx: &mut Context<Self>) {
+        if self.sidebar_loading {
+            self.sidebar_again = Some(trigger);
+            self.refresh_pull_requests(trigger, cx);
+        } else {
+            self.refresh_with(trigger, cx);
+        }
+    }
+
+    fn refresh_pull_requests(&mut self, trigger: PrTrigger, cx: &mut Context<Self>) {
         // Only the user's own refresh bypasses the 60 s staleness window.
         let force = trigger.resets_health();
         self.pr_model
@@ -4698,6 +4744,7 @@ impl RepositoryView {
         self.sidebar_root = Some(root.clone());
         self.sidebar_generation = self.sidebar_generation.wrapping_add(1);
         let generation = self.sidebar_generation;
+        self.sidebar_again = None;
         // Keep the lists that are already on screen. Clearing them here makes
         // the tree blink empty until the background read returns.
         let git = match &self.git {
@@ -4708,6 +4755,11 @@ impl RepositoryView {
                 return;
             }
         };
+        self.sidebar_loading = true;
+        #[cfg(test)]
+        {
+            self.sidebar_reads += 1;
+        }
         cx.spawn(async move |this, cx| {
             let extras = cx
                 .background_executor()
@@ -4732,6 +4784,7 @@ impl RepositoryView {
         if generation != self.sidebar_generation {
             return;
         }
+        self.sidebar_loading = false;
         // A remote renamed or removed since the last load takes its remembered
         // account along (or drops it).
         if let (Some(previous), Some(key)) = (&self.sidebar_extras, extras.common_dir.as_ref()) {
@@ -4753,6 +4806,12 @@ impl RepositoryView {
         let trigger = std::mem::replace(&mut self.hosting_trigger, PrTrigger::Focus);
         self.hosting_sync(trigger, cx);
         cx.notify();
+        if let Some(trigger) = self.sidebar_again.take() {
+            if let Some(root) = self.sidebar_root.clone() {
+                self.hosting_trigger = trigger;
+                self.start_sidebar(root, cx);
+            }
+        }
     }
 
     /// Loads the details when the history selection moved to another commit,
@@ -11266,6 +11325,116 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(history.read_with(&cx, |h, _| h.commit_count()), 2);
         assert!(view.read_with(&cx, |view, _| view.watch_pending.is_empty()));
+    }
+
+    /// Worktree and sidebar reads started so far.
+    fn read_counts(view: &Entity<RepositoryView>, cx: &gpui::VisualTestContext) -> (usize, usize) {
+        view.read_with(cx, |view, cx| {
+            (view.worktrees_model.read(cx).reads(), view.sidebar_reads)
+        })
+    }
+
+    #[gpui::test]
+    fn outside_change_reloads_do_not_pile_up(cx: &mut gpui::TestAppContext) {
+        for (name, kinds) in [
+            ("coalesce-kinds", Kinds::WORKTREES | Kinds::CONFIG),
+            ("coalesce-rescan", Kinds::RESCAN),
+        ] {
+            let repo = crate::test_support::TempRepo::new(name);
+            commit(repo.path(), "a.txt", "one\n");
+            let (mut cx, view) = open_repo_view(&repo, cx);
+            let linked = repo.path().with_extension("linked");
+            let linked_arg = linked.to_str().unwrap();
+            run_git(
+                repo.path(),
+                &["worktree", "add", "-q", "-b", "side", linked_arg],
+            );
+            let before = read_counts(&view, &cx);
+
+            view.update(&mut cx, |view, cx| {
+                for _ in 0..5 {
+                    let signal = WatchSignal {
+                        kinds,
+                        limit_hit: false,
+                    };
+                    view.on_watch_signal(signal, cx);
+                    view.flush_watch(cx);
+                }
+            });
+            cx.run_until_parked();
+
+            let after = read_counts(&view, &cx);
+            let (worktrees, sidebar) = (after.0 - before.0, after.1 - before.1);
+            assert!(worktrees <= 2, "{name}: {worktrees} worktree reads");
+            assert!(sidebar <= 2, "{name}: {sidebar} sidebar reads");
+            view.read_with(&cx, |view, cx| {
+                assert_eq!(view.worktrees_model.read(cx).entries().len(), 2);
+                let extras = view.sidebar_extras.as_ref().unwrap();
+                assert_eq!(extras.worktrees.len(), 2);
+            });
+            let _ = std::fs::remove_dir_all(&linked);
+        }
+    }
+
+    #[gpui::test]
+    fn a_sidebar_reload_supersedes_a_running_quiet_load(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("sidebar-supersede");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+
+        for new_root in [false, true] {
+            let before = read_counts(&view, &cx).1;
+            view.update(&mut cx, |view, cx| {
+                view.refresh_quiet_with(PrTrigger::Focus, cx);
+                view.refresh_quiet_with(PrTrigger::Focus, cx);
+                let superseded = view.sidebar_generation;
+                if new_root {
+                    view.sidebar_root = None;
+                    view.ensure_sidebar(cx);
+                } else {
+                    view.refresh(cx);
+                }
+                assert_eq!(view.sidebar_reads - before, 2);
+                assert_eq!(view.sidebar_again, None);
+                // The late answer neither shows nor unmarks the newer load.
+                view.set_sidebar_extras(superseded, SidebarExtras::default(), cx);
+                assert!(view.sidebar_loading);
+                assert!(!view.sidebar_extras.as_ref().unwrap().worktrees.is_empty());
+            });
+            cx.run_until_parked();
+            view.read_with(&cx, |view, _| {
+                assert!(!view.sidebar_loading);
+                assert_eq!(view.sidebar_reads - before, 2);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_coalesced_sidebar_load_keeps_its_own_trigger(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("sidebar-trigger");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let before = read_counts(&view, &cx).1;
+
+        view.update(&mut cx, |view, cx| {
+            view.refresh_with(PrTrigger::Manual, cx);
+            view.refresh_quiet_with(PrTrigger::AfterNetwork, cx);
+            assert_eq!(view.hosting_trigger, PrTrigger::Manual);
+            assert_eq!(view.sidebar_again, Some(PrTrigger::AfterNetwork));
+
+            // The running load answers: it consumes its own trigger, then the
+            // rerun starts with the one it was asked with.
+            let extras = view.sidebar_extras.clone().unwrap();
+            view.set_sidebar_extras(view.sidebar_generation, extras, cx);
+            assert_eq!(view.hosting_trigger, PrTrigger::AfterNetwork);
+            assert_eq!(view.sidebar_reads - before, 2);
+            assert!(view.sidebar_loading);
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.hosting_trigger, PrTrigger::Focus);
+            assert_eq!(view.sidebar_again, None);
+        });
     }
 
     /// Only an open repository is watched and fetched: once its window shows the welcome
