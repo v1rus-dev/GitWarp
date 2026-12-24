@@ -65,3 +65,4 @@
 - ASSUMPTION: a running process does not show what another one changed in the settings until it is started again — the finding is about lost data, live syncing would be a new feature — adopt the merged settings after a save.
 - ASSUMPTION: an update that fails verification is not downloaded again before the next daily check — the file would most likely be the same — retry on every error in M3.S6.
 - ASSUMPTION: a user-started network call whose askpass listener failed to start counts as non-interactive and no longer falls back to the user's `core.askPass` / `SSH_ASKPASS`, it fails with git's auth error — the context says `GIT_TERMINAL_PROMPT=0` and the design keys on it — mark such a context as interactive in `NetworkService::context`.
+- ASSUMPTION: done in M3.S6: a pending download is dropped when the update channel changed — keeping it for retry would otherwise let a Beta release be downloaded after a switch to Stable — remove the channel check in download_step.

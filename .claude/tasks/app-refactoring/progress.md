@@ -206,3 +206,9 @@ Not verified: Windows and macOS; a real git 2.31.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p git-core` (all passed), `cargo test -p app` (1022 passed, 1 ignored).
 - The implementer saw `git::tests::hung_executable_times_out` (git-core, untouched) fail once under high load; it passed on the next run and on the main session's.
 - Not verified: Windows and macOS; a real locked SSH key; the app was not run (no visible change).
+
+### M3.S6 — Retry a failed update download
+- `update_check.rs`: the release to download stays pending after a download error and is tried again after 15 minutes; any other error drops it; it is also dropped when the channel changed, so a Beta release is not downloaded after a switch to Stable.
+- Tests: 3 new for the pure functions; the assignment that replaces the pending release after a check is not tested (it is inside `start`).
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1025 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; a real failing download; the app was not run (no visible change).

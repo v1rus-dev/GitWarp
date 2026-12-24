@@ -534,7 +534,8 @@
       "acceptance": "A pure decision function, used by the loop, says: after a download error the same release is tried again once 15 minutes have passed and not before; after a verification or any other error it is dropped until the next check; a new check result replaces it and clears the wait; a clock that went backwards counts as due",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #7 (the stall limit is done in M2.S4); update_check.rs start, next to check_due. No real network in tests. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S7",
@@ -655,6 +656,14 @@
       "now": false,
       "text": "Cancel kills only the git process itself (network.rs run_streaming_inner). Its children are not killed: the per-remote 'git fetch' of 'fetch --all' and 'pull', submodule clones, and ssh. By code reading, not reproduced: they can run on after Cancelled is returned, until they next write to the closed pipe, so refs may still move or ssh may still ask for a password after the cancel. AC-3 (cancel) and AC-4 (prompts). A fix needs the process tree to be stopped on each OS without a new dependency.",
       "status": "planned"
+    },
+    {
+      "id": "F6",
+      "step": "M3.S6",
+      "milestone": "M3",
+      "now": false,
+      "text": "forge/src/api/releases.rs io_error maps local I/O errors (e.g. disk full) inside Client::download to ApiError::Unreachable, so since M3.S6 such a failure counts as a download error and the update file is downloaded again every 15 minutes (AC-4).",
+      "status": "open"
     }
   ]
 }

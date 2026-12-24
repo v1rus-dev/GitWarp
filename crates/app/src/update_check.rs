@@ -320,6 +320,62 @@ fn check_due(
     last_channel != channel || elapsed_at_least(at, CHECK_INTERVAL)
 }
 
+/// A release still to be downloaded.
+#[derive(Debug, Clone)]
+struct PendingDownload {
+    /// The channel it was found on.
+    channel: UpdateChannel,
+    version: Version,
+    tag: String,
+    assets: Vec<ReleaseAsset>,
+    /// When its download last failed; `None` for a fresh one.
+    failed_at: Option<SystemTime>,
+}
+
+/// What to do with a [`PendingDownload`] on this tick.
+#[derive(Debug, PartialEq, Eq)]
+enum DownloadStep {
+    Now,
+    Wait,
+    Drop,
+}
+
+/// A download found on another channel than `channel` is dropped. A failed one
+/// waits for [`RETRY_AFTER_FAILURE`]; as in [`check_due`], a clock that went
+/// backwards counts as due.
+fn download_step(
+    download: &PendingDownload,
+    channel: UpdateChannel,
+    now: SystemTime,
+) -> DownloadStep {
+    if download.channel != channel {
+        return DownloadStep::Drop;
+    }
+    let waiting = download.failed_at.is_some_and(|at| {
+        now.duration_since(at)
+            .is_ok_and(|elapsed| elapsed < RETRY_AFTER_FAILURE)
+    });
+    if waiting {
+        DownloadStep::Wait
+    } else {
+        DownloadStep::Now
+    }
+}
+
+/// What is left to download after staging failed with `error`. Only a failed
+/// download is retried: the other errors would repeat, and a file that does not
+/// verify must not be downloaded again every 15 minutes.
+fn after_stage_error(
+    download: PendingDownload,
+    error: &updater::UpdateError,
+    now: SystemTime,
+) -> Option<PendingDownload> {
+    matches!(error, updater::UpdateError::Download(_)).then(|| PendingDownload {
+        failed_at: Some(now),
+        ..download
+    })
+}
+
 /// The settings the schedule depends on.
 struct UpdateSettings {
     enabled: bool,
@@ -463,7 +519,8 @@ pub fn apply_on_quit(cx: &mut App) {
 /// otherwise it checks when no check has succeeded yet this session, the
 /// channel differs from the last successful check, or 24 hours (wall clock)
 /// passed since it. A failed request is retried after 15 minutes (at once on
-/// a channel change or after the checks were switched off and on). A newer
+/// a channel change or after the checks were switched off and on). A failed
+/// download of an update is retried after 15 minutes too. A newer
 /// version than the one last announced (stored in the settings) is shown in a
 /// live workspace window, waiting for one if there is none. A newer version
 /// is downloaded and verified whenever none is staged for it yet (also when it
@@ -481,8 +538,8 @@ pub fn start(cx: &mut App) {
         // An update to announce as soon as a window is available, with the
         // channel it was found on.
         let mut pending: Option<(UpdateChannel, Version, String)> = None;
-        // The newest release on the channel to download, with its files.
-        let mut to_stage: Option<(Version, String, Vec<ReleaseAsset>)> = None;
+        // The newest release on the channel to download.
+        let mut to_stage: Option<PendingDownload> = None;
         // A staged update whose "ready" toast is still to be shown.
         let mut ready_pending: Option<StagedUpdate> = cx
             .background_executor()
@@ -546,7 +603,13 @@ pub fn start(cx: &mut App) {
                     .filter(|(version, _)| {
                         *version > running && staged_version.as_ref() != Some(version)
                     })
-                    .map(|(version, tag)| (version.clone(), tag.clone(), assets_of(tag)));
+                    .map(|(version, tag)| PendingDownload {
+                        channel,
+                        version: version.clone(),
+                        tag: tag.clone(),
+                        assets: assets_of(tag),
+                        failed_at: None,
+                    });
                 pending = update_to_announce(&running, notified.as_ref(), latest)
                     .map(|(version, tag)| (channel, version, tag));
             }
@@ -604,30 +667,42 @@ pub fn start(cx: &mut App) {
 
             // Download and verify the update when this installation can apply
             // one.
-            if let Some((version, tag, assets)) = to_stage.take() {
-                let kind = updater::detect_install_kind();
-                if updater::can_apply(kind)
-                    && updater::asset_for(kind, &version.to_string(), &assets).is_some()
-                {
-                    let staged = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let cancel = AtomicBool::new(false);
-                            updater::stage(&tag, &assets, kind, |_, _| {}, &cancel)
-                        })
-                        .await;
-                    match staged {
-                        Ok(staged) => {
-                            log::info!(
-                                "update {} staged at {}",
-                                staged.version,
-                                staged.path.display()
-                            );
-                            staged_version = Some(version);
-                            ready_pending = Some(staged);
+            if let Some(download) = to_stage.take() {
+                match download_step(&download, channel, SystemTime::now()) {
+                    DownloadStep::Drop => {}
+                    DownloadStep::Wait => to_stage = Some(download),
+                    DownloadStep::Now => {
+                        let kind = updater::detect_install_kind();
+                        let version = download.version.to_string();
+                        if updater::can_apply(kind)
+                            && updater::asset_for(kind, &version, &download.assets).is_some()
+                        {
+                            let tag = download.tag.clone();
+                            let assets = download.assets.clone();
+                            let staged = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let cancel = AtomicBool::new(false);
+                                    updater::stage(&tag, &assets, kind, |_, _| {}, &cancel)
+                                })
+                                .await;
+                            match staged {
+                                Ok(staged) => {
+                                    log::info!(
+                                        "update {} staged at {}",
+                                        staged.version,
+                                        staged.path.display()
+                                    );
+                                    staged_version = Some(download.version);
+                                    ready_pending = Some(staged);
+                                }
+                                // The "available" toast stays.
+                                Err(e) => {
+                                    log::warn!("staging update {version} failed: {e}");
+                                    to_stage = after_stage_error(download, &e, SystemTime::now());
+                                }
+                            }
                         }
-                        // The "available" toast stays.
-                        Err(e) => log::warn!("staging update {version} failed: {e}"),
                     }
                 }
             }
@@ -670,6 +745,7 @@ pub fn start(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge::api::ApiError;
 
     fn v(text: &str) -> Version {
         parse_version(text).unwrap_or_else(|| panic!("{text} should parse"))
@@ -893,5 +969,84 @@ mod tests {
         assert!(announce("0.1.0", Some("0.2.0"), stable, &releases).is_none());
         assert!(announce("0.1.0", Some("0.3.0"), stable, &releases).is_none());
         assert!(announce("0.1.0", Some("0.1.5"), stable, &releases).is_some());
+    }
+
+    fn pending(failed_at: Option<SystemTime>) -> PendingDownload {
+        PendingDownload {
+            channel: UpdateChannel::Beta,
+            version: v("0.5.0"),
+            tag: "v0.5.0".to_string(),
+            assets: Vec::new(),
+            failed_at,
+        }
+    }
+
+    fn download_error() -> updater::UpdateError {
+        updater::UpdateError::Download(ApiError::Unreachable("offline".to_string()))
+    }
+
+    #[test]
+    fn download_step_table() {
+        use DownloadStep::{Drop, Now, Wait};
+        use UpdateChannel::{Beta, Stable};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let second = Duration::from_secs(1);
+        let cases = [
+            ("fresh", None, Beta, t0, Now),
+            ("just failed", Some(t0), Beta, t0, Wait),
+            (
+                "1 s early",
+                Some(t0),
+                Beta,
+                t0 + RETRY_AFTER_FAILURE - second,
+                Wait,
+            ),
+            ("wait passed", Some(t0), Beta, t0 + RETRY_AFTER_FAILURE, Now),
+            ("clock backwards", Some(t0), Beta, t0 - second, Now),
+            ("fresh, other channel", None, Stable, t0, Drop),
+            (
+                "failed, other channel",
+                Some(t0),
+                Stable,
+                t0 + RETRY_AFTER_FAILURE,
+                Drop,
+            ),
+        ];
+        for (name, failed_at, channel, now, expected) in cases {
+            assert_eq!(
+                download_step(&pending(failed_at), channel, now),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_error_keeps_the_release_and_restarts_the_wait() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let later = t0 + RETRY_AFTER_FAILURE;
+        let kept = after_stage_error(pending(Some(t0)), &download_error(), later)
+            .expect("a download error keeps the release");
+        assert_eq!(kept.failed_at, Some(later));
+        assert_eq!(kept.channel, UpdateChannel::Beta);
+        assert_eq!(kept.version, v("0.5.0"));
+        assert_eq!(kept.tag, "v0.5.0");
+    }
+
+    #[test]
+    fn other_stage_errors_drop_the_release() {
+        use updater::{UpdateError, VerifyError};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for error in [
+            UpdateError::Verify(VerifyError::HashMismatch),
+            UpdateError::Io("disk full".to_string()),
+            UpdateError::NoAsset,
+            UpdateError::NoChecksums,
+        ] {
+            assert!(
+                after_stage_error(pending(None), &error, t0).is_none(),
+                "{error}"
+            );
+        }
     }
 }
