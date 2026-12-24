@@ -3,8 +3,10 @@ use std::time::Duration;
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
+use crate::folder_picker::LocateOutcome;
 use crate::project_bulk::{self, RepoOutcome};
 use crate::repo_view::ParkState;
+use crate::rescan::Scanned;
 use crate::test_support::{self, TempRepo};
 
 /// A repository with two commits.
