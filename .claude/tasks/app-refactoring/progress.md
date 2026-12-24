@@ -101,3 +101,9 @@
 - Tests: 4 in `tests/child_pipes.rs` (unix, fake git). Per the implementer, all 4 failed on the old code (3 hung, 1 returned a broken pipe).
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p git-core`, `-p app` (1001 passed, 1 ignored), `-p ui`, `cargo test`.
 - Not verified: Windows and macOS; `LogStream`, `CommitCount` and `read_blobs` have no flood test of their own; the app was not run (no visible change).
+
+### M2.S2 — Return promptly from cancelled and finished network calls
+- `network.rs`: the end of git ends the job, not the end of its pipes. Cancel kills git and returns at once; after a normal exit a drain runs until the pipes close, 500 ms pass without output, or 3 s in total. One `Collector` handles a line in the loop and in the drain, so a late ref line sets `changed`. A cancelled or failed `clone` retries removing its folder for up to 3 s.
+- Tests: 6 in `tests/network_prompt_return.rs` (unix, fake ssh, hooks and git), 3 unit tests. Per the implementer, 5 of the 6 fail on the old `network.rs` after about 30 s each. The sixth (a hook's background job is not killed by a closed pipe) guards the new code and failed when that rule was removed.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p git-core`, `-p app`, `-p ui`, `cargo test`. Afterwards one unit test was made independent of timing; fmt, git-core clippy and the git-core unit tests were run again.
+- Not verified: Windows and macOS; a real SSH server; the app was not run (no visible change).

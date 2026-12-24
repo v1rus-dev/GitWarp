@@ -39,3 +39,5 @@
 - PLAN: plan M2 — three items are follow-ups: git's quadratic pathspec matching, the memory of the squash check, unused API — no AC needs them.
 - ASSUMPTION: discarding an untracked nested repository will return an error instead of deleting it — deleting would destroy its history, and today the app reports success though nothing happened — use `git clean -ffd` in `discard` to delete it.
 - ASSUMPTION: a gitlink without a `.gitmodules` entry is left out of the submodule list — git cannot update it, so every action offered on it would fail — add it as `Uninitialized` in `submodule::list`.
+- ASSUMPTION: after git exits, output of a process it left behind is collected only until 500 ms of silence or 3 s in total, then read and discarded — what git wrote is already in the pipe, and closing the pipe would kill a hook's background job — change `DRAIN_IDLE` and `DRAIN_TOTAL` in `network.rs`.
+- ASSUMPTION: after a cancel the pipes are closed, so a process git left behind dies on its next write; this also holds for a token cancelled later, as in a bulk operation — the user asked to stop — return from the readers only on EOF.

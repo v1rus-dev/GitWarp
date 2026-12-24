@@ -286,8 +286,9 @@
       "acceptance": "Unix tests: cancel with a fake ssh that sleeps 30 s returns Cancelled in well under 10 s; a push whose hook leaves 'sleep 30' in the background returns success in well under 10 s with its ref results; the last stderr lines of a failing git are kept, and a ref line that arrives in the drain sets changed; a cancelled clone leaves no destination folder",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #7; network.rs run_streaming_inner, clone; tests/network_ops.rs. New sleeping processes in tests must end by themselves. See 'M2 - design' in architecture-plan.md",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M2.S3",
@@ -446,6 +447,14 @@
       "now": false,
       "text": "trusted_hosts_in in crates/git-core/src/ssh.rs runs one ssh-keygen per known_hosts line, 1.2 s for 300 hosts (audit G10, not in the M1.S8 acceptance). Speed of the SSH settings page only, no AC needs it. Fix: pick the shown line per host first, or fingerprint the file in one call.",
       "status": "followup"
+    },
+    {
+      "id": "F5",
+      "step": "M2.S2",
+      "milestone": "M2",
+      "now": false,
+      "text": "Cancel kills only the git process itself (network.rs run_streaming_inner). Its children are not killed: the per-remote 'git fetch' of 'fetch --all' and 'pull', submodule clones, and ssh. By code reading, not reproduced: they can run on after Cancelled is returned, until they next write to the closed pipe, so refs may still move or ssh may still ask for a password after the cancel. AC-3 (cancel) and AC-4 (prompts). A fix needs the process tree to be stopped on each OS without a new dependency.",
+      "status": "open"
     }
   ]
 }

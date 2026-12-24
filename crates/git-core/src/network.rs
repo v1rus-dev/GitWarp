@@ -7,13 +7,13 @@
 //! created.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{check_output, refs, Error, Git, Head, Repo, Result};
 
@@ -849,7 +849,8 @@ pub fn set_upstream(repo: &Repo, local: &str, remote: &str, branch: &str) -> Res
 /// Clones `options.url` into `options.dest`, reporting progress as it goes.
 ///
 /// Cancelling kills git and removes the destination folder when clone created
-/// it; an existing folder (git refuses those anyway) is left alone.
+/// it, retrying while a dying child still writes there; an existing folder (git
+/// refuses those anyway) is left alone.
 pub fn clone(
     git: &Git,
     options: &CloneOptions,
@@ -873,10 +874,30 @@ pub fn clone(
     cmd.arg("--").arg(&options.url).arg(&options.dest);
 
     let result = run_streaming(cmd, "clone", context, cancel, on_progress);
-    if result.is_err() && created && options.dest.exists() {
-        let _ = std::fs::remove_dir_all(&options.dest);
+    if result.is_err() && created {
+        remove_folder(&options.dest);
     }
     result
+}
+
+const REMOVE_LIMIT: Duration = Duration::from_secs(3);
+const REMOVE_PAUSE: Duration = Duration::from_millis(50);
+
+/// Removes `dir`, again for as long as a dying child of git keeps it non-empty
+/// or puts it back, up to [`REMOVE_LIMIT`].
+fn remove_folder(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    let deadline = Instant::now() + REMOVE_LIMIT;
+    loop {
+        let _ = std::fs::remove_dir_all(dir);
+        // Looked at only after a pause, so a folder recreated at once is seen.
+        thread::sleep(REMOVE_PAUSE);
+        if !dir.exists() || Instant::now() >= deadline {
+            return;
+        }
+    }
 }
 
 /// The per-file name of a repository URL, for the clone dialog's default.
@@ -905,19 +926,36 @@ pub fn remote_url(repo: &Repo, remote: &str) -> Result<Option<String>> {
     repo.remote_url(remote)
 }
 
+/// What the pipe readers send to the thread that runs the call.
+enum Event {
+    /// One line of stderr.
+    Line(String),
+    /// A raw chunk of stdout.
+    Stdout(Vec<u8>),
+}
+
+// A grandchild of git (ssh, a hook's background job) can hold a pipe open long
+// after git is gone, so nothing joins the readers and they may outlive the call.
+// Once a send fails nobody listens any more. After a cancel the reader returns,
+// which closes the pipe, so orphans of the killed git die on their next write.
+// Otherwise it keeps reading and discards until EOF: a hook's background job
+// that still writes to the pipe must not be killed by SIGPIPE.
+
 /// The feed half of the progress protocol: split git's stderr on `\r` and
 /// `\n`, because progress lines overwrite themselves.
 fn read_progress_lines<R: Read + Send + 'static>(
     mut reader: R,
-    tx: mpsc::Sender<String>,
-) -> thread::JoinHandle<()> {
+    tx: Sender<Event>,
+    cancel: CancelToken,
+) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut pending: Vec<u8> = Vec::new();
+        let mut listening = true;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => {
+                Ok(n) if listening => {
                     pending.extend_from_slice(&buf[..n]);
                     while let Some(index) = pending
                         .iter()
@@ -927,21 +965,117 @@ fn read_progress_lines<R: Read + Send + 'static>(
                         let text = String::from_utf8_lossy(&line[..line.len() - 1])
                             .trim_end()
                             .to_owned();
-                        if !text.is_empty() && tx.send(text).is_err() {
-                            return;
+                        if !text.is_empty() && tx.send(Event::Line(text)).is_err() {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            listening = false;
+                            pending.clear();
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(_) => break,
             }
         }
         if !pending.is_empty() {
             let text = String::from_utf8_lossy(&pending).trim_end().to_owned();
             if !text.is_empty() {
-                let _ = tx.send(text);
+                let _ = tx.send(Event::Line(text));
             }
         }
-    })
+    });
+}
+
+/// Sends git's stdout on in raw chunks.
+fn read_stdout<R: Read + Send + 'static>(mut reader: R, tx: Sender<Event>, cancel: CancelToken) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut listening = true;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if listening && tx.send(Event::Stdout(buf[..n].to_vec())).is_err() {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        listening = false;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// What a running call has gathered from its events so far.
+#[derive(Default)]
+struct Collector {
+    outcome: NetworkOutcome,
+    last_emitted: Option<(String, Option<f32>)>,
+    stdout: Vec<u8>,
+}
+
+impl Collector {
+    fn take(&mut self, event: Event, on_progress: &mut impl FnMut(Progress)) {
+        let line = match event {
+            Event::Line(line) => line,
+            Event::Stdout(chunk) => {
+                self.stdout.extend(chunk);
+                return;
+            }
+        };
+        let progress = parse_progress(&line);
+        let key = (progress.text.clone(), progress.percent);
+        if self.last_emitted.as_ref() != Some(&key) {
+            self.last_emitted = Some(key);
+            on_progress(progress);
+        }
+        if !line.contains('%') {
+            let moved_ref = line.contains("->")
+                || line.contains("[new ")
+                || line.contains("[deleted]")
+                || line.contains("forced update");
+            if moved_ref {
+                self.outcome.changed = true;
+            }
+            if self.outcome.lines.len() < 200 {
+                self.outcome.lines.push(line);
+            }
+        }
+    }
+
+    fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// How often the running child and the cancel flag are looked at.
+const POLL: Duration = Duration::from_millis(50);
+// What git itself wrote is already in the pipe when it exits, so these waits are
+// only for the reader threads: a pipe may stay open for much longer.
+const DRAIN_IDLE: Duration = Duration::from_millis(500);
+const DRAIN_TOTAL: Duration = Duration::from_secs(3);
+
+/// Collects what is left after git exited, without waiting for EOF forever.
+fn drain(
+    events: &Receiver<Event>,
+    collector: &mut Collector,
+    on_progress: &mut impl FnMut(Progress),
+) {
+    let deadline = Instant::now() + DRAIN_TOTAL;
+    loop {
+        let wait = DRAIN_IDLE.min(deadline.saturating_duration_since(Instant::now()));
+        // A zero wait would still take queued events, without end under a
+        // grandchild that never stops writing.
+        if wait.is_zero() {
+            return;
+        }
+        match events.recv_timeout(wait) {
+            Ok(event) => collector.take(event, on_progress),
+            Err(_) => return,
+        }
+    }
 }
 
 /// Runs `cmd` with `--progress` and streams its stderr.
@@ -982,64 +1116,38 @@ fn run_streaming_inner(
     let Some(stderr) = child.stderr.take() else {
         return (Err(Error::Parse("git stderr")), String::new());
     };
-    let stdout_reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stdout.read_to_string(&mut text);
-            text
-        })
-    });
-    let (line_tx, line_rx) = mpsc::channel();
-    let reader = read_progress_lines(stderr, line_tx);
+    let (tx, events) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        read_stdout(stdout, tx.clone(), cancel.clone());
+    }
+    // The only other sender goes to this reader, so `Disconnected` means that
+    // both pipes are closed.
+    read_progress_lines(stderr, tx, cancel.clone());
 
-    let mut outcome = NetworkOutcome::default();
-    let mut last_emitted: Option<(String, Option<f32>)> = None;
-    let mut cancelled = false;
-    loop {
+    let mut collector = Collector::default();
+    let status = loop {
         if cancel.is_cancelled() {
-            cancelled = true;
             let _ = child.kill();
-            break;
+            let _ = child.wait();
+            return (Err(Error::Cancelled { command }), collector.stdout_text());
         }
-        match line_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => {
-                let progress = parse_progress(&line);
-                let key = (progress.text.clone(), progress.percent);
-                if last_emitted.as_ref() != Some(&key) {
-                    last_emitted = Some(key);
-                    on_progress(progress.clone());
-                }
-                if !line.contains('%') {
-                    let moved_ref = line.contains("->")
-                        || line.contains("[new ")
-                        || line.contains("[deleted]")
-                        || line.contains("forced update");
-                    if moved_ref {
-                        outcome.changed = true;
-                    }
-                    if outcome.lines.len() < 200 {
-                        outcome.lines.push(line);
-                    }
-                }
-            }
+        // Asked on every turn: a grandchild that writes all the time would
+        // otherwise keep the loop alive.
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Err(error) => break Err(error),
+            Ok(None) => {}
+        }
+        match events.recv_timeout(POLL) {
+            Ok(event) => collector.take(event, on_progress),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            // git may close its pipes and still run; do not spin meanwhile.
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(10)),
         }
-    }
-    let status = child.wait();
-    let _ = reader.join();
-    let stdout = stdout_reader
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    // Drain the tail that arrived while we were waiting for the child.
-    while let Ok(line) = line_rx.try_recv() {
-        if !line.contains('%') && outcome.lines.len() < 200 {
-            outcome.lines.push(line);
-        }
-    }
-    if cancelled {
-        return (Err(Error::Cancelled { command }), stdout);
-    }
+    };
+    drain(&events, &mut collector, on_progress);
+    let stdout = collector.stdout_text();
+    let outcome = collector.outcome;
     let result = match status {
         Ok(status) if status.success() => Ok(outcome),
         Ok(status) => Err(Error::Git {
@@ -1174,5 +1282,62 @@ mod tests {
         assert_eq!(refs[3].summary, "[rejected] (non-fast-forward)");
         assert!(parse_porcelain("To x\nDone\n").is_empty());
         assert!(parse_porcelain("").is_empty());
+    }
+
+    #[test]
+    fn drain_counts_a_ref_line_that_was_still_queued() {
+        let (tx, events) = mpsc::channel();
+        let line = " * [new branch]      main -> main";
+        tx.send(Event::Line(line.to_owned())).unwrap();
+        drop(tx);
+
+        let mut collector = Collector::default();
+        drain(&events, &mut collector, &mut |_| {});
+
+        assert!(collector.outcome.changed);
+        assert_eq!(collector.outcome.lines, [line]);
+    }
+
+    #[test]
+    fn drain_returns_while_a_pipe_is_still_open() {
+        let (tx, events) = mpsc::channel();
+        tx.send(Event::Line("one".to_owned())).unwrap();
+        tx.send(Event::Line("two".to_owned())).unwrap();
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let mut collector = Collector::default();
+            drain(&events, &mut collector, &mut |_| {});
+            done_tx.send(collector.outcome.lines).unwrap();
+        });
+
+        let lines = done.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        assert_eq!(lines, ["one", "two"]);
+        drop(tx);
+    }
+
+    #[test]
+    fn a_folder_that_is_still_written_to_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let writer = thread::spawn({
+            let dir = dir.clone();
+            move || {
+                let end = Instant::now() + Duration::from_millis(300);
+                let mut n = 0;
+                while Instant::now() < end {
+                    // Fails once the folder is gone.
+                    let _ = std::fs::write(dir.join(n.to_string()), "x");
+                    n += 1;
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        remove_folder(&dir);
+        writer.join().unwrap();
+
+        assert!(!dir.exists());
     }
 }
