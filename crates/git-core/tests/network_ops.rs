@@ -806,12 +806,20 @@ fn multi_push_gives_the_hooks_reason_for_a_declined_target() {
     let (open_target, declining) = (bare(), bare());
     let hook = declining.path().join("hooks/pre-receive");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    // A shell writes the hook: a write handle in this process could leak into
+    // a child of a parallel test and make running it fail with ETXTBSY.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+            .arg(&hook)
+            .arg("#!/bin/sh\nexit 1\n")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
+    #[cfg(not(unix))]
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     let urls = urls_of(&[declining.path(), open_target.path()]);
     let outcome = run_each(&repo, &urls, "main");
     assert_eq!(

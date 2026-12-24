@@ -329,3 +329,8 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - CPU time of the app process, ms, median of 3 runs, 120 wheel events at 0.1 s each, old → new: sidebar 7220 → 3230; history 11090 → 4510; commit files 7480 → 2190; Changes list 11700 → 1770; split diff (with the 2,000-file list beside it) 11700 → 1830. The old build was CPU-bound in most of these, so its figures are lower bounds. Software rendering is included: compare the builds, not the absolute values. Activity hover CPU was not measured (no scroll there).
 - Verified: fmt, clippy `-D warnings`, `cargo test -p app` (1128 passed, 1 ignored), `cargo test -p ui`, `cargo build -p ui --examples`. Screenshots were not kept in git; the worktree, profiles and build folders were removed.
 - Not verified: Windows and macOS; a real GPU and window manager (Wayland); light theme.
+
+### M4.S12 — Stop tests failing with 'Text file busy'
+- A `sh` process now writes the scripts of `git::tests::hung_executable_times_out`, `merge_ops` `rejecting_pre_merge_commit_hook_is_a_stopped_merge` and `network_ops` `multi_push_gives_the_hooks_reason_for_a_declined_target` (on Unix; Windows keeps `fs::write`). Assertions unchanged, no product code.
+- Verified: fmt, clippy `-p git-core --all-targets -D warnings`, `cargo test -p git-core` (all passed), 400 runs of the `git::` and `ssh::` unit tests with 0 failures (before: 18 of 400).
+- Not verified: Windows and macOS.

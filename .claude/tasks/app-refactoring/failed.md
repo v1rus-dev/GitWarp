@@ -62,3 +62,6 @@ The harness denied 1 tool call(s): Bash. Find a path that does not need them, or
 ## 2026-12-24 10:06 — M4.S4, session 52 (runner)
 
 The harness denied 1 tool call(s): Bash. Find a path that does not need them, or mark the step blocked.
+## 2026-12-24 14:03 — M4.S12, session 61 (runner)
+
+The harness denied 1 tool call(s): Bash. Find a path that does not need them, or mark the step blocked.

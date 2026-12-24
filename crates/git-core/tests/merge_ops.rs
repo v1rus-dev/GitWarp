@@ -623,12 +623,18 @@ fn merge_no_commit_from_config_is_a_stopped_merge() {
 #[cfg(unix)]
 #[test]
 fn rejecting_pre_merge_commit_hook_is_a_stopped_merge() {
-    use std::os::unix::fs::PermissionsExt;
     let (tmp, repo) = diverged();
     let hook = repo.git_dir().join("hooks").join("pre-merge-commit");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    // A shell writes the hook: a write handle in this process could leak into
+    // a child of a parallel test and make running it fail with ETXTBSY.
+    let out = Command::new("sh")
+        .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+        .arg(&hook)
+        .arg("#!/bin/sh\nexit 1\n")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
     assert_eq!(
         repo.merge("side", MergeType::NoFastForward).unwrap(),
         MergeOutcome::Stopped {

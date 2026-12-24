@@ -834,8 +834,9 @@
       "acceptance": "No test in crates/ runs, directly or as a git hook, a script that the test process itself wrote through an open file handle; hung_executable_times_out passes in 100 consecutive runs of the git and ssh unit tests of git-core (before: 18 failures in 400 runs); every assertion of the changed tests is as before and no product code changes",
       "check": "cargo fmt --all -- --check && cargo clippy -p git-core --all-targets -- -D warnings && cargo test -p git-core && for i in $(seq 100); do cargo test -q -p git-core --lib -- git:: ssh:: >/dev/null || exit 1; done",
       "notes": "crates/git-core/src/git.rs hung_executable_times_out; the same pattern for hooks in tests/network_ops.rs multi_push_gives_the_hooks_reason_for_a_declined_target (also runs on Windows, keep it so) and tests/merge_ops.rs rejecting_pre_merge_commit_hook_is_a_stopped_merge. Let `sh` write the script, as open_with_git_2_38 in tests/branch_calls.rs. No retry in the test or in Git::probe. See 'M4 - found work' in architecture-plan.md",
-      "status": "todo",
-      "from": "F8"
+      "status": "done",
+      "from": "F8",
+      "attempts": 1
     }
   ],
   "found": [

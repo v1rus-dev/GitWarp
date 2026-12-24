@@ -544,11 +544,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hung_executable_times_out() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("git");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 5\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A shell writes the script: a write handle in this process could leak
+        // into a child of a parallel test and make running it fail with ETXTBSY.
+        let out = Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+            .arg(&script)
+            .arg("#!/bin/sh\nexec sleep 5\n")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
         let started = Instant::now();
         let err = Git::probe(script, GitSource::Custom, Duration::from_millis(200)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
