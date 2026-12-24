@@ -1,3 +1,4 @@
+use super::layout::{label_extra_width, TOOLBAR_LABELS};
 use super::*;
 use crate::test_support::{commit_file as commit, run_git, set_settings};
 use gpui::px;
