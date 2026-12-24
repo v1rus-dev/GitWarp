@@ -839,6 +839,312 @@
       "status": "done",
       "from": "F8",
       "attempts": 1
+    },
+    {
+      "id": "M5.S1",
+      "milestone": "M5",
+      "title": "Move the tests of the seven largest files out",
+      "after": [],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view, history_view, changes_view, project_session, sidebar, conflict_editor and welcome have '#[cfg(test)] mod tests;' and a <module>/tests.rs; full test paths are identical to before; no string literal and no assertion differs; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #1. One commit per file. Cut by script, indent with rustfmt only. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S2",
+      "milestone": "M5",
+      "title": "Share the test fixtures",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "test_support.rs has run_git, commit_file, set_settings and open_test_window; the local git, commit, settings and window helpers that did the same are gone from the test code of app; helpers with their own author, date, email or watcher needs remain and are listed in progress.md; no assertion and no product code changes",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #5. Compare each local helper with its replacement before swapping: add -A or one file, author name, machine git configuration. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S3",
+      "milestone": "M5",
+      "title": "Draw diff rows in one place",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "diff_rows.rs holds the row renderer and neither repo_view.rs nor changes_view.rs has its own copy; row ids, debug selectors and the fill of a missing half are as before in each pane; a test shows that styled_diff_text without spans gives the runs of the old emphasized_text for multi-byte text, with ranges at the start, middle and end",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #2. First commit: move the copy of repo_view.rs. Second: let changes_view.rs use it. Keep render_unified_rows in ChangesView. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S4",
+      "milestone": "M5",
+      "title": "Split sidebar.rs",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "sidebar/menu.rs, sidebar/tree.rs and sidebar/worktree_panel.rs hold the units of the design; callers outside sidebar are unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #3. One commit per unit. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S5",
+      "milestone": "M5",
+      "title": "Move the conflict model out of the editor",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "conflict_editor/model.rs holds the pure model and names no ui or gpui item; box_style is a free function in conflict_editor.rs; the model's tests are in conflict_editor/model/tests.rs; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #4. Change box_style in a commit of its own, before the move. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S6",
+      "milestone": "M5",
+      "title": "Merge the small duplicates",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "unix_now, the raw git text and the labelled field each exist once (the field of worktree_dialog.rs excepted); a pull request field still drops an empty help text and a ref dialog field still works without a control, each with a test; no allow(dead_code) is left on updater::verify and worktrees_model; the two doc comments are on the right items",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #14 without its optional part, and #12. One commit per item. Submenu in app_menu.rs keeps its allow. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S7",
+      "milestone": "M5",
+      "title": "One folder picker and Locate check",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "folder_picker.rs is the only place in app that calls prompt_for_paths, shows the picker-failed toast and shows the Locate error toasts; prompt and error text keys of each caller are unchanged, with the worktree dialog's own error key; existing Locate and picker tests pass, with a test for each failed LocateOutcome if there is none",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #8. open_dialog.rs, new_project_dialog.rs, clone_dialog.rs, add_repo_dialog.rs, workspace.rs, worktree_dialog.rs, welcome.rs, project_session.rs. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S8",
+      "milestone": "M5",
+      "title": "Move toolbar geometry and hosting out of repo_view.rs",
+      "after": [
+        "M5.S1",
+        "M5.S3"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view/layout.rs and repo_view/hosting.rs hold the units of the design; callers outside repo_view are unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #6, 6a and 6b. One commit each. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S9",
+      "milestone": "M5",
+      "title": "Move the details dock out of repo_view.rs",
+      "after": [
+        "M5.S1",
+        "M5.S3"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view/details_dock.rs holds loading and drawing of the commit details; the tests for superseded reads and the virtual file list pass unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #6, 6c. After S3, or the diff rows would move twice. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S10",
+      "milestone": "M5",
+      "title": "Split history_view.rs",
+      "after": [
+        "M5.S1",
+        "M5.S6"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "history_view/columns.rs, row_menu.rs and render.rs hold the units of the design; loading, paging, selection, filters and search are still in history_view.rs; callers outside are unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #7. One commit per unit. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S11",
+      "milestone": "M5",
+      "title": "Split welcome.rs and project_session.rs",
+      "after": [
+        "M5.S1",
+        "M5.S7"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "welcome/init_dialog.rs, welcome/recent_row.rs, project_session/bulk.rs and project_session/folder.rs hold the units of the design; callers outside are unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #9 and #10. One commit per unit. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S12",
+      "milestone": "M5",
+      "title": "Give the settings state its own module and reader",
+      "after": [
+        "M5.S1"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "app_settings.rs holds the settings global, its save queue and their tests; callers still use crate::AppSettings and crate::update_settings; reads whose fallback equals the default go through read_settings; the reads the design excludes are unchanged; a test shows read_settings gives the defaults without the global",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #11. Two commits: the move, then the reads. The settings tests of main.rs keep their names. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S13",
+      "milestone": "M5",
+      "title": "Move network jobs out of repo_view.rs",
+      "after": [
+        "M5.S8"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view/network.rs holds the units of the design; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #6, 6d. Do not touch the order of job_finished and result handling. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S14",
+      "milestone": "M5",
+      "title": "Move watching and parking out of repo_view.rs",
+      "after": [
+        "M5.S8"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view/watch.rs holds the units of the design; ParkState is still reachable as crate::repo_view::ParkState; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #6, 6e. The cfg!(test) check in start_watcher stays. The live watcher is looked at in S18. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S15",
+      "milestone": "M5",
+      "title": "Move ref actions out of repo_view.rs",
+      "after": [
+        "M5.S8"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view/ref_actions.rs holds the units of the design; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #6, 6f. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S16",
+      "milestone": "M5",
+      "title": "Move the sidebar pane out of repo_view.rs",
+      "after": [
+        "M5.S8"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "repo_view/sidebar_pane.rs holds the units of the design; sidebar_tree.rs is unchanged; the redraw and cache tests of the sidebar pass unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #6, 6g. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S17",
+      "milestone": "M5",
+      "title": "Move the drawing of Changes out of changes_view.rs",
+      "after": [
+        "M5.S1",
+        "M5.S3"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "changes_view/render.rs holds the units of the design; staging, reading and selection are still in changes_view.rs; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
+      "notes": "audit/architecture.md #13. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M5.S18",
+      "milestone": "M5",
+      "title": "Look at the running app after the split",
+      "after": [
+        "M5.S2",
+        "M5.S3",
+        "M5.S4",
+        "M5.S5",
+        "M5.S6",
+        "M5.S7",
+        "M5.S8",
+        "M5.S9",
+        "M5.S10",
+        "M5.S11",
+        "M5.S12",
+        "M5.S13",
+        "M5.S14",
+        "M5.S15",
+        "M5.S16",
+        "M5.S17"
+      ],
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "acceptance": "progress.md records, for the build at M5's start commit and the current one, with a throwaway profile and a generated repository, whether these look the same: History, Changes and commit details with unified and split diffs, the sidebar, Welcome with an unavailable recent entry, and the New project, Create pull request and Create branch dialogs with an error showing; that Welcome, Clone and Add worktree each show their picker-failed text; and that the current build shows a file edit and a commit made from outside without a click. Differences that M5 caused are fixed with a test; what cannot be shown here gets a Not verified line with the reason; the developer's profile, keychain and SSH files are not touched",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh && cargo test -p ui && cargo build -p ui --examples",
+      "notes": "'Look at it' in the design; the set-up is in the M4 design and in progress.md under M4.S11. Build the old commit (7ed6c68) in a git worktree outside the repository under $TMPDIR and remove it afterwards. Keep screenshots out of git. Stop only processes you started. The commit may contain only notes. See 'M5 - design' in architecture-plan.md",
+      "status": "todo"
     }
   ],
   "found": [

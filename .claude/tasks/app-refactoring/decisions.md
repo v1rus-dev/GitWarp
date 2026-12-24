@@ -90,3 +90,11 @@
 - ASSUMPTION: done in M4.S11: a test for the end of the Changes file lists — M4.S6 also fixed rows cut off under the next group header, seen only on screen; the change in scrollbar position is kept as part of that fix — remove the test to reverse.
 - PLAN: replan M4 — added S12 (F8): tests no longer run a script the test process wrote itself — reproduced, 18 failures in 400 runs with "Text file busy"; it can turn the full gate red at random (AC-7).
 - PLAN: replan M4 — F9 (the side-by-side diff in Changes does not fill its pane) is a follow-up — older than M4, no AC names it, and the fix changes the look.
+
+## M5 — Structure
+- PLAN: plan M5 — 18 steps for A1–A14 in the audit's order — all hold in the code after M4; units are named by symbol, because the audit's line numbers are old. No found entry was open.
+- PLAN: plan M5 — A14 and A12 share a step, and so do 6a/6b and A9/A10 — each unit still gets its own commit, but alone they are too small for a session.
+- PLAN: plan M5 — S18 looks at the running app — tests do not exercise the live watcher moved in S14, the native picker or the look of the shared diff rows and form fields.
+- PLAN: plan M5 — `stash_then_checkout` does not move to `git-core` — optional in the audit, no AC needs it; it is in `followups.md`.
+- ASSUMPTION: M5 moves code verbatim with a script instead of Edit/Write; hand-written changes still use Edit — retyping about 11,000 lines of tests and 8,000 lines of code can change them silently — ask for Edit-only moves to reverse.
+- ASSUMPTION: moves are proved by two helpers in `audit/`: `m5-tests.sh` (no test of the start of M5 is gone; part of each step's check) and `m5-moved.py` (token balance between two commits; read by the session) — the test suite alone does not notice a lost test — delete them after the mission.

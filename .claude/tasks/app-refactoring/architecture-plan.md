@@ -154,3 +154,68 @@ F8 was reproduced on 2026-12-24: 400 runs of the `git::` and `ssh::` unit tests 
 Cause: `fs::write` opens the script for writing in the test process. A test on another thread that forks at that moment hands the handle to its child until the child's `exec`, and running the script meanwhile fails with ETXTBSY. The product is not affected: `Git::probe` never runs a file it has just written, so it gets no retry.
 
 Fix: a separate `sh` process writes the script, as the other git-core tests do since M2. The test process then never holds a write handle. The hooks written in `network_ops.rs` and `merge_ops.rs` have the same pattern. They have not been seen failing, but git runs them in the same way. `run.sh` in `partial_staging.rs` is never executed and stays.
+
+## M5 — design
+Checked on 2026-12-24 in the code after M4. All findings hold; the line numbers in the audit are old, so units are named by symbol here. Files are in `crates/app/src`. No new feature, text or look; no logic change except the merges named below.
+
+**How to move code (every step).**
+- Move text verbatim with a script that cuts by line range, not by retyping it: retyping thousands of lines risks silent changes. Then fix visibility and imports by hand with Edit. A script must not remove indentation itself: it would change multi-line string literals. Write the block as it is and let `rustfmt` indent it. Tried on `welcome.rs`: literals stay whole.
+- Keep `foo.rs`, add `foo/bar.rs`. A child sees the private items and fields of its ancestors. An item that the parent, a sibling or `tests` uses gets `pub(super)`; something used outside the module keeps its visibility and is re-exported from `foo.rs`, so callers do not change. Fields that the parent builds or reads get `pub(super)`.
+- An import that only `tests` still needs moves into the tests file. No `allow`.
+- Doc comments, section comments and `cfg(test)` helpers move with their code. Tests stay in the module's `tests.rs` unless a step says otherwise.
+- One unit per commit, `[app-refactoring] <step>: Move <unit>`; a step may have several. A logic change never shares a commit with a move.
+- Proof of a move: `python3 audit/m5-moved.py <commit before>` (path relative to this folder, run from the repository root) prints every token gained or lost in the crate. Only visibility, `mod`, `use`, `impl` headers, `Self::`/`super::` paths, module comments and braces changed by `rustfmt` may appear; explain anything else. Read `git diff --color-moved=dimmed-zebra` for the order. Give the result in `progress.md`.
+- `audit/m5-tests.sh` fails when a test that existed at the start of M5 (1,132 in `app`) is gone. It compares names without the module path.
+
+**Tests out of the big files (A1; step S1).** `mod tests` of `repo_view`, `history_view`, `changes_view`, `project_session`, `sidebar`, `conflict_editor` and `welcome` becomes `#[cfg(test)] mod tests;` with `<module>/tests.rs`. One commit per file.
+
+**Fixtures (A5; step S2).** In `test_support.rs`: `run_git(dir, args) -> String` (today's private `run_git_in`), `commit_file(dir, file, message) -> String` (adds one file, returns the hash), `set_settings(cx, Settings)` and `open_test_window(cx, size, build)`. Replace a local helper only where it does the same.
+- `TempRepo::commit` runs `add -A`; most local helpers add one file. Do not swap them blindly.
+- `run_git_in` ignores the machine's git configuration and commits as "Test"; the local helpers use "Test User" and the machine's configuration. A test that asserts the author, date or email keeps its own values (`welcome_activity.rs` `commit`, the `commit_at` helpers).
+- `repo_watch.rs` keeps its own calls: they test the watcher against plain git (`GIT_OPTIONAL_LOCKS`). `main.rs` keeps its literals with `save_in_flight`/`dirty`. No assertion changes.
+
+**Diff rows (A2; step S3).** New `diff_rows.rs` with the three `DIFF_*` constants, `diff_note`, `diff_width`, `split_width`, `diff_row`, `diff_gutter`, `diff_marker`, `split_row`, `split_gutter`, `split_content`, `styled_diff_text`, `token_color`, `diff_text_run`. Compared line by line: the copies differ only in these points, which become parameters of `split_row`:
+- row id `split-row-` with a debug selector in details, `changes-split-row-` without one in Changes;
+- a missing half is `pattern_slash(colors.active, 1., 5.)` in details, `colors.hover` in Changes;
+- Changes has no syntax colours: pass `Highlighted::default()`, not colours of its own.
+`emphasized_text` goes; `styled_diff_text` with empty spans gives the same runs, except for a range that is not on a char boundary, which it skips. The old code would make invalid runs there. Add a test with multi-byte text. `render_unified_rows` stays in `ChangesView`.
+
+**Sidebar (A3; step S4).** `sidebar/menu.rs`: `SidebarMenuEntry` to `with_create_pull_request`. `sidebar/tree.rs`: `sidebar_nodes` to the second `impl TagRun`, with `RemoteDisplays`. `sidebar/worktree_panel.rs`: `worktree_panel_rows` to `worktree_row`. `Section`, `Expansion`, `SidebarExtras`, `read_sidebar_extras`, `commit_for` and the re-exports stay. `sidebar_tree.rs` (the cached view) is another thing: say so in the module comments, do not move it.
+
+**Conflict model (A4; step S5).** `conflict_editor/model.rs`: `Cells` to `TextState`, up to `enum Load`. `TextState::box_style` returns theme colours: it becomes a free function in `conflict_editor.rs`, and the model has no `ui` or `gpui` types. The tests of the model go to `conflict_editor/model/tests.rs`; those of the view stay.
+
+**Small duplicates (A14, A12; step S6).** One commit each:
+- `unix_now` moves from `history_view.rs` to `format.rs`; the wrapper in `hosting_status.rs` goes; all callers use `crate::format::unix_now`.
+- `git_text` in `pr_logic.rs` equals `raw_output` in `error_dialog.rs`: keep `raw_output`. Leave `git_cause` and `git_message`.
+- `updater.rs` `verify` and `RepositoryView::worktrees_model` are called only by tests: `#[cfg(test)]` instead of `allow(dead_code)`.
+- Doc comments on the wrong item: "One event from the worker" (on `JobMeta`, belongs to `NetworkEvent`) and "A repository's job ended" (on `clear_failure`, belongs to `bulk_repo_done`).
+- `form_field.rs` with the `field_shell` of `new_project_dialog.rs`, used by all its callers, `create_pr_dialog.rs` `field` and `ref_dialog.rs` `field_shell`. The first drops an empty help text, the second always has the star and may have no control: keep both. `worktree_dialog.rs` `field` lays its errors out differently and stays.
+`stash_then_checkout` stays in the app: moving it to `git-core` is optional in the audit and serves no AC.
+
+**Folder picker and Locate (A8; step S7).** New `folder_picker.rs`: `Browse`, `pick_folder(prompt, cx)`, `picker_failed`, `LocateOutcome`, `locate_outcome`, and one function that shows the toast of a failed `LocateOutcome` (both copies use the same three texts). `PickerOutcome` and `locate_picker_failed` in `welcome.rs` go.
+- Prompts stay per caller: `welcome.init.open` (today's `pick_folder`, project Locate too), `welcome.init.picker_prompt`, `welcome.recent.picker_prompt` with the name, `worktrees.dialog.picker_prompt`. The worktree dialog keeps `worktrees.dialog.picker_error`.
+- Before the change the prompt is built before the picker opens; keep that. Do not merge `InitDialog` with `OpenRepoDialog`.
+
+**`repo_view.rs` (A6; steps S8, S9, S13–S16).** The 106-odd fields stay private in `RepositoryView` and are not regrouped. Calls between clusters were counted in the current code; the compiler has the last word.
+- `layout.rs` (S8): `TOOL_H`, `ToolbarLayout` to `effective_sidebar_width`. `TOOL_H` is used elsewhere.
+- `hosting.rs` (S8): the second `impl RepositoryView` (`hosting_sync` to `render_checks`) and `From<&HostingState> for HostingView`.
+- `details_dock.rs` (S9): `sync_details` to `set_diff`, `render_details` to `render_split_rows`, `full_message_text`, `muted_note`, `meta_row`.
+- `network.rs` (S13): `NetworkActivity`, `JobMeta`, `JobEnv`, `NetworkEvent`, `NetworkRun`, the `BACKGROUND_FETCH_*`, `ACTIVATION_FETCH_MIN` and `NETWORK_POLL` constants, `ci_status_enabled`, `background_fetch_*`, `first_fetch_delay`, `fetch_due`, `follow_with_push`, `error_dialog_remedy`, `fetch_on_activation`, `start_background_fetch` to `show_push_result`.
+- `watch.rs` (S14): `ReloadStamp`, `ParkState` (used outside), `CheckStart`, `CheckOutcome`, `CatchUp` with their functions, the `WATCH_*` and `QUIET_CHANGES_MIN` constants, `on_window_activated`, `note_reload`, `schedule_watcher`, `park`, `resume`, `reapply_view_settings`, `is_evictable`, `check_external_changes` to `rebaseline_fingerprint` except `note_fetched`, and `ref_snapshot`, `Fingerprint`, `read_fingerprint`, `ReloadDecision`, `decide_reload`. `start_watcher` does nothing under `cfg!(test)`: the tests do not see the live watcher, S18 does.
+- `ref_actions.rs` (S15): `SWITCH_STASH`, `stash_then_checkout`, `RefChange`, `Cause`, `ref_change_for_dialog`, `handle_history_action` to `show_git_error`.
+- `sidebar_pane.rs` (S16): `toggle_node` to `run_sidebar_action`, the worktree panel methods, `sync_sidebar_filter`, `ensure_sidebar`, `start_sidebar`, `set_sidebar_extras`, `render_sidebar` to `sidebar_rows`, `SidebarKey`. The five methods `sidebar_tree.rs` calls stay `pub(crate)`.
+- Stays: the struct, `new`, `Render`, actions, toolbar, menus, palette, accounts (`host_links` to `default_remote_name`), create-PR glue, status bar.
+
+**`history_view.rs` (A7; step S10).** `history_view/columns.rs`: the geometry and badge constants, `BadgeSpec`, `BadgeFit`, `badge_overflow`, `build_badges`, `measure_badge`, `Columns`, `ResizeColumn`, `columns`, the `clamp_*` functions, `fit_width` (used outside), `clipped_lanes`. `history_view/row_menu.rs`: `push_row_action` to the end of `impl RowMenu`. `history_view/render.rs`: `render_graph_header` to `status_strip`, `render_at`, and the text and skeleton helpers from `BodyText` on. `PAGE`, `SEARCH_DEBOUNCE`, `CLOCK_INTERVAL` and `STARTER_GITIGNORE` stay, and so do loading, paging, selection, filters, search and `next_page`, `layout_day`, `layout_branch`: they share generation counters, and splitting them would hide the ordering rules.
+
+**`welcome.rs` and `project_session.rs` (A9, A10; step S11).** `welcome/init_dialog.rs`: `InitDialog` and `build_init_dialog`. `welcome/recent_row.rs`: `RowPlace`, `render_recent_row`, `inline_actions`, `folder_icon`, `branch_cell`, `RowMenu`, `MenuCommand`, `row_menu_entries`; `footer_link` between them stays. `project_session/bulk.rs`: `start_bulk` to `open_bulk_details`. `project_session/folder.rs`: `found_banner`, `open_add_dialog` to `finish_locate`. Switching, eviction and chrome pushing stay.
+
+**Settings state (A11; step S12).** `app_settings.rs` with `AppSettings`, `update_settings`, `save_settings`, `finish_save`, `flush_settings` and their tests; `main.rs` re-exports them, so `crate::AppSettings` stays. The fields are private to the crate root today, so every module sees them; after the move `settings` needs `pub(crate)`, the others only as far as tests need. `save_then_update` belongs to the quit sequence and stays with its test.
+Second commit: `read_settings(cx, |settings| …)` with `Settings::default()` as the fallback. Convert a read only where the fallback equals the default (`MONO` is 12 px, the same as the default). Do not convert:
+- `Render` in `repo_view.rs`, `settings.dock.is_none()`: missing gives `false`, the default would give `true`;
+- `reapply_view_settings`, `update_check.rs` (both) and `worktrees_model.rs` `merge_stored_recency`: a missing global means "do nothing";
+- `account_settings`, `key_cap`: they borrow from the global.
+
+**Changes drawing (A13; step S17).** `changes_view/render.rs`: `render_merge_banner`, `render` to `render_commit_box`, the row helpers only they use. Staging, reading, `open_conflict_menu` and `reveal_conflict_row` stay.
+
+**Look at it (step S18).** As M4.S11, under Xvfb with a throwaway profile: compare the build of M5's start (`7ed6c68`) with the current one. New to look at: split and unified diffs in both panes; the three dialogs that use `form_field.rs` with an error showing; the "picker failed" toast (without a portal the picker fails, so Welcome, Clone and Add worktree each show their text); the live watcher after a file edit and a commit from outside.

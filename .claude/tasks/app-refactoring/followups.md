@@ -36,3 +36,6 @@
 
 ## From M4
 - F9 (from M4.S11, older than M4): in Changes the side-by-side diff does not fill its pane: at 1200x800 both halves are about 165 px wide and about 320 px on the right stay empty. Cause, read in code: `render` in `changes_view.rs` takes a fixed 560 px off the window width instead of the space the sidebar and the files column really take, and `split_width` uses the result as the row width. Fix: pass the pane's real width. It changes the look, so it is not part of this mission (AC-7).
+
+## From the M5 planning
+- `stash_then_checkout` is git policy and would fit `git-core`, made generic over the closure's return type, with its two tests (audit A14, optional). No AC needs it.
