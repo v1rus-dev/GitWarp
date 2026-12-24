@@ -171,3 +171,11 @@
 ## 2026-12-24 — close:M2, session 29
 Milestone review: PASS (`finalize-M2.md`). Fixed: pipe of a cancelled submodule update stays open; `NotRemoved` only for nested repositories; test for the `read_blobs` stderr drain. Full M2 check green (1824 tests).
 Not verified: Windows and macOS; a real git 2.31.
+
+## M3 — App services
+
+### M3.S1 — Coalesce quiet status refreshes in Changes
+- `changes_view.rs`: `refresh_quiet` during a read or an action only marks a further read; the running answer is applied, then one read starts. `refresh()` still supersedes; an action's own status clears both marks; a failed action or commit runs the wanted read.
+- Tests: 5 in `changes_view.rs`; the five-calls one was seen failing on the old logic (5 reads), as reported by the implementer. The error path of `finish_commit` has no test of its own.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1006 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; the app was not run (no visible change).

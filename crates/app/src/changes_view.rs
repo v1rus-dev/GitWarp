@@ -230,6 +230,14 @@ pub struct ChangesView {
     git: Result<Arc<Git>, Arc<Error>>,
     state: StatusState,
     generation: u64,
+    /// The generation of the running status read, unless a newer status has
+    /// taken its place.
+    in_flight: Option<u64>,
+    /// A quiet refresh was asked for while it could not start.
+    again: bool,
+    /// Status reads started, for tests.
+    #[cfg(test)]
+    reads: usize,
     selection: Option<Selection>,
     diff: DiffState,
     diff_generation: u64,
@@ -313,6 +321,10 @@ impl ChangesView {
             git,
             state: StatusState::Loading(None),
             generation: 0,
+            in_flight: None,
+            again: false,
+            #[cfg(test)]
+            reads: 0,
             selection: None,
             diff: DiffState::Empty,
             diff_generation: 0,
@@ -446,12 +458,18 @@ impl ChangesView {
 
     /// [`Self::refresh`] for changes made outside the app: the loaded state
     /// stays on screen (no `Loading` flash, no empty list) and a status equal
-    /// to the shown one is dropped. Skipped while an operation of this view is
-    /// running (it reads the status itself when it finishes).
+    /// to the shown one is dropped.
+    ///
+    /// Never piles reads up or drops a running one: while a status is being
+    /// read, any number of calls make exactly one more read after it. While an
+    /// operation of this view is running the read waits: a successful
+    /// operation brings its own status, after a failed one the read starts.
     pub fn refresh_quiet(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.in_flight.is_some() {
+            self.again = true;
             return;
         }
+        self.again = false;
         self.start_status_with(true, cx);
     }
 
@@ -465,6 +483,7 @@ impl ChangesView {
         let previous = self.selection_path();
         if !quiet {
             self.state = StatusState::Loading(self.last_arc());
+            self.again = false;
         }
         let git = match &self.git {
             Ok(git) => git.clone(),
@@ -476,6 +495,11 @@ impl ChangesView {
         };
         let path = self.path.clone();
         let need_message = self.merge.is_none();
+        self.in_flight = Some(generation);
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -485,17 +509,38 @@ impl ChangesView {
                 })
                 .await;
             this.update(cx, |view, cx| {
-                if quiet {
-                    view.set_status_quiet(generation, previous, result, cx)
-                } else {
-                    view.set_status(generation, previous, result, cx)
-                }
+                view.finish_read(generation, quiet, previous, result, cx)
             })
             .ok();
         })
         .detach();
         if !quiet {
             cx.notify();
+        }
+    }
+
+    /// Applies the answer of a status read, then starts the quiet read asked
+    /// for meanwhile. The late answer of a superseded read leaves the newer
+    /// read's bookkeeping alone.
+    fn finish_read(
+        &mut self,
+        generation: u64,
+        quiet: bool,
+        previous: Option<(Side, String)>,
+        result: Result<Snapshot, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if quiet {
+            self.set_status_quiet(generation, previous, result, cx);
+        } else {
+            self.set_status(generation, previous, result, cx);
+        }
+        // Outside `set_status_quiet`, which returns early for an equal status.
+        if self.in_flight == Some(generation) {
+            self.in_flight = None;
+            if self.again {
+                self.refresh_quiet(cx);
+            }
         }
     }
 
@@ -1107,6 +1152,9 @@ impl ChangesView {
             }
             Err(error) => {
                 toast::show(ToastKind::Error, error, window, cx);
+                if self.again {
+                    self.refresh_quiet(cx);
+                }
                 cx.notify();
             }
         }
@@ -1120,6 +1168,9 @@ impl ChangesView {
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        // This status is newer than any running or wanted read.
+        self.in_flight = None;
+        self.again = false;
         self.set_status(generation, previous, Ok(status), cx);
     }
 
@@ -1587,6 +1638,9 @@ impl ChangesView {
             }
             Err(error) => {
                 toast::show(ToastKind::Error, error, window, cx);
+                if self.again {
+                    self.refresh_quiet(cx);
+                }
                 cx.notify();
             }
         }
@@ -3532,6 +3586,147 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(&cx, |view, _| assert_eq!(added(view), ["three"]));
+    }
+
+    /// A committed `a.txt` with an unstaged edit, open in the changes view.
+    fn open_edited(
+        name: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        crate::test_support::TempRepo,
+        gpui::VisualTestContext,
+        Entity<ChangesView>,
+    ) {
+        let repo = crate::test_support::TempRepo::new(name);
+        write(repo.path(), "a.txt", "one\n");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "one"]);
+        write(repo.path(), "a.txt", "two\n");
+        let (cx, view) = open_changes(&repo, cx);
+        (repo, cx, view)
+    }
+
+    #[gpui::test]
+    fn quiet_refreshes_during_a_read_add_one_more_read(cx: &mut gpui::TestAppContext) {
+        let (repo, mut cx, view) = open_edited("changes-coalesce", cx);
+        git(repo.path(), &["add", "a.txt"]);
+        let before = view.read_with(&cx, |view, _| view.reads);
+        view.update(&mut cx, |view, cx| {
+            for _ in 0..5 {
+                view.refresh_quiet(cx);
+            }
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert!(
+                view.reads - before <= 2,
+                "{} status reads",
+                view.reads - before
+            );
+            assert_eq!(view.staged_count(), 1);
+            assert_eq!(view.unstaged_count(), 0);
+        });
+    }
+
+    /// A status no read of the test repositories can produce.
+    fn made_up_snapshot(path: &str) -> Snapshot {
+        Snapshot {
+            status: WorkingStatus {
+                unstaged: vec![working_file(path, ChangeKind::Modified, false)],
+                ..Default::default()
+            },
+            merge: None,
+            operation: Operation::None,
+        }
+    }
+
+    fn unstaged_paths(view: &ChangesView) -> Vec<&str> {
+        view.status()
+            .expect("a loaded status")
+            .unstaged
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn an_answer_is_shown_when_another_read_is_wanted(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_edited("changes-again", cx);
+        let before = view.read_with(&cx, |view, _| view.reads);
+        view.update(&mut cx, |view, cx| {
+            view.refresh_quiet(cx);
+            view.refresh_quiet(cx);
+            // The running read answers.
+            let generation = view.generation;
+            view.finish_read(generation, true, None, Ok(made_up_snapshot("answer")), cx);
+            assert_eq!(unstaged_paths(view), ["answer"]);
+            assert_eq!(view.reads - before, 2);
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(unstaged_paths(view), ["a.txt"]));
+    }
+
+    #[gpui::test]
+    fn a_read_begun_before_an_action_never_replaces_its_status(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_edited("changes-stale", cx);
+        let before = view.read_with(&cx, |view, _| view.reads);
+        view.update(&mut cx, |view, cx| {
+            view.refresh_quiet(cx);
+            view.refresh_quiet(cx);
+            let stale = view.generation;
+            view.apply_status(made_up_snapshot("action"), None, cx);
+            view.finish_read(stale, true, None, Ok(made_up_snapshot("stale")), cx);
+            assert_eq!(unstaged_paths(view), ["action"]);
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(unstaged_paths(view), ["action"]);
+            assert_eq!(view.reads - before, 1, "the action's status needs no read");
+        });
+    }
+
+    #[gpui::test]
+    fn a_refresh_wanted_during_a_failed_action_runs_after_it(cx: &mut gpui::TestAppContext) {
+        let (repo, mut cx, view) = open_edited("changes-failed-action", cx);
+        git(repo.path(), &["add", "a.txt"]);
+        let before = view.read_with(&cx, |view, _| view.reads);
+        view.update(&mut cx, |view, cx| {
+            view.start_action(cx, |repo| {
+                repo.stage(std::slice::from_ref(&"missing".to_string()))?;
+                Ok(String::new())
+            });
+            view.refresh_quiet(cx);
+            assert!(view.is_busy());
+            assert_eq!(view.reads, before, "a read started during the action");
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert!(!view.is_busy());
+            assert_eq!(view.reads - before, 1);
+            assert_eq!(view.staged_count(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_supersedes_a_running_read(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_edited("changes-supersede", cx);
+        let before = view.read_with(&cx, |view, _| view.reads);
+        view.update(&mut cx, |view, cx| {
+            view.refresh_quiet(cx);
+            view.refresh_quiet(cx);
+            let superseded = view.generation;
+            view.refresh(cx);
+            assert_eq!(view.reads - before, 2);
+            // The late answer neither shows nor unmarks the newer read.
+            view.finish_read(superseded, true, None, Ok(made_up_snapshot("old")), cx);
+            assert!(view.is_loading());
+            assert_eq!(view.in_flight, Some(view.generation));
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(unstaged_paths(view), ["a.txt"]);
+            assert_eq!(view.reads - before, 2, "refresh clears the wanted read");
+        });
     }
 
     #[test]

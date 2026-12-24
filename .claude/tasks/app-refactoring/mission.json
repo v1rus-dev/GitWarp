@@ -455,7 +455,8 @@
       "acceptance": "Five refresh_quiet calls in a row start at most two status reads and end with the state on disk shown; an answer that arrives while a further refresh is wanted is still shown; a read that began before an in-app action never replaces that action's status; a refresh wanted during an action that fails is run after it; refresh() still supersedes a running read",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #2; changes_view.rs start_status_with, refresh_quiet, apply_status, finish_action, finish_commit. Count reads with a cfg(test) counter or a unix git wrapper; the first case must fail on the old code. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S2",
