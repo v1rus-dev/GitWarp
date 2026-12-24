@@ -212,3 +212,10 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 3 new for the pure functions; the assignment that replaces the pending release after a check is not tested (it is inside `start`).
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1025 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; a real failing download; the app was not run (no visible change).
+
+### M3.S7 — Keep a failed settings save and save before updating on quit
+- `main.rs`: a failed save leaves the settings dirty without a retry loop; the quit hook flushes them before the staged update is applied (`save_then_update`).
+- `settings.rs`: snapshots are numbered (`next_sequence`, `save_snapshot`), so a late older one does not replace a newer file.
+- Tests: 6 new. Per the implementer, 5 fail with their fix disabled; the sixth (a change during a failing save is saved once more) guards existing behaviour.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p ui`, `-p app` (1031 passed, 1 ignored).
+- Not verified: Windows and macOS; a real quit with a staged update; the app was not run (no visible change).

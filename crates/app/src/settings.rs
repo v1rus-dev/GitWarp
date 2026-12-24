@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -864,6 +866,13 @@ pub fn config_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opti
     }
 }
 
+/// The sequence number of a snapshot. Take it when the snapshot is taken, so
+/// that a write which is delayed cannot pass for a newer one.
+pub fn next_sequence() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Reads and writes `settings.json` at an explicit path.
 pub struct SettingsStore {
     path: PathBuf,
@@ -902,17 +911,26 @@ impl SettingsStore {
 
     /// Writes the settings atomically, creating the parent directory.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
+        self.save_snapshot(next_sequence(), settings)
+    }
+
+    /// Like [`save`](Self::save) for a snapshot numbered by [`next_sequence`].
+    /// Does nothing when a newer snapshot is already written to this path.
+    pub fn save_snapshot(&self, sequence: u64, settings: &Settings) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
         // The quit flush can run while a background save is still writing:
-        // saves in this process take turns, so the later snapshot is renamed
-        // last and wins.
-        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = SAVING
+        // saves in this process take turns. The lock is not fair, so the map of
+        // what was last written is what keeps an older snapshot from winning.
+        static SAVING: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+        let mut written = SAVING
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if written.get(&self.path).is_some_and(|last| *last > sequence) {
+            return Ok(());
+        }
         // Unique per process, so two instances saving at once cannot rename
         // each other's half-written file over the settings.
         let tmp = self
@@ -922,7 +940,9 @@ impl SettingsStore {
         file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &self.path)
+        fs::rename(&tmp, &self.path)?;
+        written.insert(self.path.clone(), sequence);
+        Ok(())
     }
 
     /// Keeps a broken file around as `settings.json.bak`.
@@ -1662,6 +1682,27 @@ mod tests {
         many.remove_recent(Path::new("/repo10"));
         assert_eq!(many.recent.len(), RECENT_LIMIT - 1);
         assert!(!many.recent.iter().any(|r| r.path == Path::new("/repo10")));
+    }
+
+    #[test]
+    fn an_older_snapshot_written_late_does_not_replace_a_newer_one() {
+        let dir = TempDir::new("stale-snapshot");
+        let store = SettingsStore::new(settings_path(dir.path()));
+        let older = next_sequence();
+        let newer = next_sequence();
+        let settings = |theme| Settings {
+            theme,
+            ..Settings::default()
+        };
+
+        store
+            .save_snapshot(newer, &settings(ThemePref::Dark))
+            .unwrap();
+        store
+            .save_snapshot(older, &settings(ThemePref::Light))
+            .unwrap();
+
+        assert_eq!(store.load().theme, ThemePref::Dark);
     }
 
     #[test]

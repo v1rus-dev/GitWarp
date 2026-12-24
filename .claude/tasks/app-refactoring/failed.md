@@ -50,3 +50,6 @@ error: doctest failed, to rerun pass `-p ui --doc`
 ## 2026-12-24 06:50 — replan:M2, session 27 (runner)
 
 The harness denied 1 tool call(s): Bash. Find a path that does not need them, or mark the step blocked.
+## 2026-12-24 08:27 — M3.S7, session 37 (runner)
+
+The harness denied 1 tool call(s): Bash. Find a path that does not need them, or mark the step blocked.

@@ -129,7 +129,9 @@ struct AppSettings {
     settings: Settings,
     /// A save is running on the background executor.
     save_in_flight: bool,
-    /// The settings changed while that save ran: save once more after it.
+    /// The file is behind `settings`: they changed while a save ran (which
+    /// then saves once more), or the last save failed (the next change or the
+    /// quit flush writes them).
     dirty: bool,
 }
 
@@ -166,6 +168,7 @@ fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
             return;
         }
         state.save_in_flight = true;
+        state.dirty = false;
         (path, state.settings.clone())
     };
     save_settings(cx, path, snapshot);
@@ -174,21 +177,22 @@ fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 /// Writes one snapshot off the UI thread, then saves again if the settings
 /// changed while it ran.
 fn save_settings(cx: &mut App, path: PathBuf, snapshot: Settings) {
+    let sequence = settings::next_sequence();
     cx.spawn(async move |cx| {
         let save_path = path.clone();
         let saved = cx
             .background_executor()
-            .spawn(async move { SettingsStore::new(save_path).save(&snapshot) })
+            .spawn(async move { SettingsStore::new(save_path).save_snapshot(sequence, &snapshot) })
             .await;
-        if let Err(e) = saved {
+        if let Err(e) = &saved {
             log::warn!("failed to save settings to {}: {e}", path.display());
         }
-        cx.update(finish_save);
+        cx.update(|cx| finish_save(cx, saved.is_ok()));
     })
     .detach();
 }
 
-fn finish_save(cx: &mut App) {
+fn finish_save(cx: &mut App, saved: bool) {
     let next = {
         if cx.try_global::<AppSettings>().is_none() {
             return;
@@ -196,6 +200,8 @@ fn finish_save(cx: &mut App) {
         let state = cx.global_mut::<AppSettings>();
         state.save_in_flight = false;
         if !state.dirty {
+            // No retry here: a path that stays unwritable would loop.
+            state.dirty = !saved;
             return;
         }
         state.dirty = false;
@@ -231,7 +237,15 @@ fn flush_settings(cx: &mut App) {
     };
     if let Err(e) = SettingsStore::new(pending.0.clone()).save(&pending.1) {
         log::warn!("failed to save settings to {}: {e}", pending.0.display());
+        cx.global_mut::<AppSettings>().dirty = true;
     }
+}
+
+/// The quit sequence. The settings come first: the updater may replace the
+/// app, and the last change has to be on disk by then.
+fn save_then_update(cx: &mut App, apply_update: impl FnOnce(&mut App)) {
+    flush_settings(cx);
+    apply_update(cx);
 }
 
 const USAGE: &str = "Usage: gitwarp [--git <auto|system|bundled|PATH>] [REPO]
@@ -510,8 +524,7 @@ fn main() {
             // closing the last window does reach `on_app_quit` on Linux, so
             // this is the one place that has to write the last change.
             cx.on_app_quit(|cx| {
-                update_check::apply_on_quit(cx);
-                flush_settings(cx);
+                save_then_update(cx, update_check::apply_on_quit);
                 async {}
             })
             .detach();
@@ -713,6 +726,128 @@ mod tests {
         });
 
         assert_eq!(SettingsStore::new(&path).load().theme, ThemePref::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn empty_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gitwarp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_settings(cx: &mut App, path: &Path, save_in_flight: bool, dirty: bool) {
+        cx.set_global(AppSettings {
+            path: Some(path.to_owned()),
+            settings: Settings::default(),
+            save_in_flight,
+            dirty,
+        });
+    }
+
+    /// `(save_in_flight, dirty)`.
+    fn save_state(cx: &App) -> (bool, bool) {
+        let state = cx.global::<AppSettings>();
+        (state.save_in_flight, state.dirty)
+    }
+
+    #[gpui::test]
+    fn a_failed_save_stays_dirty_without_retrying_and_quit_writes_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = empty_temp_dir("failed-save");
+        // A regular file where the parent folder should be makes saving fail.
+        let parent = dir.join("config");
+        std::fs::write(&parent, "").unwrap();
+        let path = parent.join("settings.json");
+
+        cx.update(|cx| {
+            set_settings(cx, &path, false, false);
+            update_settings(cx, |s| s.theme = ThemePref::Dark);
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(save_state(cx), (false, true));
+            flush_settings(cx);
+            assert_eq!(save_state(cx), (false, true));
+
+            std::fs::remove_file(&parent).unwrap();
+            flush_settings(cx);
+            assert_eq!(save_state(cx), (false, false));
+        });
+        assert_eq!(SettingsStore::new(&path).load().theme, ThemePref::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_change_made_while_a_failing_save_ran_is_saved_once_more(cx: &mut gpui::TestAppContext) {
+        let dir = empty_temp_dir("failed-save-changed");
+        let path = dir.join("settings.json");
+
+        cx.update(|cx| {
+            set_settings(cx, &path, true, true);
+            cx.global_mut::<AppSettings>().settings.theme = ThemePref::Dark;
+            finish_save(cx, false);
+            assert_eq!(save_state(cx), (true, false));
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| assert_eq!(save_state(cx), (false, false)));
+        assert_eq!(SettingsStore::new(&path).load().theme, ThemePref::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn starting_a_save_clears_what_an_earlier_failure_left(cx: &mut gpui::TestAppContext) {
+        let dir = empty_temp_dir("save-after-failure");
+        let path = dir.join("settings.json");
+
+        cx.update(|cx| {
+            set_settings(cx, &path, false, true);
+            update_settings(cx, |s| s.theme = ThemePref::Dark);
+            assert_eq!(save_state(cx), (true, false));
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| assert_eq!(save_state(cx), (false, false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The background save of the first change has not run yet when quitting
+    /// writes the second one; running late, it must not put the first one back.
+    #[gpui::test]
+    fn a_background_save_running_after_the_quit_flush_keeps_the_newer_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = empty_temp_dir("late-save");
+        let path = dir.join("settings.json");
+
+        cx.update(|cx| {
+            set_settings(cx, &path, false, false);
+            update_settings(cx, |s| s.theme = ThemePref::Light);
+            update_settings(cx, |s| s.theme = ThemePref::Dark);
+            flush_settings(cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(SettingsStore::new(&path).load().theme, ThemePref::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn quitting_saves_the_settings_before_applying_the_update(cx: &mut gpui::TestAppContext) {
+        let dir = empty_temp_dir("quit-order");
+        let path = dir.join("settings.json");
+        let mut seen = None;
+
+        cx.update(|cx| {
+            set_settings(cx, &path, false, true);
+            cx.global_mut::<AppSettings>().settings.theme = ThemePref::Dark;
+            save_then_update(cx, |_| seen = Some(SettingsStore::new(&path).load().theme));
+        });
+
+        assert_eq!(seen, Some(ThemePref::Dark));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

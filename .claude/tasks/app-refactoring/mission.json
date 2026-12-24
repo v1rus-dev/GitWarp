@@ -549,7 +549,8 @@
       "acceptance": "After a save that fails (the parent path is a file) the settings stay dirty, no retry loop runs, and the quit flush writes them once the path is usable; an older snapshot written after a newer one does not replace it; on quit the settings are on disk when the injected updater is called",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #3 'Related' and #8; main.rs update_settings, save_settings, finish_save, flush_settings, the on_app_quit hook; settings.rs save. Temp paths only. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S8",
