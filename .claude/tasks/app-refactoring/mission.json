@@ -23,8 +23,9 @@
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
       "notes": "Findings S1 S11 G1-G5 G10 G11 S6",
-      "status": "active",
-      "start": "d8e861964e4eddfb0f0f7ee30ab7ef2afd37ffe1"
+      "status": "done",
+      "start": "d8e861964e4eddfb0f0f7ee30ab7ef2afd37ffe1",
+      "end": "9f7a0ff7989f0b39d59ebd841eb64c97a12ad480"
     },
     {
       "id": "M2",
