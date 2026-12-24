@@ -1,8 +1,17 @@
-use super::columns::{GRAPH_FIT_MAX, GRAPH_MIN, SUMMARY_MIN};
+use super::columns::{
+    badge_overflow, clamp_column_width, clipped_lanes, remote_suffix, BadgeFit, GRAPH_FIT_MAX,
+    GRAPH_MIN, PAD_RIGHT, SKELETON_SUMMARY_REF, SUMMARY_MIN,
+};
+use super::render::{
+    body_style, format_time, format_time_tooltip, short_hash, skeleton_width, text_runs, BodyText,
+};
 use super::*;
+use crate::history_state::{skeleton_percent, SkeletonColumn};
 use crate::ref_menus::RefMenuEntry;
 use crate::test_support::{commit_file as commit, run_git as git_in};
-use gpui::px;
+use gpui::prelude::*;
+use gpui::{px, MouseButton, TextStyle};
+use ui::metrics::{FONT_MONO, FONT_UI, FS_SM};
 
 #[test]
 fn formats_unix_time() {
