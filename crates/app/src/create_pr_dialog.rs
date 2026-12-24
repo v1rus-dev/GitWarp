@@ -27,6 +27,7 @@ use ui::{
 };
 
 use crate::accounts::TokenError;
+use crate::form_field::field_shell;
 use crate::pr_logic::{self, CreateFailure, PrTarget, PushFailure, PushNeed};
 
 /// A push prepared by the repository view (credentials, host-key asker): runs
@@ -1199,37 +1200,15 @@ fn field(
     help: Option<SharedString>,
     colors: ThemeColors,
 ) -> gpui::Div {
-    let mut field = div().flex().flex_col().gap(px(4.)).child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .text_size(FS_SM)
-            .text_color(colors.muted)
-            .child(label)
-            .when_some(required.then_some(()), |this, ()| {
-                this.child(div().text_size(FS_SM).text_color(colors.error).child("*"))
-            }),
-    );
-    field = field.child(control);
-    if let Some(error) = error {
-        field = field.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(FS_SM)
-                .text_color(colors.error)
-                .child(Icon::new(IconName::Err).size(px(12.)).color(colors.error))
-                .child(error),
-        );
-    } else if let Some(help) = help.filter(|help| !help.is_empty()) {
-        field = field.child(div().text_size(FS_SM).text_color(colors.muted).child(help));
-    }
-    field
+    field_shell(
+        label,
+        required,
+        Some(control),
+        error.map(SharedString::from),
+        help.filter(|help| !help.is_empty()),
+        colors,
+    )
 }
-
-use gpui::prelude::FluentBuilder;
 
 #[cfg(test)]
 mod tests {
@@ -1239,7 +1218,9 @@ mod tests {
     use forge::{Instance, RepoCoords, ServiceKind};
 
     use super::*;
-    use crate::test_support::{commit_file, git, open_workspace, run_git, TempRepo};
+    use crate::test_support::{
+        commit_file, git, measured_heights, open_workspace, run_git, TempRepo,
+    };
 
     /// `main` with one commit and `feat/x` two commits ahead of it.
     fn repo_with_feature_branch(name: &str) -> TempRepo {
@@ -1613,6 +1594,23 @@ mod tests {
             read.subjects,
             ["feat: first", "fix: second", "remote extra"]
         );
+    }
+
+    #[gpui::test]
+    fn an_empty_help_text_lays_out_like_no_help(cx: &mut gpui::TestAppContext) {
+        let heights = measured_heights(cx, |cx| {
+            let colors = cx.theme().colors;
+            [None, Some(SharedString::default()), Some("Help".into())]
+                .map(|help| {
+                    let control = div().h(px(20.)).into_any_element();
+                    field("Label".into(), false, control, None, help, colors).into_any_element()
+                })
+                .into()
+        });
+        assert_eq!(heights.len(), 3);
+        assert_eq!(heights[1], heights[0]);
+        // The measure does see a help line.
+        assert!(heights[2] > heights[0]);
     }
 
     #[test]

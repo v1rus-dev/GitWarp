@@ -23,6 +23,7 @@ use ui::{
     Icon, IconName, Progress, TextInput, TextInputEvent, ToastKind,
 };
 
+use crate::form_field::field_shell;
 use crate::format::{display_path, expand_home, home_dir, unix_now};
 use crate::init_flow::PROBE_DEBOUNCE;
 use crate::open_dialog::{pick_folder, Browse};
@@ -629,47 +630,6 @@ pub(crate) fn open(
     dialog
 }
 
-/// A labelled field: label (with the required star), the control, then the
-/// error line, or the help text while there is no error.
-pub(crate) fn field_shell(
-    label: SharedString,
-    required: bool,
-    control: impl IntoElement,
-    error: Option<SharedString>,
-    help: Option<SharedString>,
-    colors: ThemeColors,
-) -> gpui::Div {
-    let mut field = div().flex().flex_col().gap(px(4.)).child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .text_size(FS_SM)
-            .text_color(colors.muted)
-            .child(label)
-            .when(required, |label| {
-                label.child(div().text_size(FS_SM).text_color(colors.error).child("*"))
-            }),
-    );
-    field = field.child(control);
-    if let Some(error) = error {
-        field.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(FS_SM)
-                .text_color(colors.error)
-                .child(Icon::new(IconName::Err).size(px(12.)).color(colors.error))
-                .child(error),
-        )
-    } else if let Some(help) = help {
-        field.child(div().text_size(FS_SM).text_color(colors.muted).child(help))
-    } else {
-        field
-    }
-}
-
 /// The text of a name error, as shown under the field.
 pub(crate) fn name_error_text(error: NameError) -> SharedString {
     match error {
@@ -697,7 +657,7 @@ fn build(state: &Entity<NewProjectDialog>, cx: &App) -> Dialog {
     let name_field = field_shell(
         ui::t!("projects.name.label"),
         true,
-        dialog.name.clone(),
+        Some(dialog.name.clone()),
         dialog.name_error(cx).map(name_error_text),
         Some(ui::t!("projects.name.help")),
         colors,
@@ -706,17 +666,19 @@ fn build(state: &Entity<NewProjectDialog>, cx: &App) -> Dialog {
     let folder_field = field_shell(
         ui::t!("projects.new.folder"),
         false,
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(dialog.folder.clone()))
-            .child(
-                Button::new("proj-browse")
-                    .label(ui::t!("projects.new.browse"))
-                    .focus_handle(dialog.browse_focus.clone())
-                    .on_click(act(|dialog, window, cx| dialog.browse_folder(window, cx))),
-            ),
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(dialog.folder.clone()))
+                .child(
+                    Button::new("proj-browse")
+                        .label(ui::t!("projects.new.browse"))
+                        .focus_handle(dialog.browse_focus.clone())
+                        .on_click(act(|dialog, window, cx| dialog.browse_folder(window, cx))),
+                ),
+        ),
         None,
         Some(ui::t!("projects.new.folder_help")),
         colors,

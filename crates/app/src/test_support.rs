@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    point, px, size, App, AppContext, Bounds, Entity, Pixels, Render, Size, TestAppContext,
-    VisualTestContext, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowOptions,
+    div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, Pixels, Render,
+    Size, TestAppContext, VisualTestContext, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 
 use git_core::{Git, GitChoice, Repo};
@@ -270,6 +270,50 @@ pub(crate) fn open_test_window<V: Render>(
         (handle, root)
     });
     (VisualTestContext::from_window(handle.into(), cx), root)
+}
+
+/// The laid-out height of each element `build` returns (at most four), every
+/// one in its own 300px wide box. Initializes `ui` itself.
+pub(crate) fn measured_heights(
+    cx: &mut TestAppContext,
+    build: impl Fn(&App) -> Vec<AnyElement> + 'static,
+) -> Vec<Pixels> {
+    const BOXES: [&str; 4] = ["measured-0", "measured-1", "measured-2", "measured-3"];
+
+    type Build = Box<dyn Fn(&App) -> Vec<AnyElement>>;
+
+    struct Boxes(Build);
+
+    impl Render for Boxes {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let children = (self.0)(cx);
+            assert!(
+                children.len() <= BOXES.len(),
+                "too many elements to measure"
+            );
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .children(children.into_iter().zip(BOXES).map(|(child, name)| {
+                    div()
+                        .w(px(300.))
+                        .debug_selector(|| name.to_owned())
+                        .child(child)
+                }))
+        }
+    }
+
+    cx.update(ui::init).expect("ui::init");
+    let (mut cx, _) = open_test_window(cx, size(px(400.), px(600.)), |_, cx| {
+        cx.new(|_| Boxes(Box::new(build)))
+    });
+    cx.run_until_parked();
+    BOXES
+        .iter()
+        .map_while(|name| cx.debug_bounds(name))
+        .map(|bounds| bounds.size.height)
+        .collect()
 }
 
 /// Stores a project over `repos` in a fresh settings global (no file, no

@@ -23,6 +23,7 @@ mod details;
 mod diff_model;
 mod diff_rows;
 mod error_dialog;
+mod form_field;
 mod format;
 mod graph_paint;
 mod history_search;

@@ -27,8 +27,9 @@ use ui::{
     IconName, MenuEntry, MenuItem, TextInput, TextInputEvent, ToastKind, Tooltip,
 };
 
+use crate::form_field::field_shell;
 use crate::format::{relative_time, unix_now};
-use crate::new_project_dialog::{field_shell, name_error_text, NewProjectDialog};
+use crate::new_project_dialog::{name_error_text, NewProjectDialog};
 use crate::project_status::{aggregate, Aggregate, ProjectStatus};
 use crate::projects::{
     project_where, remove_project, rename_project, validate_project_name, ProjectRecord,
@@ -880,7 +881,7 @@ fn build_rename(state: &Entity<RenameDialog>, cx: &App) -> Dialog {
     let body = field_shell(
         ui::t!("projects.name.label"),
         true,
-        dialog.name.clone(),
+        Some(dialog.name.clone()),
         error,
         None,
         colors,
