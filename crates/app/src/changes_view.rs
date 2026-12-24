@@ -228,7 +228,10 @@ enum Resolve {
 pub struct ChangesView {
     path: PathBuf,
     git: Result<Arc<Git>, Arc<Error>>,
+    /// Written only through [`Self::set_state`], which keeps `counts` in step.
     state: StatusState,
+    /// The counters of `state`, so drawing them does not recount the paths.
+    counts: ChangeCounts,
     generation: u64,
     /// The generation of the running status read, unless a newer status has
     /// taken its place.
@@ -320,6 +323,7 @@ impl ChangesView {
             path,
             git,
             state: StatusState::Loading(None),
+            counts: ChangeCounts::default(),
             generation: 0,
             in_flight: None,
             again: false,
@@ -369,6 +373,20 @@ impl ChangesView {
             StatusState::Loaded(status) => Some(status),
             _ => None,
         }
+    }
+
+    /// The counters of [`Self::status`]: empty while loading or after a
+    /// failure.
+    pub(crate) fn change_counts(&self) -> ChangeCounts {
+        self.counts
+    }
+
+    fn set_state(&mut self, state: StatusState) {
+        self.counts = match &state {
+            StatusState::Loaded(status) => change_counts(Some(status)),
+            _ => ChangeCounts::default(),
+        };
+        self.state = state;
     }
 
     fn last_arc(&self) -> Option<Arc<WorkingStatus>> {
@@ -497,13 +515,13 @@ impl ChangesView {
         let generation = self.generation;
         let previous = self.selection_path();
         if !quiet {
-            self.state = StatusState::Loading(self.last_arc());
+            self.set_state(StatusState::Loading(self.last_arc()));
             self.again = false;
         }
         let git = match &self.git {
             Ok(git) => git.clone(),
             Err(error) => {
-                self.state = StatusState::Failed(error.to_string(), None);
+                self.set_state(StatusState::Failed(error.to_string(), None));
                 cx.notify();
                 return;
             }
@@ -603,7 +621,7 @@ impl ChangesView {
                 snapshot.operation,
             ),
             Err(error) => {
-                self.state = StatusState::Failed(error, self.last_arc());
+                self.set_state(StatusState::Failed(error, self.last_arc()));
                 self.diff = DiffState::Empty;
                 // An editor waiting for the status of its save must not wait
                 // for ever.
@@ -628,7 +646,7 @@ impl ChangesView {
         self.pick_anchor = None;
         self.confirming_discard = None;
         self.operation = operation;
-        self.state = StatusState::Loaded(status);
+        self.set_state(StatusState::Loaded(status));
         self.apply_merge(merge, cx);
         self.start_diff(cx);
         self.sync_editor(cx);
@@ -3000,10 +3018,23 @@ impl ChangeCounts {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COUNT_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls of [`change_counts`] on this thread so far.
+#[cfg(test)]
+pub(crate) fn count_computations() -> usize {
+    COUNT_COMPUTATIONS.get()
+}
+
 /// Counts the unique changed paths in `status`: a path on both sides of the
 /// index counts once, with the unstaged kind when the two differ. `None`
 /// (status loading or failed) counts nothing.
-pub fn change_counts(status: Option<&WorkingStatus>) -> ChangeCounts {
+fn change_counts(status: Option<&WorkingStatus>) -> ChangeCounts {
+    #[cfg(test)]
+    COUNT_COMPUTATIONS.set(COUNT_COMPUTATIONS.get() + 1);
     let Some(status) = status else {
         return ChangeCounts::default();
     };
@@ -3491,6 +3522,51 @@ mod tests {
             .update(|window, _| window.root::<ChangesView>().flatten())
             .expect("the changes view is the window root");
         (cx, view)
+    }
+
+    /// The counters are computed when the status is stored: right after a
+    /// load, empty while loading and after a failed read, and not again on a
+    /// redraw.
+    #[gpui::test]
+    fn change_counts_follow_the_status_and_are_not_recounted(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("changes-counts-stored");
+        write(repo.path(), "a.txt", "one\n");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "one"]);
+        write(repo.path(), "a.txt", "two\n");
+        write(repo.path(), "new.txt", "new\n");
+
+        let loaded = ChangeCounts {
+            added: 1,
+            modified: 1,
+            deleted: 0,
+        };
+        let (mut cx, view) = open_changes(&repo, cx);
+        view.read_with(&cx, |view, _| assert_eq!(view.change_counts(), loaded));
+
+        let counted = count_computations();
+        assert!(counted > 0, "the load counted nothing");
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        assert_eq!(count_computations(), counted);
+
+        view.update(&mut cx, |view, cx| view.start_status(cx));
+        view.read_with(&cx, |view, _| {
+            assert!(view.is_loading());
+            assert_eq!(view.change_counts(), ChangeCounts::default());
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.change_counts(), loaded));
+
+        std::fs::write(repo.path().join(".git/index"), "broken").unwrap();
+        view.update(&mut cx, |view, cx| view.start_status(cx));
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert!(view.failure().is_some(), "the read did not fail");
+            assert_eq!(view.change_counts(), ChangeCounts::default());
+        });
     }
 
     /// While a reload runs the last loaded status stays readable, so counts and

@@ -262,3 +262,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `repo_view.rs`: Create tag takes the remote from the loaded sidebar lists (`default_remote_of`); before they are loaded it reads it on the background executor and then opens the dialog. A later ref dialog drops the pending one (`ref_dialog_generation`); `show_ref_dialog` builds the dialog. `ref_dialog.rs`: a test accessor only. Four new tests.
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p ui`, `-p app` (1913 passed, 0 failed).
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M4.S2 — Cheap history rows, account reads and change counters
+- `history_view.rs`: a page is searched for the pending selection only in its own rows; `render_rows` copies three settings instead of cloning `Settings`. `repo_view.rs`: `account_settings` returns borrows. `changes_view.rs`: the counters are stored by `set_state`, the one place that writes the status state.
+- Tests: three for selection restore, one for the counters in the view, one for sidebar redraws. The "second page" and "gone commit" tests guard unchanged behaviour and pass without the change; the own-rows test and the sidebar counter test fail without it (the counter one checked by the implementer).
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (1918 passed, 0 failed).
+- Not verified: Windows and macOS; the app was not run (no visible change).

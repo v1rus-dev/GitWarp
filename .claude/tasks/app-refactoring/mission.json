@@ -667,7 +667,8 @@
       "acceptance": "A reload keeps the selection when the commit is on the second page and drops it as today when the commit is gone, and each arriving page is searched only in its own rows; rendering history rows and the sidebar's remotes clones neither Settings nor the account list; the change counters are computed when the status is set, not when drawn (a cfg(test) counter does not grow over redraws), and stay empty while loading or failed",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #12 #11 #10; history_view.rs append, render_rows; repo_view.rs account_settings, resolutions, remote_displays, change_counters; changes_view.rs change_counts and every write of state. PAGE is 2000 rows: call append directly in the test instead of making 2000 commits. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S3",

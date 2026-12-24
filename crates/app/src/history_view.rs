@@ -1685,10 +1685,14 @@ impl HistoryView {
         self.refresh_geometry();
         // A reload keeps the selection on the commit it was on, by oid: the
         // row number may have moved. Pages land in order, so a commit below
-        // the first page is restored by a later append.
+        // the first page is restored by a later append. Earlier rows were
+        // searched when they arrived.
         if let Some(oid) = self.pending_selection {
-            if let Some(index) = self.items.iter().position(|item| item.commit.id == oid) {
-                self.selected = Some(index);
+            let found = self.items[start..]
+                .iter()
+                .position(|item| item.commit.id == oid);
+            if let Some(offset) = found {
+                self.selected = Some(start + offset);
                 self.pending_selection = None;
             }
         }
@@ -3578,10 +3582,23 @@ impl HistoryView {
         let ui_theme = cx.theme().clone();
         let row_height = cx.theme().row_height;
         let row_font = cx.theme().ui_font_size - px(1.);
-        let settings = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.clone())
-            .unwrap_or_default();
+        // Only the values the rows read: cloning `Settings` per frame is
+        // wasted work.
+        let (graph_colored, graph_line_width, date_format) = {
+            let fallback;
+            let settings = match cx.try_global::<crate::AppSettings>() {
+                Some(state) => &state.settings,
+                None => {
+                    fallback = crate::settings::Settings::default();
+                    &fallback
+                }
+            };
+            (
+                settings.graph_colored,
+                settings.graph_line_width,
+                settings.date_format,
+            )
+        };
         let columns = self.columns;
         let geometry = self.geometry().clone();
         let hovered = self.hovered;
@@ -3730,8 +3747,8 @@ impl HistoryView {
                                         is_head,
                                         stub,
                                         &row_theme,
-                                        settings.graph_colored,
-                                        px(f32::from(settings.graph_line_width)),
+                                        graph_colored,
+                                        px(f32::from(graph_line_width)),
                                         window,
                                     )
                                 })
@@ -3983,7 +4000,7 @@ impl HistoryView {
                         .truncate()
                         .text_color(secondary)
                         .tooltip(Tooltip::text(format_time_tooltip(c.author_time)))
-                        .child(match settings.date_format {
+                        .child(match date_format {
                             crate::settings::DateFormat::Relative => {
                                 relative_time(now, c.author_time.max(0) as u64)
                             }
@@ -6557,6 +6574,86 @@ mod tests {
             commit: Arc::new(commit),
             row: Rc::new(row),
         }
+    }
+
+    /// A page of hand-made rows, one per byte.
+    fn page(bytes: &[u8]) -> Vec<(CommitInfo, Row<Oid>)> {
+        bytes
+            .iter()
+            .map(|&byte| {
+                let item = history_item(byte);
+                (commit_info(byte), (*item.row).clone())
+            })
+            .collect()
+    }
+
+    /// Opens a history, picks its second commit and starts a reload whose real
+    /// walk is stopped, so the test delivers the pages. Returns the oid of the
+    /// picked commit.
+    fn reload_without_walk(
+        cx: &mut gpui::TestAppContext,
+        name: &str,
+    ) -> (gpui::VisualTestContext, gpui::Entity<HistoryView>, Oid) {
+        let repo = crate::test_support::TempRepo::new(name);
+        commit(repo.path(), "a.txt", "A");
+        commit(repo.path(), "b.txt", "B");
+        let (mut cx, history) = open_history(&repo, cx);
+        let picked = history.update(&mut cx, |view, cx| {
+            view.select_row(1, cx);
+            let picked = view.items[1].commit.id;
+            view.retry(cx);
+            view.stop_tasks();
+            assert_eq!(view.pending_selection, Some(picked));
+            assert!(view.pending_rows);
+            picked
+        });
+        (cx, history, picked)
+    }
+
+    /// A reload keeps the selection when the commit arrives on a later page,
+    /// at its row in the whole list.
+    #[gpui::test]
+    fn a_reload_restores_the_selection_from_the_second_page(cx: &mut gpui::TestAppContext) {
+        let (mut cx, history, picked) = reload_without_walk(cx, "history-restore-page");
+        history.update(&mut cx, |view, cx| {
+            view.append(page(&[1, 2]), cx);
+            assert_eq!(view.selected, None);
+            assert_eq!(view.pending_selection, Some(picked));
+            let mut second = page(&[3]);
+            let mut wanted = commit_info(4);
+            wanted.id = picked;
+            second.push((wanted, (*history_item(4).row).clone()));
+            view.append(second, cx);
+            assert_eq!(view.selected, Some(3));
+            assert_eq!(view.pending_selection, None);
+        });
+    }
+
+    /// A reload whose walk no longer brings the commit drops the selection.
+    #[gpui::test]
+    fn a_reload_drops_the_selection_of_a_gone_commit(cx: &mut gpui::TestAppContext) {
+        let (mut cx, history, _) = reload_without_walk(cx, "history-restore-gone");
+        history.update(&mut cx, |view, cx| {
+            view.append(page(&[1, 2]), cx);
+            view.append(page(&[3]), cx);
+            view.finish(view.generation, Ok(()), cx);
+            assert_eq!(view.pending_selection, None);
+            assert_eq!(view.selected, Some(0));
+            assert!(!view.user_selected);
+        });
+    }
+
+    /// Each page is searched only in its own rows.
+    #[gpui::test]
+    fn a_later_page_does_not_search_earlier_rows(cx: &mut gpui::TestAppContext) {
+        let (mut cx, history, _) = reload_without_walk(cx, "history-restore-own-rows");
+        history.update(&mut cx, |view, cx| {
+            view.append(page(&[1, 2]), cx);
+            view.pending_selection = Some(oid(2));
+            view.append(page(&[3]), cx);
+            assert_eq!(view.pending_selection, Some(oid(2)));
+            assert_eq!(view.selected, None);
+        });
     }
 
     /// A pending reveal rides along until a later page brings the commit; the

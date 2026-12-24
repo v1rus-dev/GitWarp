@@ -34,7 +34,7 @@ use ui::{
 };
 
 use crate::activity_strip::ActivityStrip;
-use crate::changes_view::{change_counts, ChangesEvent, ChangesView};
+use crate::changes_view::{ChangesEvent, ChangesView};
 use crate::create_pr_dialog::{self, CreatePrDialog, PrDialogContext, PushRun};
 use crate::details::{read_details, read_diff, DetailsState, DiffState};
 use crate::diff_model::{DiffRow, RowKind, SplitCell, SplitCellKind, SplitRow};
@@ -2993,7 +2993,7 @@ impl RepositoryView {
             &extras.remote_targets,
         );
         web_links::host_links(
-            &remote_accounts::account_refs(&accounts),
+            &remote_accounts::account_refs(accounts),
             &extras.remote_targets,
             preferred.as_deref(),
         )
@@ -3022,21 +3022,23 @@ impl RepositoryView {
     }
 
     /// The configured accounts and this repository's remembered choices.
-    fn account_settings(
+    fn account_settings<'a>(
         &self,
-        cx: &App,
+        cx: &'a App,
     ) -> (
-        Vec<crate::settings::AccountRecord>,
-        std::collections::BTreeMap<String, String>,
+        &'a [crate::settings::AccountRecord],
+        &'a std::collections::BTreeMap<String, String>,
     ) {
+        static NO_CHOICES: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         let Some(state) = cx.try_global::<crate::AppSettings>() else {
-            return Default::default();
+            return (&[], &NO_CHOICES);
         };
         let remembered = self
             .repo_key()
-            .and_then(|key| state.settings.remote_accounts.get(&key).cloned())
-            .unwrap_or_default();
-        (state.settings.accounts.clone(), remembered)
+            .and_then(|key| state.settings.remote_accounts.get(&key))
+            .unwrap_or(&NO_CHOICES);
+        (&state.settings.accounts, remembered)
     }
 
     /// The key of this repository in `Settings::remote_accounts`: the canonical
@@ -3056,7 +3058,7 @@ impl RepositoryView {
             return Vec::new();
         };
         let (accounts, remembered) = self.account_settings(cx);
-        remote_accounts::resolve_all(&accounts, &extras.remote_targets, Some(&remembered))
+        remote_accounts::resolve_all(accounts, &extras.remote_targets, Some(remembered))
     }
 
     fn resolution_of(&self, name: &str, cx: &App) -> Option<RemoteResolution> {
@@ -3078,7 +3080,7 @@ impl RepositoryView {
         resolutions
             .iter()
             .map(|resolution| {
-                let display = remote_accounts::display(resolution, &accounts, &|probe| {
+                let display = remote_accounts::display(resolution, accounts, &|probe| {
                     remote_accounts::cached_public(&probe.key())
                 });
                 (resolution.name.clone(), display)
@@ -3135,7 +3137,7 @@ impl RepositoryView {
             return;
         };
         let (accounts, _) = self.account_settings(cx);
-        match remote_accounts::account_action(&resolution, &accounts) {
+        match remote_accounts::account_action(&resolution, accounts) {
             AccountAction::Pick { host, ids, current } => {
                 let candidates: Vec<_> = ids
                     .iter()
@@ -3269,7 +3271,7 @@ impl RepositoryView {
         });
         let (accounts, _) = self.account_settings(cx);
         let choice = url
-            .and_then(|url| remote_accounts::choice_after_add(&accounts, &url, &account.id))
+            .and_then(|url| remote_accounts::choice_after_add(accounts, &url, &account.id))
             .zip(self.repo_key());
         if let Some((id, key)) = choice {
             let remote = remote.to_owned();
@@ -4112,7 +4114,7 @@ impl RepositoryView {
         }
         let (accounts, remembered) = self.account_settings(cx);
         let meta = JobMeta {
-            used: remote_accounts::used_accounts(&credentials, &accounts),
+            used: remote_accounts::used_accounts(&credentials, accounts),
             remembered: uses
                 .first()
                 .and_then(|u| remembered.get(&u.remote).cloned()),
@@ -4315,7 +4317,7 @@ impl RepositoryView {
         let uses =
             network_ops::job_remote_uses(job, history.head(), history.refs(), &extras.remotes);
         let credentials =
-            remote_accounts::job_credentials(&accounts, &extras.remote_targets, &uses, &remembered);
+            remote_accounts::job_credentials(accounts, &extras.remote_targets, &uses, remembered);
         (uses, credentials)
     }
 
@@ -4471,13 +4473,12 @@ impl RepositoryView {
         cx: &mut Context<Self>,
     ) {
         use git_core::network::PushStatus;
-        let (accounts, _) = self.account_settings(cx);
         let total = outcome.targets.len();
         let ok = outcome.targets.iter().filter(|t| t.result.is_ok()).count();
         let mut lines = Vec::with_capacity(total);
         for target in &outcome.targets {
             let (host, account) = remote_accounts::push_target_info(
-                &accounts,
+                self.account_settings(cx).0,
                 &target.url,
                 meta.remembered.as_deref(),
             );
@@ -4570,9 +4571,9 @@ impl RepositoryView {
         let (accounts, remembered) = self.account_settings(cx);
         let preferred = web_links::upstream_remote(head, refs, &extras.remote_targets);
         pr_logic::pr_targets(
-            &accounts,
+            accounts,
             &extras.remote_targets,
-            &remembered,
+            remembered,
             preferred.as_deref(),
         )
     }
@@ -4634,7 +4635,7 @@ impl RepositoryView {
             direction: remote_accounts::Direction::Push,
         }];
         let credentials =
-            remote_accounts::job_credentials(&accounts, &extras.remote_targets, &uses, &remembered);
+            remote_accounts::job_credentials(accounts, &extras.remote_targets, &uses, remembered);
         let env = self.job_environment(credentials.accounts, cx);
         let root = self.root.clone();
         let options = git_core::network::PushOptions {
@@ -5995,7 +5996,7 @@ impl RepositoryView {
 
     /// The coloured `+N ~N −N` counters of the Changes row.
     fn change_counters(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let counts = change_counts(self.changes.read(cx).status());
+        let counts = self.changes.read(cx).change_counts();
         if counts.is_empty() {
             return None;
         }
@@ -7427,7 +7428,7 @@ impl RepositoryView {
             return;
         };
         let (accounts, remembered) = self.account_settings(cx);
-        let account_refs = remote_accounts::account_refs(&accounts);
+        let account_refs = remote_accounts::account_refs(accounts);
         let (target, tracked, remote_tips) = {
             let history = self.history.read(cx);
             let refs = history.refs().unwrap_or(&[]);
@@ -7436,7 +7437,7 @@ impl RepositoryView {
                 &extras.remote_targets,
                 history.head(),
                 refs,
-                &remembered,
+                remembered,
             );
             let tracked = target
                 .as_ref()
@@ -7721,7 +7722,11 @@ impl RepositoryView {
             return;
         }
         let (accounts, _) = self.account_settings(cx);
-        let Some(account) = accounts.iter().find(|a| a.id == id) else {
+        let Some(label) = accounts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.label.clone())
+        else {
             return;
         };
         let body = ui::ToastBody {
@@ -7734,7 +7739,7 @@ impl RepositoryView {
             ui::t!(
                 "network.toast.token_rejected",
                 host = target.link.host(),
-                label = account.label.as_str()
+                label = label.as_str()
             ),
             Some(body),
             window,
@@ -9514,6 +9519,26 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("view-nav-count-added").is_none());
         assert!(cx.debug_bounds("view-nav-count-modified").is_some());
+    }
+
+    /// The sidebar draws the stored counters: a redraw counts nothing.
+    #[gpui::test]
+    fn redrawing_the_sidebar_does_not_recount_the_changes(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("view-nav-redraw");
+        commit(repo.path(), "a.txt", "one\n");
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        let (mut cx, _view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("view-nav-count-modified").is_some());
+
+        let counted = crate::changes_view::count_computations();
+        assert!(counted > 0, "the load counted nothing");
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("view-nav-count-modified").is_some());
+        assert_eq!(crate::changes_view::count_computations(), counted);
     }
 
     /// The Worktrees page replaces the history pane and lists the repository's
