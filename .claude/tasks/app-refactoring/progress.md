@@ -389,3 +389,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py 1c43445`: only gains, no token lost — `pub(super)`, `mod`/`use` lines with their names and paths, and the two new module comments.
 - Verified by the main session: line comparison of the old file with the three new ones ignoring visibility (only `use`/`mod` lines and module comments differ); fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S9 — Move the details dock out of repo_view.rs
+- `repo_view/details_dock.rs` (`sync_details` to `set_diff`, `render_details` to `render_split_rows`, `full_message_text`, `muted_note`, `meta_row`), cut by script; `repo_view.rs` 7773 → 6626 lines. `repo_view/tests.rs` gained two imports (`CommitDetails`, `DOCK_HEADER`); no test changed.
+- `m5-moved.py HEAD~1` on the move commit: only gains — `pub(super)` (6), `mod`/`use` lines with their names and paths, the `impl` header, the module comment, braces and the punctuation of signatures rustfmt re-wrapped. No token lost.
+- Verified: line comparison of the old file with the two new ones ignoring visibility (only imports, module lines and three re-wrapped signatures differ); fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.
