@@ -78,3 +78,10 @@
 - PLAN: replan M3 — F7 (closed dialogs stay in memory) is a follow-up — read in code: the loops of the clone and sign-in dialogs end by themselves and the prompt dialogs were handled in M3.S10, so no AC needs it; the fix changes how every dialog opens and takes focus.
 - DECISION: M3.S12 adds the public variant `ApiError::LocalFile` to `forge` — a flag on `Unreachable` or matching its text, both fragile; `forge` is used only inside this workspace — remove the variant and map the local errors back through `io_error`.
 - ASSUMPTION: done in close:M3: a repository or worktree opened again after the other process pushed it past the list limit is kept — eviction is not a deletion, and the repository just opened was missing from Recent; narrows "cannot be put back" above, which still holds for entries the user removed — drop `keep_reopened` in `settings/merge.rs`.
+
+## M4 — Rendering
+- PLAN: plan M4 — 11 steps for U1–U6 and U8–U12 — all hold in the current code; U7 has no step, because its only own fix, a frame cap, is a product decision.
+- PLAN: plan M4 — U3B and U8 are firm instead of "if they still pay off" — AC-5 names the sidebar and the activity grid.
+- PLAN: plan M4 — U9 extends the set page by page instead of borrowing parents or moving to the background — measured 34 ms per run at 100,000 commits and still 24 ms with borrowed parents; the walk order makes one pass over new rows enough.
+- PLAN: plan M4 — U1 also keeps the focus inside the list — the audit misses that the keys of Changes work only while a row has the focus, and a virtualised row loses it when it scrolls away.
+- PLAN: plan M4 — S11 runs the app with a throwaway profile — M1–M3 were never seen on screen, and M4 changes how four screens are drawn.

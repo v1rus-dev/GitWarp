@@ -29,3 +29,7 @@
 ## From M3
 - F7 (from M3.S10): a closed dialog stays in memory. `open_with_view` in `crates/ui/src/components/dialog.rs` builds the dialog once outside a draw; GPUI puts those elements into a thread-local arena that is never cleared, and their click handlers hold the dialog's state strongly. Whatever a dialog holds stays too, such as text typed into the credential dialog. Clean-up on drop does not run either: the folder scan of the Open dialog is stopped by the drop of `InitFlow`. Read in code; only the git prompt dialogs were observed. Fix: take the initial focus and `busy` without building elements, or hold weak entities in the handlers.
 - From the M3 review (older than M3): a git prompt still queued behind another one is shown although its job was cancelled or ended; answering does nothing (`workspace.rs`, `advance_prompts`).
+
+## From the M4 planning
+- ↑/↓ in Changes move the selection without scrolling it into view (`changes_view.rs`, `step_selection`). Older behaviour, kept: scrolling would be a visible change. Fix: `scroll_to_item` with `Nearest` after M4.S6.
+- U7: endless animations redraw at the display rate. A cap (`with_max_fps`) visibly changes the motion: product decision.

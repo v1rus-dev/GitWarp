@@ -78,7 +78,7 @@
         "AC-7"
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
-      "notes": "Findings A1-A14 in the order and under the rules of architecture-plan.md",
+      "notes": "Findings A1-A14 in the order and under the rules of architecture-plan.md. M4 adds sidebar_tree.rs, virtualises the lists of changes_view.rs and the details dock and changes the reach code: line numbers and sizes in the audit are older, plan A2, A3, A6b, A6c, A6g and A13 on the code after M4",
       "status": "todo"
     }
   ],
@@ -639,6 +639,178 @@
       "status": "done",
       "from": "F6",
       "attempts": 1
+    },
+    {
+      "id": "M4.S1",
+      "milestone": "M4",
+      "title": "Create tag without git on the UI thread",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "With the sidebar lists loaded, opening Create tag starts no git process on the UI thread and offers the same remote as git_core::network::default_remote for: origin present, origin absent, no remotes; before the lists are loaded the dialog still opens, with the remote read in the background; the existing ref dialog tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #6; repo_view.rs ref_dialog_context, open_ref_dialog; network_ops::default_remote_of. Test the rule against default_remote on temporary repositories, and the not-loaded case in a gpui test. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S2",
+      "milestone": "M4",
+      "title": "Cheap history rows, account reads and change counters",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "A reload keeps the selection when the commit is on the second page and drops it as today when the commit is gone, and each arriving page is searched only in its own rows; rendering history rows and the sidebar's remotes clones neither Settings nor the account list; the change counters are computed when the status is set, not when drawn (a cfg(test) counter does not grow over redraws), and stay empty while loading or failed",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #12 #11 #10; history_view.rs append, render_rows; repo_view.rs account_settings, resolutions, remote_displays, change_counters; changes_view.rs change_counts and every write of state. PAGE is 2000 rows: call append directly in the test instead of making 2000 commits. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S3",
+      "milestone": "M4",
+      "title": "Drop superseded detail and diff reads",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "Selecting 20 commits without parking starts fewer than 20 detail reads and shows the last commit's details and diff; the same for 20 files in Changes, conflicted ones included; clearing the selection drops the pending read; the generation checks remain",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #4; repo_view.rs sync_details, start_details, start_diff; changes_view.rs start_diff_with. Count started reads with a cfg(test) counter inside the background closure; the test must fail with detach() restored. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S4",
+      "milestone": "M4",
+      "title": "Build each syntax configuration once",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "Two highlights of the same language build its configuration once (cfg(test) counter or pointer equality), also from two threads; the spans equal those of a freshly built configuration for every language; all existing syntax tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #5; syntax.rs highlight, LanguageKind::config, highlight_text. Note config() against highlight_text times for Rust, TypeScript and C++ in progress.md, do not assert them. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S5",
+      "milestone": "M4",
+      "title": "Virtualise the commit details file list",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "With a commit of 1,000 files row 0 has debug_bounds and row 999 has none until it is scrolled to; End selects and shows the last file, Home the first; the arrow keys, a click and the right-click menu work after scrolling; the_file_list_selects_files_and_answers_arrow_keys passes unchanged; row geometry (6 px margins, row height) is as before",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #2; repo_view.rs render_files_body, select_file, files_scroll. Compare the bounds of row 0 before and after the change. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S6",
+      "milestone": "M4",
+      "title": "Virtualise the Changes file lists",
+      "after": [
+        "M4.S5"
+      ],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "With 2,000 untracked files row 0 has debug_bounds and row 1,999 has none until it is scrolled to, in each of the three groups' code path; tooltips and key caps are computed once per group; after a click on a row and scrolling it out of view Space stages, Ctrl+Shift+Z asks to discard and the arrow keys move the selection; Shift+F10 on an off-screen conflicted row scrolls it into view and opens the menu at the row; an empty group, the height of the conflicts group and row geometry are as before; the existing Changes tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #1; changes_view.rs render_group, render_files, open_selected_conflict_menu, conflict_row_bounds, conflict_button_bounds, bind_keys. Read the focus trap in the design first: the key test must fail without the fallback focus. Log the Tab order change as ASSUMPTION. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S7",
+      "milestone": "M4",
+      "title": "Memoise the sidebar nodes",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "Redrawing the view without a change builds the nodes zero times (cfg(test) counter); each of these alone rebuilds them and shows the new state: refs or HEAD, sidebar lists, pull request badge, filter, expansion, selection, remote account display; a collapsed remote's branches are neither sorted nor collected; the order of rows is unchanged and all sidebar.rs tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #3 step A; repo_view.rs tree_nodes, render_sidebar, start_sidebar, set_sidebar_extras; sidebar.rs remotes_section, local_level, Expansion. One invalidation test per key part. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S8",
+      "milestone": "M4",
+      "title": "Draw the sidebar tree in a cached view",
+      "after": [
+        "M4.S7"
+      ],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "Hovering and scrolling History, typing in the commit message and an animation frame elsewhere build the tree zero times (cfg(test) counter in the tree view); a changed node set is on screen in the same frame it is first drawn, without any further event; a click on the already selected row moves the keyboard marker there; keyboard, context menu, double click, rename, delete, badge click, wheel scrolling, the scrollbar after expanding a folder and the reveal of the current branch work; the existing sidebar and tree tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && cargo test -p ui && cargo build -p ui --examples",
+      "notes": "audit/ui-performance.md #3 step B; new crates/app/src/sidebar_tree.rs; repo_view.rs render_sidebar, toggle_node; crates/ui/src/components/tree.rs mouse handlers. 'Cached views' in the design is binding: a notify during a draw is lost. See 'M4 - design' in architecture-plan.md",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M4.S9",
+      "milestone": "M4",
+      "title": "Draw the activity grid in a cached view",
+      "after": [
+        "M4.S8"
+      ],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "Hovering and scrolling History builds the heatmap zero times (cfg(test) counter); the strip is notified by History only when the day filter or its count changes; hovering a cell and moving the keyboard cursor redraw the grid without window.refresh() and still show tooltip and ring; a new count, author, year or filter is on screen in the same frame; the existing tests of the activity strip, the grid at the newest week, Escape after a keyboard pick and crates/ui/tests/heatmap.rs pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && cargo test -p ui && cargo build -p ui --examples",
+      "notes": "audit/ui-performance.md #8; activity_strip.rs new, render_body; crates/ui/src/components/heatmap.rs. Reuse the pattern of M4.S8. Compare the grid's bounds before and after. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S10",
+      "milestone": "M4",
+      "title": "Extend the set of commits known to the host page by page",
+      "after": [],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "For generated graphs with merges, several tips and unloaded parents the set equals that of hosting_status::reachable after every page; a new page visits only its own rows (cfg(test) counter); changed tips and replaced rows, also with an equal row count, start over; the existing hosting_status tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/ui-performance.md #9; repo_view.rs refresh_reach; history_view.rs reachable_from, append; hosting_status.rs reachable, HostingState::set_reach, reach_outdated, retarget. Only the main rows count, not the day or branch filter rows. State in a comment that --date-order (git-core/src/log.rs) makes one pass enough. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M4.S11",
+      "milestone": "M4",
+      "title": "Look at the running app",
+      "after": [
+        "M4.S1",
+        "M4.S2",
+        "M4.S3",
+        "M4.S4",
+        "M4.S5",
+        "M4.S6",
+        "M4.S7",
+        "M4.S8",
+        "M4.S9",
+        "M4.S10"
+      ],
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "acceptance": "progress.md records, for the build at M4's start commit and the current one, with a throwaway profile and a generated repository (2,000 untracked files, a 1,000-file commit, 500 branches), whether History, Changes with a side-by-side diff, the sidebar and the activity strip look the same, and the CPU time of the process over the same scripted scroll; differences that M4 caused are fixed with a test; if the app cannot draw here, a Not verified line says why; the developer's profile, keychain and SSH files are not touched",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && cargo test -p ui && cargo build -p ui --examples",
+      "notes": "'Look at it' in the design. Build the old commit in a git worktree outside the repository under $TMPDIR and remove it afterwards. Keep screenshots out of git. The commit of this step may contain only notes. See 'M4 - design' in architecture-plan.md",
+      "status": "todo"
     }
   ],
   "found": [
