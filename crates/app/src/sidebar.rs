@@ -70,7 +70,7 @@ const MAX_DIRECT_CHILDREN: usize = 200;
 /// start expanded (a section or remote with more than
 /// [`MAX_DIRECT_CHILDREN`] direct children starts collapsed); a toggle stores
 /// only the keys the user changed, so clearing the filter never loses them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Expansion {
     overrides: HashMap<SharedString, bool>,
 }
@@ -859,12 +859,8 @@ impl Builder<'_> {
             }
         }
         // Leaves first, then folders; each group case-insensitively sorted.
-        leaf_entries.sort_by(|a, b| {
-            leaf_segment(a)
-                .to_lowercase()
-                .cmp(&leaf_segment(b).to_lowercase())
-        });
-        folders.sort_by_key(|(name, _)| name.to_lowercase());
+        leaf_entries.sort_by_cached_key(|entry| leaf_segment(entry).to_lowercase());
+        folders.sort_by_cached_key(|(name, _)| name.to_lowercase());
 
         let mut out = Vec::new();
         let mut leaves = 0;
@@ -952,21 +948,20 @@ impl Builder<'_> {
         let mut built = Vec::new();
         let mut matches = 0;
         for name in &names {
-            let mut branches: Vec<(&str, &Ref)> = refs
-                .iter()
-                .filter(|r| r.kind == RefKind::RemoteBranch)
-                .filter_map(|r| {
-                    let label = r.name.strip_prefix(name.as_str())?.strip_prefix('/')?;
-                    // `<remote>/HEAD` is a symbolic duplicate, not a branch.
-                    (!label.is_empty() && label != "HEAD").then_some((label, r))
-                })
-                .collect();
-            branches.sort_by_key(|(label, _)| label.to_lowercase());
+            let branches = || {
+                refs.iter()
+                    .filter(|r| r.kind == RefKind::RemoteBranch)
+                    .filter_map(|r| {
+                        let label = r.name.strip_prefix(name.as_str())?.strip_prefix('/')?;
+                        // `<remote>/HEAD` is a symbolic duplicate, not a branch.
+                        (!label.is_empty() && label != "HEAD").then_some((label, r))
+                    })
+            };
             let key = format!("remote:{name}");
 
             if self.filtering() {
                 let mut children = Vec::new();
-                for (label, reference) in branches {
+                for (label, reference) in sorted_by_label(branches()) {
                     if self.matches_remote(name, label) {
                         children.push(self.remote_branch(reference, label));
                     }
@@ -980,12 +975,13 @@ impl Builder<'_> {
                 continue;
             }
 
-            let expanded = self.expanded(&key, branches.len() <= MAX_DIRECT_CHILDREN);
+            // A collapsed remote only needs the count, for its default state.
+            let expanded = self.expanded(&key, branches().count() <= MAX_DIRECT_CHILDREN);
             // A remote with no branches is still shown, just empty.
             built.push(self.remote_node(name, &key, expanded));
             if expanded {
                 built.extend(self.remote_account_rows(name));
-                for (label, reference) in branches {
+                for (label, reference) in sorted_by_label(branches()) {
                     built.push(self.remote_branch(reference, label));
                 }
             }
@@ -1351,6 +1347,23 @@ impl Builder<'_> {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Remote branches collected and sorted on this thread.
+    static SORTED_REMOTE_BRANCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A remote's branches as `(label, ref)`, case-insensitively sorted by label.
+fn sorted_by_label<'a>(
+    branches: impl Iterator<Item = (&'a str, &'a Ref)>,
+) -> Vec<(&'a str, &'a Ref)> {
+    let mut branches: Vec<_> = branches.collect();
+    branches.sort_by_cached_key(|(label, _)| label.to_lowercase());
+    #[cfg(test)]
+    SORTED_REMOTE_BRANCHES.with(|sorted| sorted.set(sorted.get() + branches.len()));
+    branches
 }
 
 /// The label of the branch entry at its own level.
@@ -2189,6 +2202,44 @@ mod tests {
         assert_eq!(
             find(&nodes, "section:remotes").unwrap().trailing,
             Some(TreeNodeTrailing::Count("1".into()))
+        );
+    }
+
+    #[test]
+    fn a_collapsed_remote_neither_collects_nor_sorts_its_branches() {
+        let refs = [
+            reference(RefKind::RemoteBranch, "origin/b"),
+            reference(RefKind::RemoteBranch, "origin/A"),
+            reference(RefKind::RemoteBranch, "origin/a"),
+            reference(RefKind::RemoteBranch, "origin/HEAD"),
+        ];
+        let extras = SidebarExtras {
+            remotes: vec!["origin".to_owned()],
+            ..Default::default()
+        };
+        let mut expansion = Expansion::default();
+        let sorted = || SORTED_REMOTE_BRANCHES.with(std::cell::Cell::get);
+
+        let before = sorted();
+        let open = build_nodes(&refs, Some(&extras), None, &expansion, "");
+        assert_eq!(sorted() - before, 3);
+        // Ties keep the ref order.
+        let branches: Vec<&str> = open
+            .iter()
+            .filter(|node| node.key.starts_with("rbranch:"))
+            .map(|node| node.label.as_ref())
+            .collect();
+        assert_eq!(branches, vec!["A", "a", "b"]);
+
+        expansion.toggle("remote:origin", true);
+        let before = sorted();
+        let closed = build_nodes(&refs, Some(&extras), None, &expansion, "");
+        assert_eq!(sorted(), before);
+        assert!(!find(&closed, "remote:origin").unwrap().expanded);
+        assert!(closed.iter().all(|node| !node.key.starts_with("rbranch:")));
+        assert_eq!(
+            find(&closed, "section:remotes").unwrap().trailing,
+            find(&open, "section:remotes").unwrap().trailing
         );
     }
 

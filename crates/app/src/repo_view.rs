@@ -507,6 +507,13 @@ pub struct RepositoryView {
     filter: String,
     /// The sidebar's own lists; `None` while they load.
     sidebar_extras: Option<SidebarExtras>,
+    /// Bumped at every write of `sidebar_extras`.
+    sidebar_extras_version: u64,
+    /// The last built sidebar rows and the inputs they were built from.
+    sidebar_cache: Option<(SidebarKey, Rc<SidebarRows>)>,
+    /// Times the sidebar rows were really built, for tests.
+    #[cfg(test)]
+    sidebar_builds: usize,
     /// The remote-account picker or Add account dialog opened from a remote's
     /// menu, kept alive while it is open.
     account_modal: Option<gpui::AnyEntity>,
@@ -1255,6 +1262,10 @@ impl RepositoryView {
             sidebar: Expansion::default(),
             filter: String::new(),
             sidebar_extras: None,
+            sidebar_extras_version: 0,
+            sidebar_cache: None,
+            #[cfg(test)]
+            sidebar_builds: 0,
             account_modal: None,
             sidebar_root: None,
             sidebar_generation: 0,
@@ -4930,6 +4941,7 @@ impl RepositoryView {
             Err(error) => {
                 log::warn!("could not read the sidebar: {error}");
                 self.sidebar_extras = Some(SidebarExtras::default());
+                self.sidebar_extras_version = self.sidebar_extras_version.wrapping_add(1);
                 return;
             }
         };
@@ -4981,6 +4993,7 @@ impl RepositoryView {
         self.history
             .update(cx, |history, _| history.set_remote_targets(targets));
         self.sidebar_extras = Some(extras);
+        self.sidebar_extras_version = self.sidebar_extras_version.wrapping_add(1);
         let trigger = std::mem::replace(&mut self.hosting_trigger, PrTrigger::Focus);
         self.hosting_sync(trigger, cx);
         cx.notify();
@@ -6097,12 +6110,13 @@ impl RepositoryView {
         let tabs = (has_prs && !worktrees_mode).then(|| self.sidebar_tabs(cx));
         // The tree is not built while the worktree panel or the PR panel
         // stands in for it.
-        let nodes = if worktrees_mode || show_prs {
-            Vec::new()
+        let sidebar = if worktrees_mode || show_prs {
+            Rc::default()
         } else {
             let remotes = self.remote_displays(cx);
-            self.tree_nodes(&remotes, cx)
+            self.sidebar_rows(remotes, cx)
         };
+        let nodes = &sidebar.nodes;
         if let Some(index) = nodes.iter().position(|node| node.current) {
             // Reveal the checked-out branch only when it actually changes.
             // ScrollHandle re-applies a `scroll_to_item` on every prepaint, so
@@ -6119,19 +6133,12 @@ impl RepositoryView {
         }
         let filtering = !self.filter.trim().is_empty();
         let no_matches = !worktrees_mode && !show_prs && filtering && nodes.is_empty();
-        // Every row's identity and expansion, so a click, Enter/Space or
-        // ←/→ can toggle any expandable node, not only the sections.
-        let rows: Vec<(SharedString, bool, bool)> = nodes
-            .iter()
-            .map(|node| (node.key.clone(), node.has_children, node.expanded))
-            .collect();
-
         let view = cx.entity();
         let activate = {
-            let rows = rows.clone();
+            let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, has_children, expanded)) = rows.get(index).cloned() else {
+                let Some((key, has_children, expanded)) = sidebar.rows.get(index).cloned() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
@@ -6153,10 +6160,10 @@ impl RepositoryView {
         // activation Space gives (select, reveal, or toggle a folder).
         let confirm = {
             let activate = activate.clone();
-            let rows = rows.clone();
+            let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, has_children, _)) = rows.get(index).cloned() else {
+                let Some((key, has_children, _)) = sidebar.rows.get(index).cloned() else {
                     return;
                 };
                 let handled = !has_children
@@ -6170,10 +6177,10 @@ impl RepositoryView {
         };
         // F2 and Delete run the row menu's Rename / Delete item.
         let shortcut = |hint: &'static str| {
-            let rows = rows.clone();
+            let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
@@ -6186,10 +6193,10 @@ impl RepositoryView {
         // A right-click selects the row and opens its kind's menu at the
         // pointer; the sidebar keeps the keyboard focus.
         let context_menu = {
-            let rows = rows.clone();
+            let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
@@ -6201,10 +6208,10 @@ impl RepositoryView {
         // remote branch or tag checks out, asking first when the work tree is
         // dirty. A single click keeps selecting the row.
         let open = {
-            let rows = rows.clone();
+            let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
                     return;
                 };
                 view.update(cx, |view, cx| view.open_sidebar_node(&key, window, cx));
@@ -6213,10 +6220,10 @@ impl RepositoryView {
 
         // A click on a branch row's pull request badge opens its popover.
         let pr_click = {
-            let rows = rows.clone();
+            let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
                     return;
                 };
                 let Some(branch) = key.strip_prefix("local:") else {
@@ -6289,12 +6296,12 @@ impl RepositoryView {
                                 .min_w_0()
                                 .min_h_0()
                                 .child(
-                                    Tree::new("sidebar-tree", nodes)
+                                    Tree::new("sidebar-tree", sidebar.nodes.clone())
                                         .horizontal_scroll()
                                         .scroll_handle(self.sidebar_scroll.clone())
-                                        .on_toggle(node_toggler(rows.clone(), view.clone()))
-                                        .on_expand(node_toggler(rows.clone(), view.clone()))
-                                        .on_collapse(node_toggler(rows.clone(), view.clone()))
+                                        .on_toggle(node_toggler(sidebar.clone(), view.clone()))
+                                        .on_expand(node_toggler(sidebar.clone(), view.clone()))
+                                        .on_collapse(node_toggler(sidebar.clone(), view.clone()))
                                         .on_activate(activate)
                                         .on_confirm(confirm)
                                         .on_rename(rename)
@@ -6380,6 +6387,50 @@ impl RepositoryView {
             }
         }
         nodes
+    }
+
+    /// [`Self::tree_nodes`] with the row identities, built only when one of
+    /// its inputs changed since the last frame.
+    fn sidebar_rows(&mut self, remotes: RemoteDisplays, cx: &Context<Self>) -> Rc<SidebarRows> {
+        let history = self.history.entity_id();
+        let meta_version = self.history.read(cx).meta_version();
+        if let Some((key, rows)) = &self.sidebar_cache {
+            if key.history == history
+                && key.meta_version == meta_version
+                && key.extras_version == self.sidebar_extras_version
+                && key.has_extras == self.sidebar_extras.is_some()
+                && Arc::ptr_eq(&key.hosting, &self.hosting_view)
+                && key.filter == self.filter
+                && key.expansion == self.sidebar
+                && key.selected == self.selected_node
+                && key.remotes == remotes
+            {
+                return rows.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.sidebar_builds += 1;
+        }
+        let nodes = self.tree_nodes(&remotes, cx);
+        let rows = nodes
+            .iter()
+            .map(|node| (node.key.clone(), node.has_children, node.expanded))
+            .collect();
+        let built = Rc::new(SidebarRows { nodes, rows });
+        let key = SidebarKey {
+            history,
+            meta_version,
+            extras_version: self.sidebar_extras_version,
+            has_extras: self.sidebar_extras.is_some(),
+            hosting: self.hosting_view.clone(),
+            filter: self.filter.clone(),
+            expansion: self.sidebar.clone(),
+            selected: self.selected_node.clone(),
+            remotes,
+        };
+        self.sidebar_cache = Some((key, built.clone()));
+        built
     }
 
     fn render_sidebar_splitter(
@@ -9098,13 +9149,37 @@ fn run_worktree_action(
     }
 }
 
+/// The sidebar tree's rows as built from one [`SidebarKey`].
+#[derive(Default)]
+struct SidebarRows {
+    nodes: Vec<TreeNodeData>,
+    /// Every row's `(key, has_children, expanded)`, so a click, Enter/Space or
+    /// ←/→ can toggle any expandable node, not only the sections.
+    rows: Vec<(SharedString, bool, bool)>,
+}
+
+/// Every mutable input of [`RepositoryView::tree_nodes`].
+struct SidebarKey {
+    history: gpui::EntityId,
+    /// Stands for the refs and HEAD.
+    meta_version: u64,
+    /// Stands for the sidebar's own lists.
+    extras_version: u64,
+    has_extras: bool,
+    hosting: Arc<HostingView>,
+    filter: String,
+    expansion: Expansion,
+    selected: Option<SharedString>,
+    remotes: RemoteDisplays,
+}
+
 /// A click, Enter/Space or ←/→ on an expandable row flips its expansion.
 fn node_toggler(
-    rows: Vec<(SharedString, bool, bool)>,
+    sidebar: Rc<SidebarRows>,
     view: Entity<RepositoryView>,
 ) -> impl Fn(usize, &mut Window, &mut App) + 'static {
     move |index, window, cx| {
-        let Some((key, has_children, expanded)) = rows.get(index).cloned() else {
+        let Some((key, has_children, expanded)) = sidebar.rows.get(index).cloned() else {
             return;
         };
         if !has_children {
@@ -10816,6 +10891,172 @@ mod tests {
         cx.run_until_parked();
         cx.run_until_parked();
         assert!(branch_names(&repo).iter().any(|n| n == "from-b"));
+    }
+
+    fn sidebar_builds(cx: &gpui::VisualTestContext, view: &Entity<RepositoryView>) -> usize {
+        view.read_with(cx, |view, _| view.sidebar_builds)
+    }
+
+    fn redraw(cx: &mut gpui::VisualTestContext, view: &Entity<RepositoryView>) {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+
+    /// The cached node with `key`, as the last frame drew it.
+    fn cached_node(
+        cx: &gpui::VisualTestContext,
+        view: &Entity<RepositoryView>,
+        key: &str,
+    ) -> Option<ui::TreeNodeData> {
+        view.read_with(cx, |view, _| {
+            let (_, rows) = view.sidebar_cache.as_ref().expect("the sidebar was built");
+            rows.nodes.iter().find(|node| node.key == key).cloned()
+        })
+    }
+
+    /// Applies `change`, redraws and asserts that the sidebar was built again.
+    fn assert_rebuilds(
+        cx: &mut gpui::VisualTestContext,
+        view: &Entity<RepositoryView>,
+        what: &str,
+        change: impl FnOnce(&mut RepositoryView, &mut Context<RepositoryView>),
+    ) {
+        let before = sidebar_builds(cx, view);
+        view.update(cx, |view, cx| {
+            change(view, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(sidebar_builds(cx, view), before + 1, "{what}");
+    }
+
+    #[gpui::test]
+    fn redrawing_an_unchanged_view_does_not_rebuild_the_sidebar(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-memo-redraw");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let before = sidebar_builds(&cx, &view);
+        assert!(before > 0);
+
+        redraw(&mut cx, &view);
+        redraw(&mut cx, &view);
+        assert_eq!(sidebar_builds(&cx, &view), before);
+    }
+
+    #[gpui::test]
+    fn each_sidebar_view_input_rebuilds_the_rows(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-memo-inputs");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+
+        assert_rebuilds(&mut cx, &view, "sidebar lists", |view, cx| {
+            let mut extras = view.sidebar_extras.clone().expect("the lists loaded");
+            extras.stashes.push(git_core::Stash {
+                index: 0,
+                oid: Oid::from_hex(&"1".repeat(40)).unwrap(),
+                message: "On main: parked".to_owned(),
+            });
+            view.set_sidebar_extras(view.sidebar_generation, extras, cx);
+        });
+        assert!(cached_node(&cx, &view, "stash:0").is_some());
+
+        assert_rebuilds(&mut cx, &view, "pull request badge", |view, _| {
+            let mut hosting = HostingView::default();
+            hosting.prs.insert(
+                "feature".to_owned(),
+                crate::hosting_status::PrBadgeView {
+                    number: 7,
+                    state: ui::PrBadgeState::Open,
+                    review: None,
+                    text: "#7".into(),
+                    tooltip: "#7".into(),
+                },
+            );
+            view.hosting_view = Arc::new(hosting);
+        });
+        let badge = cached_node(&cx, &view, "local:feature").and_then(|node| node.pr);
+        assert_eq!(badge.expect("the badge is shown").text.as_ref(), "#7");
+
+        assert_rebuilds(&mut cx, &view, "selection", |view, _| {
+            view.selected_node = Some("local:feature".into());
+        });
+        assert!(cached_node(&cx, &view, "local:feature").unwrap().selected);
+
+        assert_rebuilds(&mut cx, &view, "expansion", |view, _| {
+            view.sidebar.toggle("section:local", true);
+        });
+        assert!(cached_node(&cx, &view, "local:feature").is_none());
+
+        assert_rebuilds(&mut cx, &view, "filter", |view, _| {
+            view.filter = "feat".to_owned();
+        });
+        assert!(cached_node(&cx, &view, "local:feature").is_some());
+        assert!(cached_node(&cx, &view, "local:main").is_none());
+    }
+
+    #[gpui::test]
+    fn new_refs_and_a_moved_head_rebuild_the_sidebar(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-memo-refs");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let history = view.read_with(&cx, |view, _| view.history());
+
+        for (args, key) in [
+            (["branch", "later"].as_slice(), "local:later"),
+            (["checkout", "-q", "feature"].as_slice(), "local:feature"),
+        ] {
+            let before = sidebar_builds(&cx, &view);
+            run_git(repo.path(), args);
+            history.update(&mut cx, |history, cx| history.refresh_refs(cx));
+            cx.run_until_parked();
+            redraw(&mut cx, &view);
+            assert!(sidebar_builds(&cx, &view) > before, "{args:?}");
+            assert!(cached_node(&cx, &view, key).is_some(), "{args:?}");
+        }
+        assert!(cached_node(&cx, &view, "local:feature").unwrap().current);
+    }
+
+    #[gpui::test]
+    fn a_changed_remote_account_display_rebuilds_the_sidebar(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("sidebar-memo-account");
+        commit(repo.path(), "a.txt", "one\n");
+        // An unknown host: no public check, so no request leaves the test.
+        run_git(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.invalid/o/r.git",
+            ],
+        );
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        assert!(cached_node(&cx, &view, "remote:origin")
+            .unwrap()
+            .trailing
+            .is_none());
+
+        // The account appears after the lists loaded, so nothing syncs hosting.
+        let mut settings = crate::settings::Settings::default();
+        settings.accounts.push(crate::settings::AccountRecord {
+            id: "a1".to_owned(),
+            kind: "gitlab".to_owned(),
+            base_url: "https://git.example.invalid".to_owned(),
+            login: "mira-k".to_owned(),
+            label: "mira-k".to_owned(),
+            method: crate::settings::AccountMethod::Token,
+            ssh_host: None,
+            imported_from: None,
+        });
+        assert_rebuilds(&mut cx, &view, "remote account display", |_, cx| {
+            cx.set_global(crate::AppSettings::new(None, settings));
+        });
+        let remote = cached_node(&cx, &view, "remote:origin").unwrap();
+        assert!(
+            remote.tooltip.is_some() && remote.badge.is_some(),
+            "{remote:?}"
+        );
     }
 
     fn local_ref(name: &str, upstream: Option<&str>, ahead: usize, behind: usize) -> git_core::Ref {

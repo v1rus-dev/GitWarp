@@ -295,3 +295,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Tests: eight in total. The four focus/menu ones fail without their part of the change (checked by the implementer); the virtualisation one does not compile on the old code, so it was not run there; the geometry one guards values measured on the old code.
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1104, 1 ignored).
 - Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
+
+### M4.S7 — Memoise the sidebar nodes
+- `repo_view.rs`: `sidebar_rows` keeps the built nodes and row identities in an `Rc`, keyed by the history entity and `meta_version`, a counter of `sidebar_extras` writes, the `hosting_view` pointer, filter, expansion, selection and the remote displays; the row callbacks share the `Rc`, only the `Tree` still takes a copy of the nodes each frame. `tree_nodes` is unchanged.
+- `sidebar.rs`: a collapsed remote only counts its branches; sort keys are computed once; `Expansion` is `PartialEq`.
+- Tests: five (no rebuild on redraw; rebuild and new state for each input; a collapsed remote sorts nothing). Not run against the old code: they use the new cache and counters.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1109, 1 ignored).
+- Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).

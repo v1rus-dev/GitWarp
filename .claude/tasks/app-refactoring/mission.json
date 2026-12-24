@@ -744,7 +744,8 @@
       "acceptance": "Redrawing the view without a change builds the nodes zero times (cfg(test) counter); each of these alone rebuilds them and shows the new state: refs or HEAD, sidebar lists, pull request badge, filter, expansion, selection, remote account display; a collapsed remote's branches are neither sorted nor collected; the order of rows is unchanged and all sidebar.rs tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #3 step A; repo_view.rs tree_nodes, render_sidebar, start_sidebar, set_sidebar_extras; sidebar.rs remotes_section, local_level, Expansion. One invalidation test per key part. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S8",
