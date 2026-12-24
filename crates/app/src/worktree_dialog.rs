@@ -456,14 +456,19 @@ impl WorktreeDialog {
         self.needs_branch_confirm() && !self.force_branch
     }
 
-    /// Whether the branch is deleted even though it is unmerged: confirmed,
-    /// or the user turned the confirmation off.
+    /// Whether the branch is deleted with force. Also when our check found it
+    /// merged: `git branch -d` compares with HEAD/upstream and would refuse a
+    /// branch merged only on the remote main or by squash/rebase. For an
+    /// unmerged one: confirmed, or the user turned the confirmation off.
+    /// `None` (check not finished) keeps the safe `-d`.
     fn force_delete_branch(&self) -> bool {
-        self.unmerged == Some(true) && (self.force_branch || !self.confirm_delete_branch)
+        self.unmerged == Some(false)
+            || (self.unmerged == Some(true) && (self.force_branch || !self.confirm_delete_branch))
     }
 
     /// Finds out in the background whether `branch` is merged into the main
-    /// line, so ticking "Also delete branch" can ask again for an unmerged one.
+    /// line (local or remote copy; plain, squash or rebase merge), so ticking
+    /// "Also delete branch" can ask again for an unmerged one.
     fn check_branch_merged(&mut self, cx: &mut Context<Self>) {
         let Some(branch) = self.target.as_ref().and_then(|t| t.branch.clone()) else {
             return;
@@ -478,11 +483,11 @@ impl WorktreeDialog {
                 .background_executor()
                 .spawn(async move {
                     let repo = Repo::open(git, &root)?;
-                    let log = repo.branch_log(&branch, main.as_deref(), 1)?;
-                    let on_main = log
-                        .fork_point
-                        .is_some_and(|fork| log.commits.first().is_some_and(|c| c.id == fork));
-                    Ok::<_, Error>(log.merged_into.is_none() && !on_main)
+                    let merged = main
+                        .as_deref()
+                        .map(|m| repo.branch_merged(&branch, m))
+                        .transpose()?;
+                    Ok::<_, Error>(!merged.unwrap_or(false))
                 })
                 .await
                 // When the state cannot be read, ask: deleting is the risk.

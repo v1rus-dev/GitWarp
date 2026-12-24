@@ -339,3 +339,104 @@ fn add_worktree_tracking_creates_a_tracking_branch() {
         "origin/feat"
     );
 }
+
+#[test]
+fn branch_merged_is_true_when_only_the_remote_main_has_the_merge() {
+    let up = new_repo();
+    let u = up.path();
+    write_commit(u, "a.txt", "a\n", "a");
+    let local = tempfile::tempdir().unwrap();
+    let l = local.path();
+    git(
+        l,
+        &["clone", "-q", u.to_str().unwrap(), l.to_str().unwrap()],
+    );
+    git(l, &["checkout", "-q", "-b", "feature"]);
+    write_commit(l, "f.txt", "f\n", "f");
+    git(l, &["push", "-q", "origin", "feature"]);
+    git(u, &["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+    git(l, &["fetch", "-q"]);
+    let repo = open(l);
+    assert!(repo.branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_true_after_a_squash_merge() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f1.txt", "1\n", "f1");
+    write_commit(d, "f2.txt", "2\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "feature"]);
+    git(d, &["commit", "-q", "-m", "squash"]);
+    write_commit(d, "other.txt", "o\n", "other");
+    assert!(open(d).branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_true_after_a_rebase_merge() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f1.txt", "1\n", "f1");
+    write_commit(d, "f2.txt", "2\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    git(d, &["cherry-pick", "feature~1", "feature"]);
+    assert!(open(d).branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_false_for_an_unmerged_branch() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f.txt", "f\n", "f");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    let repo = open(d);
+    assert!(!repo.branch_merged("feature", "main").unwrap());
+    assert!(!repo.branch_merged("main", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_true_after_a_plain_or_fast_forward_merge() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "ff"]);
+    write_commit(d, "ff.txt", "x\n", "ff");
+    git(d, &["checkout", "-q", "-b", "feature", "main"]);
+    write_commit(d, "f.txt", "f\n", "f");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    git(d, &["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+    git(d, &["checkout", "-q", "-b", "ff2", "main"]);
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "ff2"]);
+    let repo = open(d);
+    assert!(repo.branch_merged("feature", "main").unwrap());
+    assert!(repo.branch_merged("ff2", "main").unwrap());
+    assert!(!repo.branch_merged("ff", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_squash_detection_ignores_color_config() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    git(d, &["config", "color.diff", "always"]);
+    git(d, &["config", "color.ui", "always"]);
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f1.txt", "1\n", "f1");
+    write_commit(d, "f2.txt", "2\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "feature"]);
+    git(d, &["commit", "-q", "-m", "squash"]);
+    write_commit(d, "other.txt", "o\n", "other");
+    assert!(open(d).branch_merged("feature", "main").unwrap());
+}

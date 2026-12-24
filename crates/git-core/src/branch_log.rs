@@ -89,6 +89,172 @@ pub(crate) fn branch_log(
     })
 }
 
+/// Whether `branch` is merged into `main` (both local branch names): looks at
+/// the local main, its upstream and every remote copy of it, and accepts
+/// plain, squash and rebase merges. A branch is never merged into itself.
+/// Read-only: writes no objects or refs.
+pub(crate) fn branch_merged(repo: &Repo, branch: &str, main: &str) -> Result<bool> {
+    let tip = resolve(repo, branch)?.ok_or(Error::Parse("branch not found"))?;
+    if branch == main {
+        return Ok(false);
+    }
+    let mut names = vec![format!("refs/heads/{main}")];
+    let upstream = repo
+        .command()
+        .args([
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--symbolic-full-name",
+            "--end-of-options",
+        ])
+        .arg(format!("{main}@{{upstream}}"))
+        .output()
+        .map_err(Error::Spawn)?;
+    if upstream.status.success() {
+        let name = String::from_utf8_lossy(&upstream.stdout).trim().to_owned();
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    for remote in repo.remotes()? {
+        names.push(format!("refs/remotes/{remote}/{main}"));
+    }
+    let mut targets: Vec<Oid> = Vec::new();
+    for name in names {
+        if let Some(oid) = resolve(repo, &name)? {
+            if !targets.contains(&oid) {
+                targets.push(oid);
+            }
+        }
+    }
+    for target in targets {
+        if is_ancestor(repo, tip, target)?
+            || rebase_merged(repo, tip, target)?
+            || squash_merged(repo, tip, target)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_ancestor(repo: &Repo, tip: Oid, target: Oid) -> Result<bool> {
+    let out = repo
+        .command()
+        .args(["merge-base", "--is-ancestor"])
+        .arg(tip.to_string())
+        .arg(target.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => check_output(out, "merge-base --is-ancestor").map(|_| false),
+    }
+}
+
+/// `git cherry` marks commits whose patch is already upstream with `-`.
+fn rebase_merged(repo: &Repo, tip: Oid, target: Oid) -> Result<bool> {
+    let out = repo
+        .command()
+        .arg("cherry")
+        .arg(target.to_string())
+        .arg(tip.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    let out = check_output(out, "cherry")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().peekable();
+    Ok(lines.peek().is_some() && lines.all(|l| l.starts_with('-')))
+}
+
+/// The branch's whole diff from the fork point has the same patch id as one
+/// commit on the target since then (a squash merge).
+fn squash_merged(repo: &Repo, tip: Oid, target: Oid) -> Result<bool> {
+    let base = repo
+        .command()
+        .args(["merge-base"])
+        .arg(target.to_string())
+        .arg(tip.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    if !base.status.success() {
+        return Ok(false);
+    }
+    let Some(base) = Oid::from_hex(String::from_utf8_lossy(&base.stdout).trim()) else {
+        return Ok(false);
+    };
+    if base == tip {
+        return Ok(false);
+    }
+    let diff = repo
+        .command()
+        .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"])
+        .arg(base.to_string())
+        .arg(tip.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    let diff = check_output(diff, "diff")?;
+    if diff.stdout.is_empty() {
+        return Ok(false);
+    }
+    let branch_ids = patch_ids(repo, diff.stdout)?;
+    let Some(branch_id) = branch_ids
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+    else {
+        return Ok(false);
+    };
+    let log = repo
+        .command()
+        .args([
+            "log",
+            "-p",
+            "--no-merges",
+            "--max-count=1000",
+            "--format=commit %H",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ])
+        .arg(format!("{base}..{target}"))
+        .output()
+        .map_err(Error::Spawn)?;
+    let log = check_output(log, "log -p")?;
+    if log.stdout.is_empty() {
+        return Ok(false);
+    }
+    let main_ids = patch_ids(repo, log.stdout)?;
+    Ok(main_ids
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some(branch_id)))
+}
+
+/// Pipes `input` through `git patch-id --stable`; a writer thread avoids a
+/// pipe deadlock on large input.
+fn patch_ids(repo: &Repo, input: Vec<u8>) -> Result<String> {
+    use std::io::Write;
+    let mut child = repo
+        .command()
+        .args(["patch-id", "--stable"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(Error::Spawn)?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let writer = std::thread::spawn(move || {
+        // A closed pipe just means patch-id stopped reading.
+        let _ = stdin.write_all(&input);
+    });
+    let out = child.wait_with_output().map_err(Error::Spawn)?;
+    let _ = writer.join();
+    let out = check_output(out, "patch-id")?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn resolve(repo: &Repo, rev: &str) -> Result<Option<Oid>> {
     let out = repo
         .command()
