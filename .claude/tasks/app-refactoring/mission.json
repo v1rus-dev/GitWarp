@@ -37,7 +37,8 @@
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
       "notes": "Findings G6-G9 G12-G14, the defects under G 'Below the cut', timeout part of S7",
-      "status": "todo"
+      "status": "active",
+      "start": "57ac94a31edef357baf321ed74938db17b75485b"
     },
     {
       "id": "M3",
