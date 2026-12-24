@@ -1,3 +1,4 @@
+use super::columns::{GRAPH_FIT_MAX, GRAPH_MIN, SUMMARY_MIN};
 use super::*;
 use crate::test_support::{commit_file as commit, run_git as git_in};
 use gpui::px;
