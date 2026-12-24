@@ -87,3 +87,4 @@
 - PLAN: plan M4 — S11 runs the app with a throwaway profile — M1–M3 were never seen on screen, and M4 changes how four screens are drawn.
 - ASSUMPTION: only a later ref dialog drops a Create tag dialog still waiting for its remote; another modal or a repository switch in that moment does not — the wait is one `git remote` before the sidebar lists first load — bump `ref_dialog_generation` in those places too.
 - ASSUMPTION: the row buttons of Changes files that are scrolled off screen are no longer in the Tab order — accepted by the audit, the price of building only visible rows — draw all rows again in `render_group`.
+- ASSUMPTION: done in M4.S11: a test for the end of the Changes file lists — M4.S6 also fixed rows cut off under the next group header, seen only on screen; the change in scrollbar position is kept as part of that fix — remove the test to reverse.

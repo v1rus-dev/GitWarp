@@ -4061,6 +4061,38 @@ mod tests {
         }
     }
 
+    /// The end of a long list stays above the next group's header. Before the
+    /// lists were virtualised, the last rows were cut off under it.
+    #[gpui::test]
+    fn the_last_row_of_a_long_list_can_be_scrolled_into_sight(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("changes-list-end");
+        write(repo.path(), "base.txt", "base\n");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        for n in 0..100 {
+            write(repo.path(), &format!("u{n:03}.txt"), "u\n");
+        }
+        write(repo.path(), "s.txt", "s\n");
+        git(repo.path(), &["add", "s.txt"]);
+        let (mut cx, _view) = open_changes(&repo, cx);
+        let first = cx.debug_bounds("changes-unstaged-0").expect("first row");
+        cx.simulate_event(gpui::ScrollEvent {
+            position: first.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+            ..Default::default()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let last = cx.debug_bounds("changes-unstaged-99").expect("last row");
+        let staged = cx.debug_bounds("changes-staged-0").expect("staged row");
+        // The "Staged" header, more than 30 px tall, sits between the two.
+        assert!(
+            last.bottom() + px(30.) <= staged.top(),
+            "the last row is cut off: {last:?}, staged {staged:?}"
+        );
+    }
+
     /// Scrolls one group's list until row `index` is at the bottom edge.
     fn scroll_group(
         cx: &mut gpui::VisualTestContext,
