@@ -383,3 +383,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - The `locate_outcome` test moved to `folder_picker/tests.rs`; new tests for `Repository`, the three failed outcomes and the `picker_failed` text.
 - Verified by the main session: full diff; `prompt_for_paths`, the picker-failed and the Locate error texts occur only in `folder_picker.rs`; fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S8 — Move toolbar geometry and hosting out of repo_view.rs
+- `f1dc4d9` `repo_view/layout.rs` (`TOOL_H` to `effective_sidebar_width`), `8033aea` `repo_view/hosting.rs` (the hosting `impl` and `From<&HostingState>`); `repo_view.rs` 8789 → 7773 lines. No file outside `repo_view` changed; `TOOL_H` is re-exported.
+- `m5-moved.py 1c43445`: only gains, no token lost — `pub(super)`, `mod`/`use` lines with their names and paths, and the two new module comments.
+- Verified by the main session: line comparison of the old file with the three new ones ignoring visibility (only `use`/`mod` lines and module comments differ); fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.
