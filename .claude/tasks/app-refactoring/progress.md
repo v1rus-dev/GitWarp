@@ -157,3 +157,13 @@
 - Tests: `tests/submodule_mapping.rs` (4), `tests/credential_fill.rs` (3, unix, isolated config and fake helper). Per the implementer, 4 failed on the old code; the other 3 guard kept behaviour.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed), git 2.56.1.
 - Not verified: Windows (also whether an empty variable reaches git there) and macOS; a credential helper with a window of its own; the app was not run (no visible change).
+
+### M2.S11 — Stop git's child processes on cancel
+- `process_tree.rs` (new, private): a cancel lists the processes with `ps`, sends SIGTERM to git and its descendants through `kill`, waits up to 2 s for git, then kills it as before. Each tool is limited to 2 s; if the listing fails, git alone is killed. Windows: `taskkill /T /F` for fetch, clone and push.
+- `network.rs`: fetch, clone and push stop the whole tree; a pull stops only its direct `git fetch` with descendants; submodule update is unchanged.
+- Found and done here: the fast-forward of a cancelled pull did not run to its end as the plan assumed. The reader closed the pipe, and git died on its next progress line with one of several files checked out. The pipe of a pull now stays drained.
+- The plan's `ps -o pid=,ppid=,args=` became one `-o` per column: by the POSIX and BSD rules the rest of the list would be the header of the first column.
+- Written by the main session (risk step on the session model).
+- Tests: `tests/network_cancel.rs` (7), 5 unit tests in `process_tree.rs`. On the old code the cancelled `fetch --all`, the cancelled pull and the pull cancelled in its fast-forward failed; so did the two fake-`ps` tests, because no `ps` was asked. `tests/network_prompt_return.rs` passes unchanged.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test` for git-core, git-graph, forge, ui and app (1001 passed, 1 ignored), git 2.56.1; `cargo check -p git-core` for x86_64-pc-windows-gnu and aarch64-apple-darwin.
+- Not verified: running on Windows (`taskkill`) and macOS (`ps`, `kill`), git 2.31; the app was not run (no visible change).

@@ -3,8 +3,8 @@
 //! All of them run the `git` CLI with `--progress`, read stderr as it arrives
 //! and hand each parsed line to the caller. The UI runs these on a background
 //! thread and paints the progress; the functions here stay free of any UI
-//! type. Cancelling a clone kills the child process and removes the folder it
-//! created.
+//! type. Cancelling stops git and the processes it started; a cancelled clone
+//! also removes the folder it created.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::process_tree::{self, Reach};
 use crate::{check_output, refs, Error, Git, Head, Repo, Result};
 
 /// Extra environment (askpass, SSH settings) and whether git may interactively
@@ -308,7 +309,7 @@ pub fn fetch(
             "fetch --all"
         }
     };
-    run_streaming(cmd, label, context, cancel, on_progress)
+    run_streaming(cmd, label, context, cancel, Reach::Tree, on_progress)
 }
 
 /// Fetches one refspec of one remote, e.g. a pull request's head ref into a
@@ -327,13 +328,16 @@ pub fn fetch_refspec(
     cmd.args(["fetch", "--progress", "--"])
         .arg(remote)
         .arg(refspec);
-    run_streaming(cmd, "fetch", context, cancel, on_progress)
+    run_streaming(cmd, "fetch", context, cancel, Reach::Tree, on_progress)
 }
 
 /// Pulls the current branch, fast-forward only.
 ///
 /// Merging is not implemented yet (stage 12 owns the conflict editor), so a
 /// diverged branch becomes an error instead of a messy merge state.
+///
+/// Cancelling stops the fetch. A fast-forward that has already begun still runs
+/// to its end in the background, so the work tree is never left half updated.
 pub fn pull(
     repo: &Repo,
     remote: Option<&str>,
@@ -366,7 +370,7 @@ pub fn pull(
             }
         }
     }
-    run_streaming(cmd, "pull", context, cancel, on_progress)
+    run_streaming(cmd, "pull", context, cancel, Reach::PullFetch, on_progress)
 }
 
 /// Initialises and updates one submodule (and its own submodules) to the
@@ -390,7 +394,14 @@ pub fn update_submodule(
         "--",
         path,
     ]);
-    run_streaming(cmd, "submodule update", context, cancel, on_progress)
+    run_streaming(
+        cmd,
+        "submodule update",
+        context,
+        cancel,
+        Reach::GitOnly,
+        on_progress,
+    )
 }
 
 /// The URL `.gitmodules` records for the submodule at `path`, if any.
@@ -455,7 +466,7 @@ pub fn push(
     if let Some(refspec) = &options.refspec {
         cmd.arg(qualified(repo, refspec)?);
     }
-    run_streaming(cmd, "push", context, cancel, on_progress)
+    run_streaming(cmd, "push", context, cancel, Reach::Tree, on_progress)
 }
 
 /// `refspec` with full refs where a short branch name could also mean a tag,
@@ -508,8 +519,15 @@ pub fn push_each(
         let mut cmd = repo.command();
         cmd.args(context.config_args());
         cmd.args(["push", "--progress", "--porcelain", "--", url, &refspec]);
-        let (result, stdout) =
-            run_streaming_inner(cmd, "push", context, cancel, &mut on_progress, true);
+        let (result, stdout) = run_streaming_inner(
+            cmd,
+            "push",
+            context,
+            cancel,
+            Reach::Tree,
+            &mut on_progress,
+            true,
+        );
         let refs = parse_porcelain(&stdout);
         let mut partial = false;
         let result = match result {
@@ -777,7 +795,14 @@ pub fn push_tags(
     let mut cmd = repo.command();
     cmd.args(context.config_args());
     cmd.args(["push", "--progress", "--tags", remote]);
-    run_streaming(cmd, "push --tags", context, cancel, on_progress)
+    run_streaming(
+        cmd,
+        "push --tags",
+        context,
+        cancel,
+        Reach::Tree,
+        on_progress,
+    )
 }
 
 /// Deletes `branch` on `remote` (`git push <remote> --delete <branch>`).
@@ -794,7 +819,14 @@ pub fn delete_remote_branch(
     // The full ref: a bare name would delete a tag once the branch is gone.
     cmd.args(["push", "--progress", remote, "--delete"]);
     cmd.arg(format!("refs/heads/{branch}"));
-    run_streaming(cmd, "push --delete", context, cancel, on_progress)
+    run_streaming(
+        cmd,
+        "push --delete",
+        context,
+        cancel,
+        Reach::Tree,
+        on_progress,
+    )
 }
 
 /// Deletes `branch` on each of `urls` in its own git process (see
@@ -849,7 +881,7 @@ pub fn set_upstream(repo: &Repo, local: &str, remote: &str, branch: &str) -> Res
 
 /// Clones `options.url` into `options.dest`, reporting progress as it goes.
 ///
-/// Cancelling kills git and removes the destination folder when clone created
+/// Cancelling stops git and removes the destination folder when clone created
 /// it, retrying while a dying child still writes there; an existing folder (git
 /// refuses those anyway) is left alone.
 pub fn clone(
@@ -874,7 +906,7 @@ pub fn clone(
     }
     cmd.arg("--").arg(&options.url).arg(&options.dest);
 
-    let result = run_streaming(cmd, "clone", context, cancel, on_progress);
+    let result = run_streaming(cmd, "clone", context, cancel, Reach::Tree, on_progress);
     if result.is_err() && created {
         remove_folder(&options.dest);
     }
@@ -937,9 +969,9 @@ enum Event {
 
 // A grandchild of git (ssh, a hook's background job) can hold a pipe open long
 // after git is gone, so nothing joins the readers and they may outlive the call.
-// Once a send fails nobody listens any more. After a cancel the reader returns,
-// which closes the pipe, so orphans of the killed git die on their next write.
-// Otherwise it keeps reading and discards until EOF: a hook's background job
+// Once a send fails nobody listens any more. When `cancel` is set the reader
+// returns, which closes the pipe, so orphans of the killed git die on their next
+// write. Otherwise it keeps reading and discards until EOF: a hook's background job
 // that still writes to the pipe must not be killed by SIGPIPE.
 
 /// The feed half of the progress protocol: split git's stderr on `\r` and
@@ -1116,9 +1148,19 @@ fn run_streaming(
     command: &'static str,
     context: &NetworkContext,
     cancel: &CancelToken,
+    reach: Reach,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<NetworkOutcome> {
-    run_streaming_inner(cmd, command, context, cancel, &mut on_progress, false).0
+    run_streaming_inner(
+        cmd,
+        command,
+        context,
+        cancel,
+        reach,
+        &mut on_progress,
+        false,
+    )
+    .0
 }
 
 /// [`run_streaming`], optionally keeping what git printed on stdout (for
@@ -1128,6 +1170,7 @@ fn run_streaming_inner(
     command: &'static str,
     context: &NetworkContext,
     cancel: &CancelToken,
+    reach: Reach,
     on_progress: &mut impl FnMut(Progress),
     capture_stdout: bool,
 ) -> (Result<NetworkOutcome>, String) {
@@ -1148,19 +1191,24 @@ fn run_streaming_inner(
     let Some(stderr) = child.stderr.take() else {
         return (Err(Error::Parse("git stderr")), String::new());
     };
+    // The fast-forward of a cancelled pull runs on and reports its progress: a
+    // closed pipe would end it with half of the work tree updated.
+    let close_pipes = match reach {
+        Reach::PullFetch => CancelToken::new(),
+        Reach::Tree | Reach::GitOnly => cancel.clone(),
+    };
     let (tx, events) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
-        read_stdout(stdout, tx.clone(), cancel.clone());
+        read_stdout(stdout, tx.clone(), close_pipes.clone());
     }
     // The only other sender goes to this reader, so `Disconnected` means that
     // both pipes are closed.
-    read_progress_lines(stderr, tx, cancel.clone());
+    read_progress_lines(stderr, tx, close_pipes);
 
     let mut collector = Collector::default();
     let status = loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            process_tree::stop(&mut child, reach);
             return (Err(Error::Cancelled { command }), collector.stdout_text());
         }
         // Asked on every turn: a grandchild that writes all the time would

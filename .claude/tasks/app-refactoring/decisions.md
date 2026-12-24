@@ -50,3 +50,6 @@
 - ASSUMPTION: a renamed annotated tag whose message had no final line break gets one — a signature added by `tag.gpgSign` is only found at the start of a line — remove the push in `annotate_tag`.
 - PLAN: replan M2 — added S11 (F5): a cancel stops git's child processes too — reproduced: after a cancelled `fetch --all` or `pull` a child still moved the remote refs and ssh stayed alive, so AC-3's cancel does not hold; the fetch deadline planned in M3 would leave such processes behind.
 - ASSUMPTION: a pull that already updates the work tree is not interrupted by a cancel — stopping it there could leave a half-updated work tree or `index.lock` — treat pull like fetch in M2.S11.
+- ASSUMPTION: done in M2.S11: a pull's pipe is read to its end after a cancel — closing it killed the running fast-forward with half of the work tree updated — pass `cancel` to the readers for `Reach::PullFetch` in `run_streaming_inner`.
+- ASSUMPTION: a child that git starts in the few milliseconds between the process listing and the signal is missed by a cancel — closing the gap needs git to be paused first, and a crash would leave it paused — send SIGSTOP before the listing in `process_tree.rs`.
+- ASSUMPTION: on cancel git gets 2 s to clean up, and `ps` and `kill` 2 s each — the cancel stays prompt on a busy machine — change `EXIT_LIMIT` and `TOOL_LIMIT` in `process_tree.rs`.

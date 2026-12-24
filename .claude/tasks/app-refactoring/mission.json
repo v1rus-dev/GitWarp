@@ -437,8 +437,9 @@
       "acceptance": "Unix tests with a fake ssh that writes its pid, waits a few seconds and then serves a local repository: after a cancelled 'fetch --all' and a cancelled pull the call returns Cancelled promptly, the ssh process ends before its wait is over, and refs/remotes is still empty after the time in which the old code filled it. A pull cancelled while it updates the work tree (a slow smudge filter) leaves no index.lock and a clean status. When the processes cannot be listed, git itself is still killed and Cancelled is returned. A call that is not cancelled still leaves a hook's background job alone; the tests of tests/network_prompt_return.rs pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "crates/git-core/src/network.rs run_streaming_inner, child.rs; new tests next to tests/network_prompt_return.rs. No new dependency and no unsafe code. Windows part by cfg, reported as Not verified. Put tests that wait in parallel, not in a row. See 'M2 - found work' in architecture-plan.md",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     }
   ],
   "found": [

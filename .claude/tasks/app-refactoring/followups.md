@@ -16,3 +16,6 @@
 - Git matches every pathspec against every file, so staging all of a huge change set is quadratic inside git: `add` took 0.8 s, 1.8 s and 6.3 s for 5k, 10k and 20k paths, and `restore --staged` 38 s for 60k (git 2.56.1). M2 only removes the failure. `update-index -z --stdin` took 0.6 s for 60k, but it treats ignored files and nested repositories differently.
 - The squash check buffers the whole `log -p` output, 12.8 MB for 1000 commits here (`branch_log.rs`; the audit calls it not urgent).
 - `credential::approve`, `credential::reject` and `HeadCommit::short_oid` have no callers in the app; `with_engine` and `short_oid` are used by tests only. Removing them serves no AC.
+
+## From M2.S11
+- Windows: a cancelled pull stops only git itself, because it is not known there whether the pull is still fetching. Its `git fetch` can run on and move remote refs (`process_tree.rs`, `end_processes`).
