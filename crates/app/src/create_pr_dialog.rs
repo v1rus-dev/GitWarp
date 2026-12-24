@@ -491,25 +491,28 @@ fn read_range(
         }
     };
     let on_remote = branches.iter().any(|b| b == head);
+    // Full refs throughout: git would read a short name as a tag that shares it.
+    let local = format!("refs/heads/{head}");
+    let remote_head = format!("refs/remotes/{remote}/{head}");
     let (ahead, behind) = if on_remote {
-        repo.ahead_behind(&format!("{remote}/{head}"), head)?
+        repo.ahead_behind(&remote_head, &local)?
     } else {
         (0, 0)
     };
     // A request is made from what the remote has: when the local branch has
     // nothing to push, that is the remote's copy (which may be ahead of it).
     let head_ref = if on_remote && ahead == 0 {
-        format!("{remote}/{head}")
+        remote_head
     } else {
-        head.to_owned()
+        local
     };
     // The remote's copy of the base when it is known, else a local branch of
     // that name; neither means no commits can be listed.
     let subjects = base
         .as_deref()
         .map(|base| {
-            repo.commit_subjects(&format!("{remote}/{base}"), &head_ref)
-                .or_else(|_| repo.commit_subjects(base, &head_ref))
+            repo.commit_subjects(&format!("refs/remotes/{remote}/{base}"), &head_ref)
+                .or_else(|_| repo.commit_subjects(&format!("refs/heads/{base}"), &head_ref))
                 .unwrap_or_default()
         })
         .unwrap_or_default();
@@ -1271,6 +1274,27 @@ mod tests {
         commit(repo.path(), "b.txt", "feat: first");
         commit(repo.path(), "c.txt", "fix: second");
         repo
+    }
+
+    #[test]
+    fn a_tag_named_like_the_branch_does_not_hide_unpushed_commits() {
+        let repo = repo_with_feature_branch("pr-same-named-tag");
+        let path = repo.path();
+        run_git(path, &["update-ref", "refs/remotes/origin/main", "main"]);
+        run_git(
+            path,
+            &["update-ref", "refs/remotes/origin/feat/x", "feat/x~1"],
+        );
+        run_git(path, &["update-ref", "refs/tags/feat/x", "feat/x~1"]);
+        let branches = ["main".to_owned(), "feat/x".to_owned()];
+
+        let read = read_range(git(), path, "origin", &branches, None, "feat/x").unwrap();
+
+        assert!(
+            read.subjects.iter().any(|s| s == "fix: second"),
+            "{:?}",
+            read.subjects
+        );
     }
 
     /// A Gitea target on a port nothing listens on: its API calls fail fast.

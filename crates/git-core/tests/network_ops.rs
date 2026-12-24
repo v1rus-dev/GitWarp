@@ -439,6 +439,26 @@ fn pulls_the_branch_and_not_the_tag_of_the_same_name() {
 }
 
 #[test]
+fn deleting_a_branch_the_remote_no_longer_has_keeps_the_tag_of_the_same_name() {
+    let (source, remote, repo) = source_with_remote();
+    git(source.path(), &["tag", "v1"]);
+    git(source.path(), &["push", "-q", "origin", "refs/tags/v1"]);
+
+    // Git only warns when the branch is already gone, as for several push URLs.
+    network::delete_remote_branch(
+        &repo,
+        "origin",
+        "v1",
+        &NetworkContext::default(),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+
+    git_out(remote.path(), &["rev-parse", "--verify", "refs/tags/v1"]);
+}
+
+#[test]
 fn pushes_a_non_current_branch_and_sets_its_upstream() {
     let (source, _remote, repo) = source_with_remote();
     git(source.path(), &["branch", "feat"]);

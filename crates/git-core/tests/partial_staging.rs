@@ -91,6 +91,36 @@ fn assert_no_cr(diff: &FileDiff) {
 }
 
 #[test]
+fn parts_of_a_text_converted_diff_are_not_staged() {
+    let (tmp, repo) = repo_with("false");
+    let d = tmp.path();
+    write(d, ".gitattributes", "a.txt diff=redact\n");
+    write(d, "a.txt", "one\n");
+    commit_all(d);
+    git(
+        d,
+        &[
+            "config",
+            "diff.redact.textconv",
+            "sed 's/token=.*/token=***/'",
+        ],
+    );
+    write(d, "a.txt", "one\ntoken=abc\n");
+
+    let (file, diff) = unstaged(&repo, "a.txt");
+    // The view keeps showing what the converter prints.
+    assert!(diff.hunks[0].lines.iter().any(|l| l.text == "token=***"));
+    for picks in [pick(&diff, &["token=***"]), [HunkPick::whole(0)]] {
+        let refused = repo.stage_selection(&file, &diff, &picks);
+        assert!(
+            matches!(refused, Err(Error::InexactDiff { .. })),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(indexed(d, "a.txt"), b"one\n");
+}
+
+#[test]
 fn a_tracked_crlf_file_keeps_its_line_endings_without_conversion() {
     let (tmp, repo) = repo_with("false");
     let d = tmp.path();

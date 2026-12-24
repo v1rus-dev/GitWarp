@@ -97,6 +97,22 @@ fn user_config_does_not_change_results() {
 }
 
 #[test]
+fn a_submodule_log_setting_does_not_hide_the_change() {
+    let (tmp, repo) = repo();
+    let d = tmp.path();
+    let head = repo.head_commit().unwrap().unwrap().id;
+    // A submodule entry without a checkout is enough for `git diff --cached`.
+    let entry = format!("160000,{head},sub");
+    git(d, &["update-index", "--add", "--cacheinfo", &entry]);
+    let plain = repo.staged_diff("sub", None).unwrap();
+    assert!(!plain.hunks.is_empty(), "{plain:?}");
+
+    git(d, &["config", "diff.submodule", "log"]);
+
+    assert_eq!(repo.staged_diff("sub", None).unwrap(), plain);
+}
+
+#[test]
 fn a_tag_with_the_branch_name_does_not_rename_head() {
     let (tmp, repo) = repo();
     git(tmp.path(), &["switch", "-q", "-c", "rel"]);

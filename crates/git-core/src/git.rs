@@ -251,6 +251,9 @@ impl Git {
             "diff.srcPrefix=a/",
             "-c",
             "diff.dstPrefix=b/",
+            // `log` replaces a submodule's patch with a list of its commits.
+            "-c",
+            "diff.submodule=short",
             "--no-pager",
         ])
         // Inherited from a git alias or hook, they would redirect every

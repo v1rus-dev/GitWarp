@@ -874,26 +874,33 @@ fn file_patch(
     } else {
         ScratchIndex::copy_of(repo)
     };
-    let mut command = literal_command(repo);
-    // Read-only: see `Repo::read_command` and `ScratchIndex`.
-    command.env("GIT_OPTIONAL_LOCKS", "0");
-    if let Some(scratch) = &scratch {
-        scratch.apply(&mut command);
-    }
-    command.arg("diff");
-    if cached {
-        command.arg("--cached");
-    }
-    command.args(["-p", "--find-renames", "--no-color", "--no-ext-diff"]);
-    command.args(options.args());
-    command.arg("--");
-    command.arg(path);
-    if let Some(old_path) = old_path {
-        command.arg(old_path);
-    }
-    let out = command.output().map_err(Error::Spawn)?;
-    let out = check_output(out, "diff -p")?;
-    let mut diff = crate::diff::parse_patch(&out.stdout)?;
+    let run = |textconv: &str| -> Result<Vec<u8>> {
+        let mut command = literal_command(repo);
+        // Read-only: see `Repo::read_command` and `ScratchIndex`.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+        if let Some(scratch) = &scratch {
+            scratch.apply(&mut command);
+        }
+        command.arg("diff");
+        if cached {
+            command.arg("--cached");
+        }
+        command.args(["-p", "--find-renames", "--no-color", "--no-ext-diff"]);
+        command.arg(textconv);
+        command.args(options.args());
+        command.arg("--");
+        command.arg(path);
+        if let Some(old_path) = old_path {
+            command.arg(old_path);
+        }
+        let out = command.output().map_err(Error::Spawn)?;
+        Ok(check_output(out, "diff -p")?.stdout)
+    };
+    let shown = run("--textconv")?;
+    let mut diff = crate::diff::parse_patch(&shown)?;
+    // A text converter's rendering is for reading only: a patch built from it
+    // would store that rendering.
+    diff.lossy |= shown != run("--no-textconv")?;
     diff.whitespace = options.whitespace;
     diff.zero_context = options.context == 0;
     Ok(diff)

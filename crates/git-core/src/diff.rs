@@ -188,8 +188,8 @@ pub struct FileDiff {
     /// Git considers the content binary: there are no hunks to show.
     pub binary: bool,
     /// The text of the hunks is not exactly what git would store (it is not
-    /// UTF-8, or git could not convert the file), so no patch can be built
-    /// from it.
+    /// UTF-8, a text converter rendered it, or git could not convert the
+    /// file), so no patch can be built from it.
     pub lossy: bool,
     /// The whitespace changes this diff leaves out.
     pub whitespace: DiffWhitespace,

@@ -790,7 +790,9 @@ pub fn delete_remote_branch(
 ) -> Result<NetworkOutcome> {
     let mut cmd = repo.command();
     cmd.args(context.config_args());
-    cmd.args(["push", "--progress", remote, "--delete", branch]);
+    // The full ref: a bare name would delete a tag once the branch is gone.
+    cmd.args(["push", "--progress", remote, "--delete"]);
+    cmd.arg(format!("refs/heads/{branch}"));
     run_streaming(cmd, "push --delete", context, cancel, on_progress)
 }
 

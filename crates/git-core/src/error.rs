@@ -186,8 +186,8 @@ impl fmt::Display for Error {
             Error::Parse(what) => write!(f, "could not parse {what}"),
             Error::InexactDiff { path } => write!(
                 f,
-                "cannot stage or unstage part of {path}: its content is not valid UTF-8 or git \
-                 could not convert it; use the whole file instead"
+                "cannot stage or unstage part of {path}: its content is not valid UTF-8, is shown \
+                 through a text converter, or git could not convert it; use the whole file instead"
             ),
             Error::WhitespaceIgnored { path } => write!(
                 f,

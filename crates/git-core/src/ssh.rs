@@ -902,9 +902,15 @@ pub fn forget_host(host: &str) -> Result<()> {
         code: None,
         stderr: "no home directory for ~/.ssh/known_hosts".to_owned(),
     })?;
+    forget_host_in(host, &path)
+}
+
+fn forget_host_in(host: &str, path: &Path) -> Result<()> {
+    // A replacement running now would put the removed entry back.
+    let _guard = lock_known_hosts();
     let out = Command::new("ssh-keygen")
         .args(["-R", host, "-f"])
-        .arg(&path)
+        .arg(path)
         .stdin(Stdio::null())
         .output()
         .map_err(Error::Spawn)?;
@@ -1130,6 +1136,25 @@ fn known_hosts_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_host_waits_for_a_running_edit_of_known_hosts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("known_hosts");
+        fs::write(&path, "").unwrap();
+        let guard = lock_known_hosts();
+
+        let job = std::thread::spawn(move || {
+            let _tmp = tmp;
+            forget_host_in("example.org", &path)
+        });
+        // A slow machine can only make this pass, never fail.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!job.is_finished());
+
+        drop(guard);
+        job.join().unwrap().unwrap();
+    }
 
     #[test]
     fn parses_ssh_addresses() {
