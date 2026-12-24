@@ -1327,9 +1327,6 @@ impl ProjectSession {
         .detach();
     }
 
-    /// A repository's job ended: records it, refreshes what it changed and
-    /// either starts the next repositories or, with the last one, tells the
-    /// user how the run went.
     /// A later job on `path` succeeded: its failed glyph goes.
     fn clear_failure(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.failures.remove(path).is_some() {
@@ -1338,6 +1335,9 @@ impl ProjectSession {
         }
     }
 
+    /// A repository's job ended: records it, refreshes what it changed and
+    /// either starts the next repositories or, with the last one, tells the
+    /// user how the run went.
     fn bulk_repo_done(
         &mut self,
         path: PathBuf,

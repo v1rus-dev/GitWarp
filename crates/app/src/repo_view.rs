@@ -748,7 +748,6 @@ struct NetworkActivity {
     progress: Option<f32>,
 }
 
-/// One event from the worker to the UI.
 /// What a job's result toasts need, known when it starts.
 struct JobMeta {
     /// The accounts the job answered prompts with.
@@ -768,6 +767,7 @@ struct JobEnv {
     asker: crate::network_service::HostKeyAsker,
 }
 
+/// One event from the worker to the UI.
 enum NetworkEvent {
     Progress(Progress),
     Done(Result<git_core::network::NetworkOutcome, Error>),
