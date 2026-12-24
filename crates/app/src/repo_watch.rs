@@ -455,8 +455,8 @@ impl std::fmt::Display for StartError {
 /// A running watcher of one repository. Dropping it stops the watcher without blocking.
 pub struct RepoWatcher {
     // Held only for its Drop: it stops the debouncer thread and removes the OS watches. Shared
-    // with the thread that adds watches for new top-level folders (Linux); that thread only
-    // holds a `Weak`, so dropping the watcher still drops the debouncer.
+    // with the thread that adds watches for new folders; that thread only holds a `Weak`, so
+    // dropping the watcher still drops the debouncer.
     _debouncer: Arc<Mutex<Debouncer<RecommendedWatcher, NoCache>>>,
     mode: Mode,
 }
@@ -504,9 +504,10 @@ impl RepoWatcher {
     ) -> Result<RepoWatcher, StartError> {
         let layout = layout.clone().with_ignored_dirs(pruned_dirs.to_vec());
         let sink: Sink = Arc::new(Mutex::new(Box::new(sink)));
-        // New top-level folders (Linux only) go to a thread that adds their recursive watch:
-        // `watch()` walks the tree, which must not happen on the debouncer's thread or the UI's.
-        let (new_dirs_tx, new_dirs_rx) = std::sync::mpsc::channel::<PathBuf>();
+        // Folders that appear later go to a thread that adds their watch: `watch()` walks the
+        // tree, which must not happen on the debouncer's thread or the UI's.
+        let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<Job>();
+        // Top-level work-tree folders need their own watch only with the per-folder strategy.
         let watch_new_dirs = cfg!(target_os = "linux") && mode == Mode::Normal;
         let handler_layout = layout.clone();
         let handler_sink = Arc::clone(&sink);
@@ -516,11 +517,14 @@ impl RepoWatcher {
             DEBOUNCE,
             None,
             move |result: DebounceEventResult| {
-                if watch_new_dirs {
-                    if let Ok(events) = &result {
+                if let Ok(events) = &result {
+                    if watch_new_dirs {
                         for dir in new_top_level_dirs(&handler_layout, events) {
-                            let _ = new_dirs_tx.send(dir);
+                            let _ = jobs_tx.send(Job::WorkTreeDir(dir));
                         }
+                    }
+                    if let Some(touched) = touched_git_entries(&handler_layout, events) {
+                        let _ = jobs_tx.send(Job::GitFolders(touched));
                     }
                 }
                 if let Some(signal) = signal_of(&handler_layout, result) {
@@ -538,10 +542,10 @@ impl RepoWatcher {
         })?;
 
         let plan = watch_plan(&layout, mode, pruned_dirs);
-        let mut watched = 0usize;
+        let mut watched: Vec<PathBuf> = Vec::new();
         for (path, recursive) in &plan {
             match debouncer.watch(path, *recursive) {
-                Ok(()) => watched += 1,
+                Ok(()) => watched.push(path.clone()),
                 // Watches added before the failure stay behind, so the whole debouncer is
                 // dropped (on return) and the caller rebuilds with fewer paths.
                 Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => {
@@ -550,24 +554,30 @@ impl RepoWatcher {
                 Err(e) => log::warn!("cannot watch {}: {e}", path.display()),
             }
         }
-        if watched == 0 {
+        if watched.is_empty() {
             return Err(StartError::Other("no folder could be watched".into()));
         }
         let debouncer = Arc::new(Mutex::new(debouncer));
-        if watch_new_dirs {
-            let weak = Arc::downgrade(&debouncer);
-            let git_exe = git_exe.to_path_buf();
-            let root = layout.root().map(Path::to_path_buf);
-            std::thread::spawn(move || {
-                // Ends when the debouncer (and with it the sending side) is dropped.
-                while let Ok(dir) = new_dirs_rx.recv() {
-                    let (Some(debouncer), Some(root)) = (weak.upgrade(), root.as_deref()) else {
-                        break;
-                    };
-                    watch_new_dir(&debouncer, &sink, &git_exe, root, &dir);
+        let weak = Arc::downgrade(&debouncer);
+        let git_exe = git_exe.to_path_buf();
+        std::thread::spawn(move || {
+            // Ends when the debouncer (and with it the sending side) is dropped.
+            while let Ok(job) = jobs_rx.recv() {
+                let Some(debouncer) = weak.upgrade() else {
+                    break;
+                };
+                match job {
+                    Job::WorkTreeDir(dir) => {
+                        if let Some(root) = layout.root() {
+                            watch_new_dir(&debouncer, &sink, &git_exe, root, &dir);
+                        }
+                    }
+                    Job::GitFolders(touched) => {
+                        sync_git_watches(&debouncer, &sink, &layout, &mut watched, &touched);
+                    }
                 }
-            });
-        }
+            }
+        });
         Ok(RepoWatcher {
             _debouncer: debouncer,
             mode,
@@ -576,6 +586,112 @@ impl RepoWatcher {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+}
+
+/// What the helper thread has to look at after a debounced batch.
+enum Job {
+    /// A top-level work-tree folder appeared.
+    WorkTreeDir(PathBuf),
+    /// These entries of the git folders were created, removed or renamed.
+    GitFolders(Vec<PathBuf>),
+}
+
+/// The entries of the git dir or common dir that the events create, remove or rename;
+/// `None` when the batch holds none, so the folders to watch cannot have changed.
+fn touched_git_entries(
+    layout: &GitLayout,
+    events: &[notify_debouncer_full::DebouncedEvent],
+) -> Option<Vec<PathBuf>> {
+    use notify_debouncer_full::notify::{event::ModifyKind, EventKind};
+    let touched: Vec<PathBuf> = events
+        .iter()
+        .filter(|event| {
+            event.kind.is_create()
+                || event.kind.is_remove()
+                || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+        })
+        .flat_map(|event| &event.paths)
+        .map(|path| strip_verbatim(path))
+        .filter(|path| {
+            layout.git_dir.relative(path).is_some() || layout.common_dir.relative(path).is_some()
+        })
+        .collect();
+    (!touched.is_empty()).then_some(touched)
+}
+
+/// Whether the watched folder `watched` is `touched` or lies inside it, so that the watch may
+/// still be on a folder that is gone.
+fn is_replaced_by(layout: &GitLayout, watched: &Path, touched: &Path) -> bool {
+    // Events spell a path like the watch that reported it, which can be the other form of
+    // the common dir.
+    let below_common = |path| layout.common_dir.relative(path);
+    watched.starts_with(touched)
+        || matches!(
+            (below_common(watched), below_common(touched)),
+            (Some(w), Some(t)) if w.starts_with(t)
+        )
+}
+
+/// The kinds to report for a git folder that was not watched until now: what changed in it
+/// before the watch was never seen.
+fn kinds_of_new_folder(layout: &GitLayout, folder: &Path) -> Kinds {
+    // Only `logs/refs/stash` counts below this folder, so the folder itself classifies as
+    // nothing.
+    if layout.common_dir.relative(folder) == Some(Path::new("logs/refs")) {
+        return Kinds::STASH;
+    }
+    classify(layout, folder)
+}
+
+/// Watches the git folders that exist now and are not watched: `worktrees`, `modules`,
+/// `logs/refs` and the like appear with the first worktree, submodule or stash, and git
+/// deletes `worktrees` again with the last worktree.
+fn sync_git_watches(
+    debouncer: &Mutex<Debouncer<RecommendedWatcher, NoCache>>,
+    sink: &Sink,
+    layout: &GitLayout,
+    watched: &mut Vec<PathBuf>,
+    touched: &[PathBuf],
+) {
+    let plan = watch_plan(layout, Mode::Reduced, &[]);
+    let mut signal = WatchSignal::default();
+    {
+        let Ok(mut debouncer) = debouncer.lock() else {
+            return;
+        };
+        watched.retain(|folder| {
+            let stale = !folder.exists()
+                || touched
+                    .iter()
+                    .any(|entry| is_replaced_by(layout, folder, entry));
+            if stale {
+                // The backend has usually dropped the watch with the folder already.
+                let _ = debouncer.unwatch(folder);
+            }
+            !stale
+        });
+        for (path, recursive) in plan {
+            if watched.contains(&path) {
+                continue;
+            }
+            match debouncer.watch(&path, recursive) {
+                Ok(()) => {
+                    signal.kinds |= kinds_of_new_folder(layout, &path);
+                    watched.push(path);
+                }
+                Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => {
+                    signal.limit_hit = true;
+                    break;
+                }
+                Err(e) => log::warn!("cannot watch {}: {e}", path.display()),
+            }
+        }
+    }
+    if !signal.kinds.is_empty() || signal.limit_hit {
+        if let Ok(mut sink) = sink.lock() {
+            sink(signal);
+        }
     }
 }
 
@@ -1413,6 +1529,117 @@ mod tests {
         }
         let signal = rx.recv_timeout(Duration::from_secs(2));
         assert!(signal.is_err(), "a read was reported: {signal:?}");
+    }
+
+    /// Waits until nothing has been reported for 1.5 s: longer than the debounce delay, so
+    /// the watches added for the last change are in place.
+    #[cfg(target_os = "linux")]
+    fn drain(rx: &mpsc::Receiver<WatchSignal>) {
+        while rx.recv_timeout(Duration::from_millis(1500)).is_ok() {}
+    }
+
+    /// A repository with the branches `first` and `second` and no linked worktree, watched
+    /// in `mode`, plus a folder for worktrees.
+    #[cfg(target_os = "linux")]
+    fn without_worktrees(
+        name: &str,
+        mode: Mode,
+    ) -> (
+        TempRepo,
+        PathBuf,
+        TempDir,
+        RepoWatcher,
+        mpsc::Receiver<WatchSignal>,
+    ) {
+        let repo = TempRepo::new(name);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        git_cli(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git_cli(&root, &["branch", "first"]);
+        git_cli(&root, &["branch", "second"]);
+        let layout = GitLayout::new(Some(&root), &root.join(".git"), &root.join(".git"));
+        let (tx, rx) = mpsc::channel();
+        let watcher = RepoWatcher::start_in(&layout, mode, Path::new("git"), move |s| {
+            let _ = tx.send(s);
+        })
+        .expect("the watcher starts");
+        drain(&rx);
+        (repo, root, TempDir::new(name), watcher, rx)
+    }
+
+    /// `git worktree add` of an existing branch touches nothing but `<git dir>/worktrees`.
+    #[cfg(target_os = "linux")]
+    fn add_worktree(root: &Path, base: &TempDir, branch: &str) {
+        let path = base.path().join(branch);
+        git_cli(
+            root,
+            &["worktree", "add", "-q", path.to_str().unwrap(), branch],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn second_worktree_signals(name: &str, mode: Mode) {
+        let (_repo, root, base, _watcher, rx) = without_worktrees(name, mode);
+        add_worktree(&root, &base, "first");
+        drain(&rx);
+        add_worktree(&root, &base, "second");
+        assert!(wait_for(&rx, Kinds::WORKTREES));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recreated_worktrees_folder_signals(name: &str, mode: Mode) {
+        let (_repo, root, base, _watcher, rx) = without_worktrees(name, mode);
+        add_worktree(&root, &base, "first");
+        drain(&rx);
+        // Removing the last linked worktree deletes `.git/worktrees` itself.
+        let first = base.path().join("first");
+        git_cli(&root, &["worktree", "remove", first.to_str().unwrap()]);
+        assert!(!root.join(".git").join("worktrees").exists());
+        drain(&rx);
+        add_worktree(&root, &base, "first");
+        drain(&rx);
+        add_worktree(&root, &base, "second");
+        assert!(wait_for(&rx, Kinds::WORKTREES));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worktrees_folder_created_after_the_start_gets_watched() {
+        second_worktree_signals("watch-wt", Mode::Normal);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reduced_mode_watches_a_worktrees_folder_created_after_the_start() {
+        second_worktree_signals("watch-wt-reduced", Mode::Reduced);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recreated_worktrees_folder_gets_watched_again() {
+        recreated_worktrees_folder_signals("watch-wt-again", Mode::Normal);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reduced_mode_watches_a_recreated_worktrees_folder_again() {
+        recreated_worktrees_folder_signals("watch-wt-again-reduced", Mode::Reduced);
+    }
+
+    /// Removed and added again within one debounce delay: the watched folder is another one
+    /// although the path never looked missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worktrees_folder_replaced_at_once_is_watched_again() {
+        let (_repo, root, base, _watcher, rx) =
+            without_worktrees("watch-wt-replaced", Mode::Normal);
+        add_worktree(&root, &base, "first");
+        drain(&rx);
+        let first = base.path().join("first");
+        git_cli(&root, &["worktree", "remove", first.to_str().unwrap()]);
+        add_worktree(&root, &base, "first");
+        drain(&rx);
+        add_worktree(&root, &base, "second");
+        assert!(wait_for(&rx, Kinds::WORKTREES));
     }
 
     #[test]

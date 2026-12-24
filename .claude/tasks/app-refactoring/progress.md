@@ -49,3 +49,9 @@
 - Tests: 3 in `tests/user_config.rs`, 1 in `git.rs`, 1 in `status.rs`. On the old sources the first 4 failed; the scratch-index one passes there and guards the order of removal and set.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (all passed), `cargo test -p app` (993 passed, 1 ignored), git 2.56.1.
 - Not verified: Windows and macOS; a git older than 2.45; the app was not run (no visible change).
+
+### M1.S7 — Watch git folders created after start
+- `repo_watch.rs`: the helper thread now runs on every platform and in both modes. After a batch that creates, removes or renames something in the git or common dir it re-reads the Reduced plan, drops watches on folders that are gone or were replaced, adds the missing ones and reports their kinds (`logs/refs` as STASH).
+- Tests: 5 real-watcher tests (Linux): second worktree and recreated `worktrees/`, each in Normal and Reduced mode, and a remove-and-add within one debounce delay. All 5 failed before the fix.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p app` (998 passed, 1 ignored), `cargo build -p app`.
+- Not verified: macOS and Windows (on Windows also that a watch does not block git from recreating `worktrees/`); late `modules/` and `logs/refs` have no test of their own; the app was not run (no visible change).

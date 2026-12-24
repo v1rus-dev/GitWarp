@@ -187,7 +187,8 @@
       "acceptance": "Linux real-watcher tests in Normal and Reduced mode: after a first worktree is added, a second one on an existing branch signals WORKTREES; also after the last worktree is removed and worktrees/ is recreated",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #11; repo_watch.rs; read audit/red-team-m1.md gaps 9",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M1.S8",
