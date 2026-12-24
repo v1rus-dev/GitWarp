@@ -1,0 +1,201 @@
+{
+  "version": 2,
+  "slug": "app-refactoring",
+  "branch": "feature/app-refactoring",
+  "goal": "Fix the audited defects and inefficiencies and split the oversized files without changing features or look",
+  "preflight": "cargo build -p app",
+  "model": "sonnet",
+  "pause_between_milestones": false,
+  "budget": {
+    "cost_usd": 0,
+    "check_timeout_min": 120
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "Data safety and the idle watcher loop",
+      "goal": "No audited operation loses or corrupts data, and an idle repository runs no git",
+      "covers": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-7"
+      ],
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
+      "notes": "Findings S1 S11 G1-G5 G10 G11 S6",
+      "status": "todo"
+    },
+    {
+      "id": "M2",
+      "title": "git-core and forge reliability and speed",
+      "goal": "Library calls do not hang, honour cancel, keep errors and scale",
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
+      "notes": "Findings G6-G9 G12-G14, the defects under G 'Below the cut', timeout part of S7",
+      "status": "todo"
+    },
+    {
+      "id": "M3",
+      "title": "App services",
+      "goal": "Refreshes coalesce, settings and updates are robust, prompts go to the right window",
+      "covers": [
+        "AC-4",
+        "AC-5",
+        "AC-7"
+      ],
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
+      "notes": "Findings S2-S5 S7-S10 S12. S3 and S9 need design care: model session",
+      "status": "todo"
+    },
+    {
+      "id": "M4",
+      "title": "Rendering",
+      "goal": "Frame cost no longer grows with off-screen content",
+      "covers": [
+        "AC-5",
+        "AC-7"
+      ],
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
+      "notes": "Findings U1-U12 in the order of architecture-plan.md. U7 needs no change of its own: capping frame rate is a product decision",
+      "status": "todo"
+    },
+    {
+      "id": "M5",
+      "title": "Structure",
+      "goal": "Oversized files split, duplicates merged, no behaviour change",
+      "covers": [
+        "AC-6",
+        "AC-7"
+      ],
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
+      "notes": "Findings A1-A14 in the order and under the rules of architecture-plan.md",
+      "status": "todo"
+    }
+  ],
+  "steps": [
+    {
+      "id": "M1.S1",
+      "milestone": "M1",
+      "title": "Stop the watcher reacting to git's own reads",
+      "after": [],
+      "covers": [
+        "AC-1",
+        "AC-7"
+      ],
+      "acceptance": "With a committed file, a Linux real-watcher test sees no signal for 2 s after GIT_OPTIONAL_LOCKS=0 git status and git for-each-ref once start-up signals are drained, and the same test sees one on the old code; Close(Write), Modify and rescan events still signal",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/services.md #1; crates/app/src/repo_watch.rs; read audit/red-team-m1.md gaps 10",
+      "status": "todo"
+    },
+    {
+      "id": "M1.S2",
+      "milestone": "M1",
+      "title": "Make the merged-branch check safe",
+      "after": [],
+      "covers": [
+        "AC-2",
+        "AC-7"
+      ],
+      "acceptance": "branch_merged is false for an unmerged branch with a same-named tag, and for a whitespace-only difference with a one-commit and a two-commit branch; false for squash and rebase merges when git reports 2.38 (unix wrapper as GitChoice::Custom); merge and preview use the branch, not the tag; merge subjects are unchanged for local and remote branches",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #1; branch_log.rs, merge code, worktree_dialog.rs; read audit/red-team-m1.md gaps 2, 7",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M1.S3",
+      "milestone": "M1",
+      "title": "Protect an operation in progress and unrelated stashes",
+      "after": [],
+      "covers": [
+        "AC-2",
+        "AC-7"
+      ],
+      "acceptance": "A refused cherry-pick or revert returns an error and leaves files, HEAD and CHERRY_PICK_HEAD unchanged, also when only .git/sequencer is left; stash_save returns false and the stash list is unchanged when only a submodule is dirty",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #2 #3; ops.rs, ref_dialog.rs, repo_view.rs stash_then_checkout; read audit/red-team-m1.md gaps 1",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M1.S4",
+      "milestone": "M1",
+      "title": "Stage exact bytes",
+      "after": [],
+      "covers": [
+        "AC-2",
+        "AC-7"
+      ],
+      "acceptance": "Partial staging stores the bytes git add would store: CRLF kept with core.autocrlf=false, LF with core.autocrlf=true or .gitattributes text=auto, for tracked and untracked files; non-UTF-8 content is refused and the index is unchanged; rendered diff text has no CR",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #4 step 1; status.rs, diff.rs, changes_view.rs; read audit/red-team-m1.md gaps 3, 8",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M1.S5",
+      "milestone": "M1",
+      "title": "Build correct partial patches",
+      "after": [
+        "M1.S4"
+      ],
+      "covers": [
+        "AC-2",
+        "AC-7"
+      ],
+      "acceptance": "Index bytes are exact for: staging hunk 2 of repeated blocks after a skipped insertion; unstaging only hunk 2 after a still-staged insertion; 0 context lines; partial unstage with other changes in the hunk. Line picks are refused when diff.whitespace is not None, whole-hunk picks behave as before",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #4 steps 2-5; one test per case; read audit/red-team-m1.md gaps 6, 8",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M1.S6",
+      "milestone": "M1",
+      "title": "Isolate git output from user config and environment",
+      "after": [],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "Results equal an unconfigured repo with each of the four config keys set; Git::command() removes GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE (checked with Command::get_envs or a re-executed child, never std::env::set_var) and a scratch-index command still carries its own GIT_INDEX_FILE; head() returns the branch name when a tag shares it",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #5 #11; git.rs, refs.rs. Check scratch-index callers; read audit/red-team-m1.md gaps 10",
+      "status": "todo"
+    },
+    {
+      "id": "M1.S7",
+      "milestone": "M1",
+      "title": "Watch git folders created after start",
+      "after": [
+        "M1.S1"
+      ],
+      "covers": [
+        "AC-1",
+        "AC-7"
+      ],
+      "acceptance": "Linux real-watcher tests in Normal and Reduced mode: after a first worktree is added, a second one on an existing branch signals WORKTREES; also after the last worktree is removed and worktrees/ is recreated",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
+      "notes": "audit/services.md #11; repo_watch.rs; read audit/red-team-m1.md gaps 9",
+      "status": "todo"
+    },
+    {
+      "id": "M1.S8",
+      "milestone": "M1",
+      "title": "Save exactly the approved SSH host key",
+      "after": [],
+      "covers": [
+        "AC-2",
+        "AC-7"
+      ],
+      "acceptance": "With a scanner returning other keys on the second call only the approved keys are saved; a failed replace leaves the old entry; ed25519 is shown for both file orders; ports 22 and 2222 are cached independently",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #10, audit/services.md #6; ssh.rs, network_ops.rs. Use temp known_hosts only; read audit/red-team-m1.md gaps 4, 5",
+      "status": "todo",
+      "model": "session"
+    }
+  ]
+}
