@@ -761,8 +761,9 @@
       "acceptance": "Hovering and scrolling History, typing in the commit message and an animation frame elsewhere build the tree zero times (cfg(test) counter in the tree view); a changed node set is on screen in the same frame it is first drawn, without any further event; a click on the already selected row moves the keyboard marker there; keyboard, context menu, double click, rename, delete, badge click, wheel scrolling, the scrollbar after expanding a folder and the reveal of the current branch work; the existing sidebar and tree tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && cargo test -p ui && cargo build -p ui --examples",
       "notes": "audit/ui-performance.md #3 step B; new crates/app/src/sidebar_tree.rs; repo_view.rs render_sidebar, toggle_node; crates/ui/src/components/tree.rs mouse handlers. 'Cached views' in the design is binding: a notify during a draw is lost. See 'M4 - design' in architecture-plan.md",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M4.S9",

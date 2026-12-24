@@ -60,6 +60,7 @@ mod rescan;
 mod settings;
 mod settings_ui;
 mod sidebar;
+mod sidebar_tree;
 mod stall;
 mod syntax;
 mod telemetry;

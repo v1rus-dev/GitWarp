@@ -18,7 +18,8 @@ use gpui::{
     ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton, ParentElement,
     Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    Styled, StyledText, Subscription, Task, TextRun, UniformListScrollHandle, WeakEntity, Window,
+    StyleRefinement, Styled, StyledText, Subscription, Task, TextRun, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 
 use git_core::network::{FetchOptions, Progress};
@@ -30,7 +31,7 @@ use ui::{
     menu, toast, Avatar, Banner, BannerKind, Button, ButtonSize, CiGlyph, CountPill, Counter,
     EmptyState, FileRow, Icon, IconName, MenuEntry, MenuItem, PrBadge, Scrollbar, SearchField,
     SegmentItem, Segmented, SelectableText, Skeleton, Spinner, Splitter, TextInput, TextInputEvent,
-    Tooltip, Tree, TreeNodeData, TreePr,
+    Tooltip, TreeNodeData, TreePr,
 };
 
 use crate::activity_strip::ActivityStrip;
@@ -70,6 +71,7 @@ use crate::sidebar::{
     SidebarAction, SidebarActionHandler, SidebarExtras, SidebarMenuEntry, WorktreeAction,
     WorktreePanel,
 };
+use crate::sidebar_tree::{SidebarRows, SidebarTree};
 use crate::stall;
 use crate::syntax::{self, HighlightSpan, Highlighted, Token};
 use crate::wake::{self, WakeReceiver};
@@ -494,7 +496,9 @@ pub struct RepositoryView {
     sidebar_filter: Entity<TextInput>,
     sidebar_open: bool,
     sidebar_width: f32,
-    /// The sidebar tree's scroll state, shared with its horizontal scrollbar.
+    /// The sidebar tree, embedded cached so redraws of this view reuse it.
+    sidebar_tree: Entity<SidebarTree>,
+    /// The sidebar tree's scroll state, shared with its scrollbars.
     sidebar_scroll: ScrollHandle,
     /// The current-branch node the sidebar has already scrolled into view, so it
     /// reveals the checked-out branch when that changes but never re-applies the
@@ -1226,6 +1230,13 @@ impl RepositoryView {
             }
         });
 
+        let sidebar_scroll = ScrollHandle::new();
+        let sidebar_tree = {
+            let scroll = sidebar_scroll.clone();
+            let view = cx.weak_entity();
+            cx.new(|_| SidebarTree::new(scroll, view))
+        };
+
         let mut view = Self {
             path,
             root,
@@ -1257,7 +1268,8 @@ impl RepositoryView {
             sidebar_width: settings
                 .sidebar_width
                 .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
-            sidebar_scroll: ScrollHandle::new(),
+            sidebar_tree,
+            sidebar_scroll,
             sidebar_revealed: None,
             sidebar: Expansion::default(),
             filter: String::new(),
@@ -2399,7 +2411,7 @@ impl RepositoryView {
 
     /// Flips the expansion of any expandable sidebar row, by key. `current`
     /// is the row's effective state as it was built.
-    fn toggle_node(
+    pub(crate) fn toggle_node(
         &mut self,
         key: &str,
         current: bool,
@@ -2420,6 +2432,28 @@ impl RepositoryView {
         // cannot reach the rows a just-expanded folder added. Re-render once more
         // so it picks up the grown height.
         cx.on_next_frame(window, |_, _, cx| cx.notify());
+    }
+
+    /// A click or Space on a sidebar row, and Enter where no menu item takes it.
+    pub(crate) fn activate_sidebar_row(
+        &mut self,
+        key: &SharedString,
+        has_children: bool,
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = key.strip_prefix("addacc:") {
+            // "Add account for <host>" is an action row, not a node to reveal.
+            let remote = remote.to_owned();
+            self.selected_node = Some(key.clone());
+            self.run_sidebar_action(SidebarAction::AddAccountFor(remote), window, cx);
+            cx.notify();
+        } else if has_children {
+            self.toggle_node(key, expanded, window, cx);
+        } else {
+            self.activate_node(key, cx);
+        }
     }
 
     /// Click / Enter / Space on a leaf: selects it and reveals its commit in
@@ -2455,7 +2489,12 @@ impl RepositoryView {
 
     /// Double-click: a worktree opens the Worktrees page; a local branch,
     /// remote branch or tag checks out through the same path as its menu.
-    fn open_sidebar_node(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_sidebar_node(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = key.strip_prefix("wt:") {
             let _ = path;
             self.set_view(ViewMode::Worktrees, window, cx);
@@ -2476,7 +2515,7 @@ impl RepositoryView {
 
     /// Enter / F2 / Delete on a sidebar row: runs the menu item carrying that
     /// shortcut hint. Returns whether the row has one (and so took the key).
-    fn run_sidebar_shortcut(
+    pub(crate) fn run_sidebar_shortcut(
         &mut self,
         key: &str,
         hint: &str,
@@ -2505,7 +2544,7 @@ impl RepositoryView {
 
     /// Right-click on a sidebar row: selects it (without the jump) and opens
     /// its kind's menu at the pointer. A kind without a menu does nothing.
-    fn open_sidebar_menu(
+    pub(crate) fn open_sidebar_menu(
         &mut self,
         key: &str,
         position: Point<Pixels>,
@@ -6117,6 +6156,7 @@ impl RepositoryView {
             self.sidebar_rows(remotes, cx)
         };
         let nodes = &sidebar.nodes;
+        let mut reveal = false;
         if let Some(index) = nodes.iter().position(|node| node.current) {
             // Reveal the checked-out branch only when it actually changes.
             // ScrollHandle re-applies a `scroll_to_item` on every prepaint, so
@@ -6129,112 +6169,23 @@ impl RepositoryView {
                 // render lands on the rows that are about to be laid out.
                 self.sidebar_scroll.scroll_to_item(index);
                 self.sidebar_revealed = Some(key);
+                reveal = true;
             }
         }
         let filtering = !self.filter.trim().is_empty();
         let no_matches = !worktrees_mode && !show_prs && filtering && nodes.is_empty();
-        let view = cx.entity();
-        let activate = {
-            let sidebar = sidebar.clone();
-            let view = view.clone();
-            move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, has_children, expanded)) = sidebar.rows.get(index).cloned() else {
-                    return;
-                };
-                view.update(cx, |view, cx| {
-                    if let Some(remote) = key.strip_prefix("addacc:") {
-                        // "Add account for <host>" is an action row, not a node to reveal.
-                        let remote = remote.to_owned();
-                        view.selected_node = Some(key.clone());
-                        view.run_sidebar_action(SidebarAction::AddAccountFor(remote), window, cx);
-                        cx.notify();
-                    } else if has_children {
-                        view.toggle_node(&key, expanded, window, cx);
-                    } else {
-                        view.activate_node(&key, cx);
-                    }
-                });
+        let tree = (!no_matches && !worktrees_mode && !show_prs).then(|| {
+            let changed = self.sidebar_tree.update(cx, |tree, _| tree.show(&sidebar));
+            let tree = self.sidebar_tree.clone();
+            // New rows and a reveal both take a real layout of the tree in this
+            // frame; otherwise the last frame's output is reused.
+            if changed || reveal {
+                tree.into_any_element()
+            } else {
+                tree.cached(StyleRefinement::default().size_full())
+                    .into_any_element()
             }
-        };
-        // Enter checks out a branch or tag row; every other row keeps the
-        // activation Space gives (select, reveal, or toggle a folder).
-        let confirm = {
-            let activate = activate.clone();
-            let sidebar = sidebar.clone();
-            let view = view.clone();
-            move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, has_children, _)) = sidebar.rows.get(index).cloned() else {
-                    return;
-                };
-                let handled = !has_children
-                    && view.update(cx, |view, cx| {
-                        view.run_sidebar_shortcut(&key, "Enter", window, cx)
-                    });
-                if !handled {
-                    activate(index, window, cx);
-                }
-            }
-        };
-        // F2 and Delete run the row menu's Rename / Delete item.
-        let shortcut = |hint: &'static str| {
-            let sidebar = sidebar.clone();
-            let view = view.clone();
-            move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
-                    return;
-                };
-                view.update(cx, |view, cx| {
-                    view.run_sidebar_shortcut(&key, hint, window, cx);
-                });
-            }
-        };
-        let rename = shortcut("F2");
-        let delete = shortcut("Del");
-        // A right-click selects the row and opens its kind's menu at the
-        // pointer; the sidebar keeps the keyboard focus.
-        let context_menu = {
-            let sidebar = sidebar.clone();
-            let view = view.clone();
-            move |index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
-                    return;
-                };
-                view.update(cx, |view, cx| {
-                    view.open_sidebar_menu(&key, position, window, cx);
-                });
-            }
-        };
-        // Double-clicking a worktree leaf opens the Worktrees page. A branch,
-        // remote branch or tag checks out, asking first when the work tree is
-        // dirty. A single click keeps selecting the row.
-        let open = {
-            let sidebar = sidebar.clone();
-            let view = view.clone();
-            move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
-                    return;
-                };
-                view.update(cx, |view, cx| view.open_sidebar_node(&key, window, cx));
-            }
-        };
-
-        // A click on a branch row's pull request badge opens its popover.
-        let pr_click = {
-            let sidebar = sidebar.clone();
-            let view = view.clone();
-            move |index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
-                    return;
-                };
-                let Some(branch) = key.strip_prefix("local:") else {
-                    return;
-                };
-                let branch = branch.to_owned();
-                view.update(cx, |view, cx| {
-                    view.open_pr_popover(&branch, position, window, cx)
-                });
-            }
-        };
+        });
 
         div()
             .w(px(width))
@@ -6283,7 +6234,7 @@ impl RepositoryView {
                                 .child(ui::t!("repo.sidebar.no_matches")),
                         )
                     })
-                    .when(!no_matches && !worktrees_mode && !show_prs, |this| {
+                    .when_some(tree, |this, tree| {
                         // The tree scrolls both ways on one handle. The vertical
                         // bar overlays its right edge (an in-flow track would cut
                         // the row highlight short); the horizontal one sits below.
@@ -6295,21 +6246,7 @@ impl RepositoryView {
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .child(
-                                    Tree::new("sidebar-tree", sidebar.nodes.clone())
-                                        .horizontal_scroll()
-                                        .scroll_handle(self.sidebar_scroll.clone())
-                                        .on_toggle(node_toggler(sidebar.clone(), view.clone()))
-                                        .on_expand(node_toggler(sidebar.clone(), view.clone()))
-                                        .on_collapse(node_toggler(sidebar.clone(), view.clone()))
-                                        .on_activate(activate)
-                                        .on_confirm(confirm)
-                                        .on_rename(rename)
-                                        .on_delete(delete)
-                                        .on_open(open)
-                                        .on_context_menu(context_menu)
-                                        .on_pr_click(pr_click),
-                                )
+                                .child(tree)
                                 .child(
                                     vscroll.child(
                                         Scrollbar::vertical(
@@ -7876,7 +7813,7 @@ impl RepositoryView {
 
     /// Opens the popover of the pull request on local branch `branch` and
     /// asks for its review state.
-    fn open_pr_popover(
+    pub(crate) fn open_pr_popover(
         &mut self,
         branch: &str,
         position: Point<Pixels>,
@@ -9149,15 +9086,6 @@ fn run_worktree_action(
     }
 }
 
-/// The sidebar tree's rows as built from one [`SidebarKey`].
-#[derive(Default)]
-struct SidebarRows {
-    nodes: Vec<TreeNodeData>,
-    /// Every row's `(key, has_children, expanded)`, so a click, Enter/Space or
-    /// ←/→ can toggle any expandable node, not only the sections.
-    rows: Vec<(SharedString, bool, bool)>,
-}
-
 /// Every mutable input of [`RepositoryView::tree_nodes`].
 struct SidebarKey {
     history: gpui::EntityId,
@@ -9171,22 +9099,6 @@ struct SidebarKey {
     expansion: Expansion,
     selected: Option<SharedString>,
     remotes: RemoteDisplays,
-}
-
-/// A click, Enter/Space or ←/→ on an expandable row flips its expansion.
-fn node_toggler(
-    sidebar: Rc<SidebarRows>,
-    view: Entity<RepositoryView>,
-) -> impl Fn(usize, &mut Window, &mut App) + 'static {
-    move |index, window, cx| {
-        let Some((key, has_children, expanded)) = sidebar.rows.get(index).cloned() else {
-            return;
-        };
-        if !has_children {
-            return;
-        }
-        view.update(cx, |view, cx| view.toggle_node(&key, expanded, window, cx));
-    }
 }
 
 #[cfg(test)]
@@ -11056,6 +10968,368 @@ mod tests {
         assert!(
             remote.tooltip.is_some() && remote.badge.is_some(),
             "{remote:?}"
+        );
+    }
+
+    fn tree_builds(cx: &gpui::VisualTestContext, view: &Entity<RepositoryView>) -> usize {
+        view.read_with(cx, |view, cx| view.sidebar_tree.read(cx).builds)
+    }
+
+    /// Redraws until the sidebar tree is reused, so its cache is warm.
+    fn warm_sidebar_tree(cx: &mut gpui::VisualTestContext, view: &Entity<RepositoryView>) {
+        for _ in 0..3 {
+            redraw(cx, view);
+        }
+        let builds = tree_builds(cx, view);
+        redraw(cx, view);
+        assert_eq!(tree_builds(cx, view), builds, "the cache is not warm");
+    }
+
+    /// Where the last frame drew the sidebar row with `key`. A row scrolled out
+    /// of the viewport has bounds too.
+    fn sidebar_row_bounds(
+        cx: &mut gpui::VisualTestContext,
+        view: &Entity<RepositoryView>,
+        key: &str,
+    ) -> Option<gpui::Bounds<Pixels>> {
+        let index = view.read_with(cx, |view, _| {
+            let (_, rows) = view.sidebar_cache.as_ref().expect("the sidebar was built");
+            rows.nodes.iter().position(|node| node.key == key)
+        })?;
+        // `debug_bounds` wants a `'static` name; a leak in a test is harmless.
+        let name: &'static str = Box::leak(format!("sidebar-tree-node-{index}").into_boxed_str());
+        cx.debug_bounds(name)
+    }
+
+    fn wheel(cx: &mut gpui::VisualTestContext, position: Point<Pixels>, pixels: f32) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-pixels))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    /// A repository whose folder `topic` holds more branches than the sidebar
+    /// shows at once, but less than two screens of them.
+    fn repo_with_many_branches(name: &str) -> crate::test_support::TempRepo {
+        let repo = crate::test_support::TempRepo::new(name);
+        commit(repo.path(), "a.txt", "one\n");
+        for index in 0..30 {
+            run_git(repo.path(), &["branch", &format!("topic/b{index:02}")]);
+        }
+        repo
+    }
+
+    #[gpui::test]
+    fn activity_outside_the_sidebar_does_not_build_its_tree(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-tree-idle");
+        for index in 0..80 {
+            run_git(
+                repo.path(),
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("commit {index}"),
+                ],
+            );
+        }
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let history = view.read_with(&cx, |view, _| view.history());
+        warm_sidebar_tree(&mut cx, &view);
+        let builds = tree_builds(&cx, &view);
+
+        for selector in ["history-row-2", "history-row-5", "history-row-3"] {
+            let row = cx.debug_bounds(selector).expect("the row was not drawn");
+            cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+            cx.run_until_parked();
+        }
+        assert_eq!(tree_builds(&cx, &view), builds, "hovering History");
+
+        let before = cx.debug_bounds("history-row-5").expect("row 5 is shown");
+        wheel(&mut cx, before.center(), 40.);
+        let after = cx
+            .debug_bounds("history-row-5")
+            .expect("row 5 is still shown");
+        assert_eq!(
+            after.top(),
+            before.top() - px(40.),
+            "History did not scroll"
+        );
+        assert_eq!(tree_builds(&cx, &view), builds, "scrolling History");
+
+        for _ in 0..5 {
+            history.update(&mut cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            redraw(&mut cx, &view);
+        }
+        assert_eq!(tree_builds(&cx, &view), builds, "redrawing the window");
+    }
+
+    #[gpui::test]
+    fn typing_a_commit_message_does_not_build_the_sidebar_tree(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-tree-typing");
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        run_git(repo.path(), &["add", "-A"]);
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.set_view(ViewMode::Changes, window, cx));
+        });
+        cx.run_until_parked();
+        // The message field is the 104 px block above the counters at the
+        // bottom left of the page.
+        let page = cx
+            .debug_bounds("changes-view")
+            .expect("the changes view was not drawn");
+        cx.simulate_click(
+            gpui::point(page.left() + px(80.), page.bottom() - px(80.)),
+            gpui::Modifiers::default(),
+        );
+        // The first key switches the focus modality, which redraws everything.
+        cx.simulate_input("t");
+        warm_sidebar_tree(&mut cx, &view);
+
+        let builds = tree_builds(&cx, &view);
+        cx.simulate_input("yped by hand");
+        cx.run_until_parked();
+        assert_eq!(tree_builds(&cx, &view), builds);
+
+        // The commit carries the text, so the keys did reach the field.
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.changes
+                    .update(cx, |changes, cx| changes.commit(window, cx));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.run_git(&["log", "-1", "--format=%s"]).trim(),
+            "typed by hand"
+        );
+    }
+
+    #[gpui::test]
+    fn changed_sidebar_rows_are_drawn_in_the_first_frame(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-tree-first-frame");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let drawn_rows = |cx: &mut gpui::VisualTestContext| {
+            (0..40)
+                .filter(|index| {
+                    let name: &'static str =
+                        Box::leak(format!("sidebar-tree-node-{index}").into_boxed_str());
+                    cx.debug_bounds(name).is_some()
+                })
+                .count()
+        };
+        warm_sidebar_tree(&mut cx, &view);
+        let rows = drawn_rows(&mut cx);
+
+        for (expanded, expected) in [(true, rows - 2), (false, rows)] {
+            warm_sidebar_tree(&mut cx, &view);
+            let builds = tree_builds(&cx, &view);
+            // One notify of the repository view only: one frame, and nothing
+            // tells the tree itself.
+            view.update(&mut cx, |view, cx| {
+                view.sidebar.toggle("section:local", expanded);
+                cx.notify();
+            });
+            assert_eq!(drawn_rows(&mut cx), expected, "expanded was {expanded}");
+            assert_eq!(tree_builds(&cx, &view), builds + 1);
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_selected_row_brings_the_marker_back(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-tree-marker");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        click_sidebar_row(&mut cx, &view, "local:feature");
+        cx.simulate_keystrokes("down");
+        warm_sidebar_tree(&mut cx, &view);
+
+        let builds = tree_builds(&cx, &view);
+        click_sidebar_row(&mut cx, &view, "local:feature");
+        assert!(
+            tree_builds(&cx, &view) > builds,
+            "the moved marker was not drawn"
+        );
+
+        cx.simulate_keystrokes("f2");
+        cx.run_until_parked();
+        let dialog = view
+            .read_with(&cx, |view, _| view.ref_dialog.clone())
+            .expect("F2 did not open the rename dialog");
+        dialog.update(&mut cx, |dialog, cx| {
+            dialog.set_name_for_test("renamed", cx)
+        });
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.submit_for_test(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(branch_names(&repo), ["main", "renamed"]);
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_cached_sidebar_tree(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_many_branches("sidebar-tree-wheel");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        if !cached_node(&cx, &view, "folder:topic").unwrap().expanded {
+            click_sidebar_row(&mut cx, &view, "folder:topic");
+        }
+        warm_sidebar_tree(&mut cx, &view);
+
+        let viewport = view.read_with(&cx, |view, _| view.sidebar_scroll.bounds());
+        let before = sidebar_row_bounds(&mut cx, &view, "local:topic/b05").unwrap();
+        wheel(&mut cx, viewport.center(), 30.);
+        let after = sidebar_row_bounds(&mut cx, &view, "local:topic/b05").unwrap();
+        assert_eq!(after.top(), before.top() - px(30.));
+    }
+
+    #[gpui::test]
+    fn expanding_a_folder_grows_the_scroll_range(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_many_branches("sidebar-tree-range");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        if cached_node(&cx, &view, "folder:topic").unwrap().expanded {
+            click_sidebar_row(&mut cx, &view, "folder:topic");
+        }
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        warm_sidebar_tree(&mut cx, &view);
+        let scroll = view.read_with(&cx, |view, _| view.sidebar_scroll.clone());
+        assert_eq!(scroll.max_offset().y, px(0.), "the tree already overflows");
+
+        view.update_in(&mut cx, |view, window, cx| {
+            view.toggle_node("folder:topic", false, window, cx);
+        });
+        let max = scroll.max_offset().y;
+        assert!(max > px(0.), "the expanded rows were not laid out");
+        assert!(max < scroll.bounds().size.height, "more than a page");
+
+        // The bar is drawn before the tree is laid out, so the grown range
+        // reaches it in the second frame.
+        assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+        let viewport = scroll.bounds();
+        cx.simulate_mouse_down(
+            viewport.bottom_right() - gpui::point(px(5.), px(2.)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        // A press below the thumb pages down to the end of the drawn range.
+        assert_eq!(scroll.offset().y, -max);
+    }
+
+    #[gpui::test]
+    fn checking_out_a_branch_off_screen_reveals_it(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_many_branches("sidebar-tree-reveal");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        if !cached_node(&cx, &view, "folder:topic").unwrap().expanded {
+            click_sidebar_row(&mut cx, &view, "folder:topic");
+        }
+        warm_sidebar_tree(&mut cx, &view);
+        let viewport = view.read_with(&cx, |view, _| view.sidebar_scroll.bounds());
+        // `main` follows the folder, so the first frame may have scrolled down:
+        // the target is whichever end of the folder is out of sight.
+        let shown = |row: gpui::Bounds<Pixels>| {
+            row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
+        };
+        let target = ["topic/b00", "topic/b29"]
+            .into_iter()
+            .find(|name| {
+                let row = sidebar_row_bounds(&mut cx, &view, &format!("local:{name}")).unwrap();
+                !shown(row)
+            })
+            .expect("both ends of the folder are shown");
+
+        run_git(repo.path(), &["checkout", "-q", target]);
+        let history = view.read_with(&cx, |view, _| view.history());
+        history.update(&mut cx, |history, cx| history.refresh_refs(cx));
+        cx.run_until_parked();
+
+        let key = format!("local:{target}");
+        assert!(cached_node(&cx, &view, &key).unwrap().current);
+        let row = sidebar_row_bounds(&mut cx, &view, &key).unwrap();
+        assert!(shown(row), "{row:?} is outside {viewport:?}");
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_the_cached_tree_opens_the_row_menu(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("sidebar-tree-menu");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        warm_sidebar_tree(&mut cx, &view);
+        assert_eq!(
+            cx.update(|window, cx| ui::overlay::layer_count(window, cx)),
+            0
+        );
+
+        let row = sidebar_row_bounds(&mut cx, &view, "local:feature").unwrap();
+        cx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::default());
+        assert_eq!(
+            cx.update(|window, cx| ui::overlay::layer_count(window, cx)),
+            1
+        );
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.selected_node.as_deref(), Some("local:feature"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_badge_of_the_cached_tree_opens_the_popover(cx: &mut gpui::TestAppContext) {
+        use forge::api::{PrState, PullRequest, ReviewState};
+
+        let repo = repo_with_feature_branch("sidebar-tree-badge");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        view.update(&mut cx, |view, cx| {
+            // No target, so the popover asks no service for anything.
+            view.hosting.tracked = vec![hosting_status::TrackedBranch {
+                local: "feature".to_owned(),
+                remote_branch: "feature".to_owned(),
+                tip: Oid::from_hex(&"1".repeat(40)).unwrap(),
+                remote_tip: None,
+            }];
+            let request = PullRequest {
+                number: 7,
+                title: "PR 7".to_owned(),
+                state: PrState::Open,
+                review: ReviewState::None,
+                author: "mira-k".to_owned(),
+                head_branch: "feature".to_owned(),
+                head_repo_full_name: None,
+                base_branch: "main".to_owned(),
+                updated_at: 0,
+                web_url: String::new(),
+            };
+            view.hosting
+                .finish_prs(Ok(HashMap::from([("feature".to_owned(), request)])), 0);
+            view.publish_hosting(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        warm_sidebar_tree(&mut cx, &view);
+
+        let index = view.read_with(&cx, |view, _| {
+            let (_, rows) = view.sidebar_cache.as_ref().unwrap();
+            rows.nodes.iter().position(|node| node.pr.is_some())
+        });
+        let index = index.expect("the row carries the badge");
+        let name: &'static str = Box::leak(format!("sidebar-tree-pr-{index}").into_boxed_str());
+        let badge = cx.debug_bounds(name).expect("the badge was not drawn");
+        cx.simulate_click(badge.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, cx| {
+            let popover = view.pr_popover.as_ref().expect("no popover opened");
+            assert_eq!(popover.read(cx).number(), 7);
+        });
+        assert_eq!(
+            cx.update(|window, cx| ui::overlay::layer_count(window, cx)),
+            1
         );
     }
 

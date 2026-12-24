@@ -302,3 +302,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Tests: five (no rebuild on redraw; rebuild and new state for each input; a collapsed remote sorts nothing). Not run against the old code: they use the new cache and counters.
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1109, 1 ignored).
 - Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
+
+### M4.S8 — Draw the sidebar tree in a cached view
+- New `sidebar_tree.rs`: `SidebarTree` holds the rows, the scroll handle and a weak `RepositoryView`, and builds the `Tree` with its callbacks. `repo_view.rs` embeds it cached, and uncached in a frame with new rows or a reveal; the scrollbars and the second frame of `toggle_node` stay. Five methods became `pub(crate)`; the click action moved into `activate_sidebar_row`.
+- `ui/.../tree.rs`: a left or right press notifies the marker state. GPUI already refreshes the window on such a press unless the default was prevented, so this is a safeguard: the test in `lists.rs` prevents the default to prove it, the app test of the marker passes without it.
+- Tests: nine in `repo_view.rs`, one in `lists.rs`. Checked by the implementer: always cached fails eight tests (first frame, wheel, range, reveal, menu, badge, and the existing F2 and Enter ones); never cached fails all nine; without the notify the `lists.rs` test fails for either button. A reveal with unchanged rows has no test: it cannot happen today.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1118, 1 ignored).
+- Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
