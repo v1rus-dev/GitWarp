@@ -70,7 +70,7 @@ pub fn ssh_target(url: &str) -> Option<SshTarget> {
             Some((host, port)) => (host, port.parse::<u16>().ok()?),
             None => (authority, 22),
         };
-        return (!host.is_empty()).then(|| SshTarget {
+        return usable_host(host).then(|| SshTarget {
             host: host.to_owned(),
             port,
         });
@@ -89,10 +89,15 @@ pub fn ssh_target(url: &str) -> Option<SshTarget> {
         return None;
     }
     let host = authority.rsplit('@').next().unwrap_or(authority);
-    (host.len() > 1).then(|| SshTarget {
+    (host.len() > 1 && usable_host(host)).then(|| SshTarget {
         host: host.to_owned(),
         port: 22,
     })
+}
+
+/// A leading `-` would reach `ssh-keyscan` as an option.
+fn usable_host(host: &str) -> bool {
+    !host.is_empty() && !host.starts_with('-')
 }
 
 /// `host` or `[host]:port`, the form `ssh-keygen` and `known_hosts` use.
@@ -915,7 +920,7 @@ fn forget_host_in(host: &str, path: &Path) -> Result<()> {
         .output()
         .map_err(Error::Spawn)?;
     if out.status.success() {
-        Ok(())
+        drop_listed_lines(host, path)
     } else {
         Err(Error::Git {
             command: "ssh-keygen",
@@ -923,6 +928,39 @@ fn forget_host_in(host: &str, path: &Path) -> Result<()> {
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         })
     }
+}
+
+/// Removes the unmarked lines whose host field is exactly `host`, as the
+/// trusted-host list shows it. `ssh-keygen -R` reports success but finds
+/// nothing for a hashed field or a `name,address` list.
+fn drop_listed_lines(host: &str, path: &Path) -> Result<()> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let listed = |line: &[u8]| {
+        let line = String::from_utf8_lossy(line);
+        line.split_whitespace().next() == Some(host) && !host.starts_with(['#', '@'])
+    };
+    let kept: Vec<u8> = content
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| !listed(line))
+        .flatten()
+        .copied()
+        .collect();
+    if kept.len() == content.len() {
+        return Ok(());
+    }
+    let draft = with_suffix(path, ".gitwarp");
+    let _ = fs::remove_file(&draft);
+    // Copied first, so that the new file keeps the permissions of the old one.
+    let written = fs::copy(path, &draft)
+        .and_then(|_| fs::write(&draft, kept))
+        .and_then(|()| fs::write(with_suffix(path, ".old"), &content))
+        .and_then(|()| fs::rename(&draft, path));
+    let _ = fs::remove_file(&draft);
+    written.map_err(Error::Io)
 }
 
 /// Opens `ssh -T -i <key> git@host` and returns its message, forcing ssh to
@@ -1154,6 +1192,44 @@ mod tests {
 
         drop(guard);
         job.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_host_that_looks_like_an_option_is_not_a_target() {
+        assert_eq!(ssh_target("-fhosts:repo.git"), None);
+        assert_eq!(ssh_target("git@-fhosts:repo.git"), None);
+        assert_eq!(ssh_target("ssh://-fhosts/repo.git"), None);
+    }
+
+    #[test]
+    fn forgetting_a_listed_row_removes_hashed_and_multi_name_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("known_hosts");
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMHZzbfMnen1UXQhBaZ4vVXyQ9h86UAIpdqvMmSYG0y4";
+        fs::write(&path, format!("hashed.example {key}\n")).unwrap();
+        let hashed = Command::new("ssh-keygen")
+            .args(["-H", "-f"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(hashed.status.success());
+        let mut content = fs::read_to_string(&path).unwrap();
+        content.push_str(&format!(
+            "two.example,192.0.2.1 {key}\nkept.example {key}\n"
+        ));
+        fs::write(&path, content).unwrap();
+
+        for row in trusted_hosts_in(&path).unwrap() {
+            if row.host != "kept.example" {
+                forget_host_in(&row.host, &path).unwrap();
+            }
+        }
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("kept.example {key}\n")
+        );
     }
 
     #[test]
