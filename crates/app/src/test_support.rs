@@ -226,6 +226,15 @@ pub(crate) fn open_workspace(
     cx: &mut TestAppContext,
 ) -> (VisualTestContext, Entity<Workspace>) {
     cx.update(ui::init).expect("ui::init");
+    open_another_workspace(git, cx)
+}
+
+/// Opens one more workspace window, after [`open_workspace`], and activates
+/// it.
+pub(crate) fn open_another_workspace(
+    git: Arc<Git>,
+    cx: &mut TestAppContext,
+) -> (VisualTestContext, Entity<Workspace>) {
     let handle = cx.update(|cx| {
         cx.open_window(
             WindowOptions {

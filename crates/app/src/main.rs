@@ -48,6 +48,7 @@ mod project_picker;
 mod project_session;
 mod project_status;
 mod projects;
+mod prompt_router;
 mod recent_state;
 mod ref_dialog;
 mod ref_menus;
@@ -68,6 +69,7 @@ mod text_runs;
 mod theme;
 mod update_check;
 mod updater;
+mod wake;
 mod web_links;
 mod welcome;
 mod welcome_activity;
@@ -531,6 +533,7 @@ fn main() {
             cx.set_global(AppSettings::new(store, loaded));
             accounts::init_secret_store(cx);
             cx.set_global(network_service::NetworkService::start());
+            prompt_router::start(cx);
             // A background save may still be in flight when the user quits;
             // closing the last window does reach `on_app_quit` on Linux, so
             // this is the one place that has to write the last change.

@@ -2,7 +2,8 @@
 //!
 //! Git is a child process without a terminal here, so HTTPS credentials go
 //! through `GIT_ASKPASS` and SSH host keys are checked before the operation
-//! starts. Both arrive as requests for the UI:
+//! starts. Both arrive as requests for the UI, on one queue that the prompt
+//! router ([`crate::prompt_router`]) brings to the window of the job:
 //!
 //! * [`CredentialPrompt`] — git asked for a user name or password. The
 //!   workspace opens a small modal and sends the answer back to the waiting
@@ -26,13 +27,16 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use forge::secrets::SecretStore;
 use git_core::network::{CancelToken, NetworkContext};
 use git_core::ssh::{HostKeyStatus, SshTarget};
+use gpui::WindowId;
+
+use crate::wake::{self, WakeReceiver, WakeSender};
 
 const ADDR_ENV: &str = "GITWARP_ASKPASS_ADDR";
 const TOKEN_ENV: &str = "GITWARP_ASKPASS_TOKEN";
@@ -77,6 +81,32 @@ fn job_text(id: u128) -> String {
     format!("{id:032x}")
 }
 
+/// Who started a job; the prompts it raises carry both parts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobOrigin {
+    /// The repository, when the dialog should say whom the prompt is for (a
+    /// bulk operation over a project).
+    pub repo: Option<String>,
+    /// The window whose user waits for the job.
+    pub window: Option<WindowId>,
+}
+
+/// One question for the user.
+pub enum Prompt {
+    Credential(CredentialPrompt),
+    HostKey(HostKeyRequest),
+}
+
+impl Prompt {
+    /// The window that started the job, when the job names one.
+    pub fn window(&self) -> Option<WindowId> {
+        match self {
+            Self::Credential(prompt) => prompt.window,
+            Self::HostKey(request) => request.window,
+        }
+    }
+}
+
 /// One credential request from a running git child.
 pub struct CredentialPrompt {
     /// Git's own text, e.g. `Password for 'https://user@github.com': `.
@@ -86,6 +116,8 @@ pub struct CredentialPrompt {
     /// The repository of the job that asks, when the job names one (a bulk
     /// operation over a project), so the dialog can say whom it is for.
     pub repo: Option<String>,
+    /// The window that started the job, when the job names one.
+    pub window: Option<WindowId>,
 }
 
 impl CredentialPrompt {
@@ -113,36 +145,31 @@ pub struct HostKeyRequest {
     pub reply: Sender<bool>,
     /// The repository of the job that asks, when the job names one.
     pub repo: Option<String>,
+    /// The window that started the job, when the job names one.
+    pub window: Option<WindowId>,
 }
 
-/// A clone of the request channel, usable from a background worker.
+/// Asks host-key questions for one job, usable from a background worker.
 #[derive(Clone)]
 pub struct HostKeyAsker {
-    tx: Sender<HostKeyRequest>,
-    repo: Option<String>,
+    tx: WakeSender<Prompt>,
+    origin: JobOrigin,
 }
 
 impl HostKeyAsker {
-    /// The same asker, naming `repo` in the questions it sends.
-    pub fn for_repo(&self, repo: impl Into<String>) -> Self {
-        Self {
-            tx: self.tx.clone(),
-            repo: Some(repo.into()),
-        }
-    }
-
     /// Asks the UI and waits. A missing or closed UI, or a cancelled
     /// operation, means "do not connect".
     pub fn ask(&self, target: SshTarget, status: HostKeyStatus, cancel: &CancelToken) -> bool {
         let (reply, answer) = mpsc::channel();
         if self
             .tx
-            .send(HostKeyRequest {
+            .send(Prompt::HostKey(HostKeyRequest {
                 target,
                 status,
                 reply,
-                repo: self.repo.clone(),
-            })
+                repo: self.origin.repo.clone(),
+                window: self.origin.window,
+            }))
             .is_err()
         {
             return false;
@@ -163,8 +190,16 @@ impl HostKeyAsker {
     /// An asker for callers without a network service (tests, or a build with
     /// no UI): every question is answered "no".
     pub fn unavailable() -> Self {
-        let (tx, _rx) = mpsc::channel();
-        Self { tx, repo: None }
+        let (tx, _rx) = wake::channel();
+        Self {
+            tx,
+            origin: JobOrigin::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn origin_for_test(&self) -> &JobOrigin {
+        &self.origin
     }
 }
 
@@ -230,7 +265,7 @@ pub struct JobAuth {
     pub store: Option<Arc<dyn SecretStore>>,
 }
 
-/// Keeps a job's accounts registered; dropping it forgets them.
+/// Keeps a job registered; dropping it forgets its accounts and origin.
 pub struct JobGuard {
     id: u128,
     jobs: Jobs,
@@ -245,9 +280,8 @@ impl Drop for JobGuard {
     }
 }
 
-/// A registered job: what it may answer and, for a job that names its
-/// repository, which one (shown in the prompts it raises).
-type RegisteredJob = (Arc<JobAuth>, Option<String>);
+/// A registered job: what it may answer and who started it.
+type RegisteredJob = (Arc<JobAuth>, JobOrigin);
 
 type Jobs = Arc<Mutex<HashMap<u128, RegisteredJob>>>;
 
@@ -371,75 +405,75 @@ fn account_answer(auth: &JobAuth, prompt: &ParsedPrompt) -> Option<String> {
     }
 }
 
-/// The process-wide prompt service: one askpass listener and one queue of host
-/// key questions. Created once in `main` and stored as a GPUI global.
+/// The process-wide prompt service: one askpass listener and one queue of
+/// questions for the user. Created once in `main` and stored as a GPUI global.
 pub struct NetworkService {
     askpass: Option<AskpassServer>,
-    host_keys: Mutex<Receiver<HostKeyRequest>>,
-    host_key_tx: Sender<HostKeyRequest>,
+    prompt_tx: WakeSender<Prompt>,
+    /// The other end of the queue, until the prompt router takes it.
+    prompts: Mutex<Option<WakeReceiver<Prompt>>>,
 }
 
 impl gpui::Global for NetworkService {}
 
 impl NetworkService {
     pub fn start() -> Self {
-        let (host_key_tx, host_keys) = mpsc::channel();
+        let (prompt_tx, prompts) = wake::channel();
         Self {
-            askpass: AskpassServer::start().ok(),
-            host_keys: Mutex::new(host_keys),
-            host_key_tx,
+            askpass: AskpassServer::start(prompt_tx.clone()).ok(),
+            prompt_tx,
+            prompts: Mutex::new(Some(prompts)),
         }
     }
 
-    /// The environment for a git network command.
-    ///
-    /// Non-interactive commands (the background fetch) never prompt. An
-    /// interactive command gets the askpass variables when the listener could
-    /// be started; without it git fails with its own authentication error
-    /// instead of hanging.
-    pub fn context(&self, interactive: bool) -> NetworkContext {
-        // Only let git prompt when there is a helper to answer: without the
-        // listener an interactive prompt would just hang on a missing tty.
-        let prompting = interactive && self.askpass.is_some();
-        let mut env = vec![(
-            "GIT_TERMINAL_PROMPT".to_owned(),
-            if prompting { "1" } else { "0" }.to_owned(),
-        )];
-        if prompting {
-            if let Some(askpass) = &self.askpass {
-                env.extend(askpass.variables(true, None));
-            }
+    /// The queue of questions; only the first caller gets it.
+    pub fn take_prompts(&self) -> Option<WakeReceiver<Prompt>> {
+        match self.prompts.lock() {
+            Ok(mut prompts) => prompts.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
         }
-        NetworkContext::with_env(env)
     }
 
-    /// The context of a job that carries accounts.
+    /// Puts `prompt` on the queue. Without a router left it is dropped, which
+    /// answers "cancel".
+    pub fn send_prompt(&self, prompt: Prompt) {
+        let _ = self.prompt_tx.send(prompt);
+    }
+
+    /// The environment of a git command that must not prompt: git fails with
+    /// its own authentication error instead of hanging on a missing terminal.
+    fn plain_context() -> NetworkContext {
+        NetworkContext::with_env([("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())])
+    }
+
+    /// [`Self::job_context_for`] for a job that nobody started by hand (the
+    /// background fetch), so it names no origin.
+    pub fn job_context(&self, auth: JobAuth) -> (NetworkContext, Option<JobGuard>) {
+        self.job_context_for(auth, JobOrigin::default())
+    }
+
+    /// The context of a job, registered so that the askpass server knows its
+    /// accounts and its origin from the job id the helper sends: `origin` goes
+    /// into the prompts the job raises.
     ///
     /// Git is told to ignore credential helpers for the account hosts only
     /// (`credential.<url>.helper=` resets the list for that URL), so it asks
     /// askpass and nothing is stored back into a helper; other hosts behave as
-    /// without accounts. The returned guard keeps the accounts registered, so
-    /// hold it until the job ended. Without accounts, or without the askpass
-    /// listener, this is [`NetworkService::context`] and there is no guard.
-    pub fn job_context(&self, auth: JobAuth) -> (NetworkContext, Option<JobGuard>) {
-        self.job_context_for(auth, None)
-    }
-
-    /// [`Self::job_context`] for a job that names its repository: a prompt it
-    /// raises carries `repo`, so the dialog says whom it is for. Such a job is
-    /// registered even without accounts, because the prompt's origin is known
-    /// from the job id the askpass helper sends.
+    /// without accounts. The returned guard keeps the job registered, so hold
+    /// it until the job ended. A non-interactive job without accounts, or any
+    /// job without the askpass listener, gets the plain context that never
+    /// prompts and no guard.
     pub fn job_context_for(
         &self,
         auth: JobAuth,
-        repo: Option<String>,
+        origin: JobOrigin,
     ) -> (NetworkContext, Option<JobGuard>) {
         let Some(askpass) = self
             .askpass
             .as_ref()
-            .filter(|_| !auth.accounts.is_empty() || repo.is_some())
+            .filter(|_| auth.interactive || !auth.accounts.is_empty())
         else {
-            return (self.context(auth.interactive), None);
+            return (Self::plain_context(), None);
         };
         let mut config: Vec<String> = auth
             .accounts
@@ -463,12 +497,12 @@ impl NetworkService {
             "GIT_TERMINAL_PROMPT".to_owned(),
             if auth.interactive { "1" } else { "0" }.to_owned(),
         )];
-        env.extend(askpass.variables(auth.interactive, Some(job_text(id))));
+        env.extend(askpass.variables(auth.interactive, job_text(id)));
         let guard = JobGuard {
             id,
             jobs: askpass.jobs.clone(),
         };
-        let registered = (Arc::new(auth), repo);
+        let registered = (Arc::new(auth), origin);
         match askpass.jobs.lock() {
             Ok(mut jobs) => jobs.insert(id, registered),
             Err(poisoned) => poisoned.into_inner().insert(id, registered),
@@ -479,26 +513,43 @@ impl NetworkService {
         )
     }
 
-    pub fn host_keys(&self) -> HostKeyAsker {
+    /// The host-key asker of the job started by `origin`.
+    pub fn host_keys(&self, origin: JobOrigin) -> HostKeyAsker {
         HostKeyAsker {
-            tx: self.host_key_tx.clone(),
-            repo: None,
+            tx: self.prompt_tx.clone(),
+            origin,
         }
     }
+}
 
-    /// The next credential question, if any. The workspace polls this once
-    /// per frame while a network operation runs.
-    pub fn try_recv_credential(&self) -> Option<CredentialPrompt> {
-        self.askpass.as_ref()?.try_recv()
+#[cfg(test)]
+impl NetworkService {
+    fn try_recv(&self) -> Option<Prompt> {
+        let mut prompts = self.prompts.lock().unwrap();
+        prompts.as_mut().expect("no router runs").try_recv()
+    }
+
+    /// The next credential question, if any.
+    pub(crate) fn try_recv_credential(&self) -> Option<CredentialPrompt> {
+        self.try_recv().map(|prompt| match prompt {
+            Prompt::Credential(prompt) => prompt,
+            Prompt::HostKey(_) => panic!("a host-key question came first"),
+        })
     }
 
     /// The next host-key question, if any.
-    pub fn try_recv_host_key(&self) -> Option<HostKeyRequest> {
-        let receiver = match self.host_keys.lock() {
-            Ok(receiver) => receiver,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        receiver.try_recv().ok()
+    pub(crate) fn try_recv_host_key(&self) -> Option<HostKeyRequest> {
+        self.try_recv().map(|prompt| match prompt {
+            Prompt::HostKey(request) => request,
+            Prompt::Credential(_) => panic!("a credential question came first"),
+        })
+    }
+
+    /// The origins of the jobs that are registered now.
+    pub(crate) fn origins_for_test(&self) -> Vec<JobOrigin> {
+        let askpass = self.askpass.as_ref().expect("the listener starts");
+        let jobs = askpass.jobs.lock().unwrap();
+        jobs.values().map(|(_, origin)| origin.clone()).collect()
     }
 }
 
@@ -506,18 +557,16 @@ impl NetworkService {
 struct AskpassServer {
     addr: SocketAddr,
     token: String,
-    prompts: Mutex<Receiver<CredentialPrompt>>,
     jobs: Jobs,
 }
 
 impl AskpassServer {
-    fn start() -> std::io::Result<Self> {
+    fn start(tx: WakeSender<Prompt>) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let addr = listener.local_addr()?;
         // A 128-bit random token keeps unrelated local processes from
         // answering prompts; it is never printed or logged.
         let token = job_text(random_u128());
-        let (tx, rx) = mpsc::channel();
         let thread_token = token.clone();
         let jobs: Jobs = Jobs::default();
         let thread_jobs = jobs.clone();
@@ -539,17 +588,12 @@ impl AskpassServer {
                 });
             }
         });
-        Ok(Self {
-            addr,
-            token,
-            prompts: Mutex::new(rx),
-            jobs,
-        })
+        Ok(Self { addr, token, jobs })
     }
 
     /// The askpass variables; `ssh` also routes SSH prompts to the helper.
-    /// `job` names the job whose accounts may answer. The token is the
-    /// listener's own, not an account secret.
+    /// `job` names the job whose accounts may answer and whose window is
+    /// asked. The token is the listener's own, not an account secret.
     ///
     /// The token and job id sit in the environment of the git process, so the
     /// hooks and credential helpers it starts can read them. Hooks already run
@@ -558,7 +602,7 @@ impl AskpassServer {
     /// often a host is answered: git-lfs and other legitimate requests of the
     /// same job ask again, and any same-user process can read the token from
     /// the Secret Service / Keychain directly, so a cap would add nothing.
-    fn variables(&self, ssh: bool, job: Option<String>) -> Vec<(String, String)> {
+    fn variables(&self, ssh: bool, job: String) -> Vec<(String, String)> {
         let exe = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "gitwarp".to_owned());
@@ -570,25 +614,15 @@ impl AskpassServer {
         }
         variables.push((ADDR_ENV.to_owned(), self.addr.to_string()));
         variables.push((TOKEN_ENV.to_owned(), self.token.clone()));
-        if let Some(job) = job {
-            variables.push((JOB_ENV.to_owned(), job));
-        }
+        variables.push((JOB_ENV.to_owned(), job));
         variables
-    }
-
-    fn try_recv(&self) -> Option<CredentialPrompt> {
-        let receiver = match self.prompts.lock() {
-            Ok(receiver) => receiver,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        receiver.try_recv().ok()
     }
 }
 
 /// The protocol between the helper process and the app:
 /// `TOKEN\n<job id or empty>\n<length>\n<prompt bytes>` then
 /// `OK <length>\n<answer>` or `CANCEL`.
-fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: Sender<CredentialPrompt>) {
+fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: WakeSender<Prompt>) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
     let Ok(reader_stream) = stream.try_clone() else {
@@ -612,7 +646,7 @@ fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: Sender<CredentialP
     let Some(job_line) = read_line(&mut reader) else {
         return;
     };
-    // Empty: a command without accounts (clone, submodule, ...).
+    // Empty: a request that names no job. The app's own commands always do.
     let job = match job_line.as_str() {
         "" => None,
         id => match u128::from_str_radix(id, 16) {
@@ -632,18 +666,18 @@ fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: Sender<CredentialP
     }
     let prompt = String::from_utf8_lossy(&prompt).into_owned();
 
-    let mut repo = None;
+    let mut origin = JobOrigin::default();
     if let Some(id) = job {
         let registered = match jobs.lock() {
             Ok(jobs) => jobs.get(&id).cloned(),
             Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
         };
         // A job that already ended has nothing left to ask.
-        let Some((registered, job_repo)) = registered else {
+        let Some((registered, job_origin)) = registered else {
             let _ = writeln!(stream, "CANCEL");
             return;
         };
-        repo = job_repo;
+        origin = job_origin;
         let auth = &registered;
         let answer = parse_prompt(&prompt).and_then(|parsed| account_answer(auth, &parsed));
         if let Some(answer) = answer {
@@ -662,11 +696,12 @@ fn serve(mut stream: TcpStream, token: &str, jobs: &Jobs, tx: Sender<CredentialP
 
     let (reply, answer) = mpsc::channel();
     if tx
-        .send(CredentialPrompt {
+        .send(Prompt::Credential(CredentialPrompt {
             prompt,
             reply,
-            repo,
-        })
+            repo: origin.repo,
+            window: origin.window,
+        }))
         .is_err()
     {
         return;
@@ -850,6 +885,7 @@ mod tests {
             prompt: text.to_owned(),
             reply: mpsc::channel().0,
             repo: None,
+            window: None,
         };
         assert!(prompt("Password for 'https://a@b': ").secret());
         assert_eq!(prompt("Password for 'https://a@b': ").label(), "Password");
@@ -916,7 +952,13 @@ mod tests {
             accounts: HashMap::new(),
             store: None,
         };
-        let (context, _guard) = service.job_context_for(no_accounts, Some("api".to_owned()));
+        let (context, _guard) = service.job_context_for(
+            no_accounts,
+            JobOrigin {
+                repo: Some("api".to_owned()),
+                window: None,
+            },
+        );
         let helper = ask(
             addr,
             &token,
@@ -943,6 +985,79 @@ mod tests {
         assert_eq!(plain.repo, None);
         plain.reply.send(None).unwrap();
         helper.join().unwrap();
+    }
+
+    /// The prompt of an interactive job finds its way back to the window that
+    /// started it, also when the job has no account.
+    #[test]
+    fn the_prompts_of_an_interactive_job_carry_its_origin() {
+        let service = NetworkService::start();
+        let (addr, token) = endpoint(&service);
+        let origin = JobOrigin {
+            repo: Some("api".to_owned()),
+            window: Some(WindowId::from(7)),
+        };
+        let (context, guard) = service.job_context_for(
+            JobAuth {
+                interactive: true,
+                accounts: HashMap::new(),
+                store: None,
+            },
+            origin.clone(),
+        );
+        assert!(guard.is_some());
+        let helper = ask(
+            addr,
+            &token,
+            Some(job_id(&context)),
+            "Password for 'https://mira@other.test': ",
+        );
+        let prompt = loop {
+            if let Some(prompt) = service.try_recv_credential() {
+                break prompt;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(prompt.window, origin.window);
+        assert_eq!(prompt.repo, origin.repo);
+        prompt.reply.send(None).unwrap();
+        assert_eq!(helper.join().unwrap(), None);
+
+        let asker = service.host_keys(origin.clone());
+        let worker = std::thread::spawn(move || {
+            asker.ask(
+                SshTarget {
+                    host: "git.test".to_owned(),
+                    port: 22,
+                },
+                HostKeyStatus::Unknown { keys: Vec::new() },
+                &CancelToken::new(),
+            )
+        });
+        let request = loop {
+            if let Some(request) = service.try_recv_host_key() {
+                break request;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(request.window, origin.window);
+        assert_eq!(request.repo, origin.repo);
+        request.reply.send(true).unwrap();
+        assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn an_unavailable_asker_says_no_at_once() {
+        let started = Instant::now();
+        assert!(!HostKeyAsker::unavailable().ask(
+            SshTarget {
+                host: "git.test".to_owned(),
+                port: 22,
+            },
+            HostKeyStatus::Unknown { keys: Vec::new() },
+            &CancelToken::new(),
+        ));
+        assert!(started.elapsed() < PROMPT_TIMEOUT);
     }
 
     #[test]
@@ -1073,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_without_accounts_is_the_plain_context() {
+    fn a_background_job_without_accounts_is_the_plain_context() {
         let service = NetworkService::start();
         let (context, guard) = service.job_context(JobAuth {
             interactive: false,

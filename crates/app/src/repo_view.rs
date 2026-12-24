@@ -46,7 +46,7 @@ use crate::hosting_status::{
     self, CiEntry, ErrorEffect, HostingState, HostingView, PrPopover, PrTrigger, Request, Target,
 };
 use crate::network_ops::{self, Job};
-use crate::network_service::NetworkService;
+use crate::network_service::{JobOrigin, NetworkService};
 use crate::palette::{self, Command};
 use crate::pr_logic::{self, PrTarget};
 use crate::pr_panel::{PrEvent, PrModel, PrPanel};
@@ -580,6 +580,8 @@ pub struct RepositoryView {
     network: Option<NetworkActivity>,
     /// Bumped per network job; an older poll loop stops.
     network_generation: u64,
+    /// The window this view lives in: the prompts of its jobs open there.
+    window_id: gpui::WindowId,
     /// When the last fetch (background, or a Fetch/Pull the user started)
     /// began; activation fetches only once the interval has passed.
     last_fetch: Option<Instant>,
@@ -1289,6 +1291,7 @@ impl RepositoryView {
             ref_action_running: false,
             network: None,
             network_generation: 0,
+            window_id: window.window_handle().window_id(),
             last_fetch: None,
             background_fetch_task: None,
             background_fetch_running: false,
@@ -4075,7 +4078,7 @@ impl RepositoryView {
             context,
             guard,
             asker,
-        } = Self::job_environment(credentials.accounts, cx);
+        } = self.job_environment(credentials.accounts, cx);
         let root = self.root.clone();
         self.network_generation = self.network_generation.wrapping_add(1);
         let generation = self.network_generation;
@@ -4130,8 +4133,10 @@ impl RepositoryView {
     }
 
     /// The environment of an interactive network call that may answer git's
-    /// prompts with `accounts`.
+    /// prompts with `accounts`; what they do not answer is asked in this
+    /// view's window.
     fn job_environment(
+        &self,
         accounts: HashMap<
             crate::network_service::HostKey,
             crate::network_service::AccountCredential,
@@ -4144,15 +4149,20 @@ impl RepositoryView {
                     Some(Ok(store)) => Some(store),
                     _ => None,
                 };
-                let (context, guard) = service.job_context(crate::network_service::JobAuth {
+                let origin = JobOrigin {
+                    repo: None,
+                    window: Some(self.window_id),
+                };
+                let auth = crate::network_service::JobAuth {
                     interactive: true,
                     accounts,
                     store,
-                });
+                };
+                let (context, guard) = service.job_context_for(auth, origin.clone());
                 JobEnv {
                     context,
                     guard,
-                    asker: service.host_keys(),
+                    asker: service.host_keys(origin),
                 }
             }
             None => JobEnv {
@@ -4581,7 +4591,7 @@ impl RepositoryView {
         }];
         let credentials =
             remote_accounts::job_credentials(&accounts, &extras.remote_targets, &uses, &remembered);
-        let env = Self::job_environment(credentials.accounts, cx);
+        let env = self.job_environment(credentials.accounts, cx);
         let root = self.root.clone();
         let options = git_core::network::PushOptions {
             remote: Some(remote.to_owned()),
@@ -9350,6 +9360,38 @@ mod tests {
             .update(|window, _| window.root::<RepositoryView>().flatten())
             .expect("the repository view is the window root");
         (cx, view)
+    }
+
+    /// Every interactive git call of the view, the push of the pull request
+    /// dialog included, names the window the view is in.
+    #[gpui::test]
+    fn the_jobs_of_a_view_name_its_window(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("job-window");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            cx.set_global(NetworkService::start());
+            let origin = JobOrigin {
+                repo: None,
+                window: Some(window.window_handle().window_id()),
+            };
+            let origins = |cx: &App| cx.global::<NetworkService>().origins_for_test();
+            let view = view.read(cx);
+
+            let env = view.job_environment(HashMap::new(), cx);
+            assert!(env.guard.is_some());
+            assert_eq!(env.asker.origin_for_test(), &origin);
+            assert_eq!(origins(cx), std::slice::from_ref(&origin));
+            drop(env);
+            assert!(origins(cx).is_empty());
+
+            let push = view
+                .prepare_push("origin", "main", cx)
+                .expect("the push is prepared");
+            assert_eq!(origins(cx), [origin]);
+            drop(push);
+        });
     }
 
     /// The toolbar switch replaces the history pane with the local-changes

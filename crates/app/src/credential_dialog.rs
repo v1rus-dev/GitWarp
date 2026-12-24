@@ -90,6 +90,11 @@ impl CredentialDialog {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn prompt_for_test(&self) -> SharedString {
+        self.prompt.clone()
+    }
+
     /// The layer can be dismissed with Esc or the scrim without `cancel`;
     /// then the waiting git child must still learn that no answer is coming.
     pub(crate) fn layer_gone(&mut self, window: &Window, cx: &App) -> bool {

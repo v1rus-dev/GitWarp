@@ -29,7 +29,9 @@ use ui::{
 use crate::accounts::{self, CloneTab, RepoListError};
 use crate::format::{display_path, expand_home, home_dir, relative_time};
 use crate::network_ops::{self, friendly_error};
-use crate::network_service::{HostKeyAsker, JobAuth, NetworkService};
+use crate::network_service::{
+    AccountCredential, HostKey, HostKeyAsker, JobAuth, JobGuard, JobOrigin, NetworkService,
+};
 use crate::open_dialog::{pick_folder, Browse};
 use crate::settings::AccountRecord;
 use crate::settings_ui::account_dialog::{self, AccountDialog, Open as AccountOpen};
@@ -167,6 +169,33 @@ pub(crate) struct CloneDialog {
     cancel_focus: gpui::FocusHandle,
     primary_focus: gpui::FocusHandle,
     secondary_focus: gpui::FocusHandle,
+}
+
+/// The git environment of a clone started in `window_id`. `credential` is the
+/// account that answers for its host; without one, or for another host, the
+/// questions open in that window.
+fn clone_environment(
+    credential: Option<(HostKey, AccountCredential)>,
+    window_id: gpui::WindowId,
+    cx: &App,
+) -> (NetworkContext, HostKeyAsker, Option<JobGuard>) {
+    let Some(service) = cx.try_global::<NetworkService>() else {
+        return (NetworkContext::default(), HostKeyAsker::unavailable(), None);
+    };
+    let origin = JobOrigin {
+        repo: None,
+        window: Some(window_id),
+    };
+    let auth = JobAuth {
+        interactive: true,
+        accounts: credential.into_iter().collect(),
+        store: match accounts::cached_store(cx) {
+            Some(Ok(store)) => Some(store),
+            _ => None,
+        },
+    };
+    let (context, guard) = service.job_context_for(auth, origin.clone());
+    (context, service.host_keys(origin), guard)
 }
 
 impl CloneDialog {
@@ -668,23 +697,8 @@ impl CloneDialog {
             .current_account()
             .filter(|_| from_account)
             .and_then(|account| accounts::clone_credential(account, &options.url));
-        let (context, asker, guard) = match cx.try_global::<NetworkService>() {
-            Some(service) => {
-                let (context, guard) = match credential {
-                    Some((host, credential)) => service.job_context(JobAuth {
-                        interactive: true,
-                        accounts: std::collections::HashMap::from([(host, credential)]),
-                        store: match accounts::cached_store(cx) {
-                            Some(Ok(store)) => Some(store),
-                            _ => None,
-                        },
-                    }),
-                    None => (service.context(true), None),
-                };
-                (context, service.host_keys(), guard)
-            }
-            None => (NetworkContext::default(), HostKeyAsker::unavailable(), None),
-        };
+        let window_id = window.window_handle().window_id();
+        let (context, asker, guard) = clone_environment(credential, window_id, cx);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.cancel = CancelToken::new();
@@ -1957,6 +1971,32 @@ mod tests {
             dialog.read_with(&cx, |dialog, _| dialog.name_text.clone()),
             manual
         );
+    }
+
+    #[gpui::test]
+    fn a_clone_names_its_window_with_and_without_an_account(cx: &mut gpui::TestAppContext) {
+        let credential = (
+            HostKey::new("https", "github.com", None),
+            AccountCredential {
+                account_id: "acc-1".to_owned(),
+                username: "mira".to_owned(),
+            },
+        );
+        let window = gpui::WindowId::from(7);
+        let origin = JobOrigin {
+            repo: None,
+            window: Some(window),
+        };
+        cx.update(|cx| {
+            cx.set_global(NetworkService::start());
+            for credential in [None, Some(credential)] {
+                let (_, asker, guard) = clone_environment(credential, window, cx);
+                assert!(guard.is_some());
+                assert_eq!(asker.origin_for_test(), &origin);
+                let origins = cx.global::<NetworkService>().origins_for_test();
+                assert_eq!(origins, std::slice::from_ref(&origin));
+            }
+        });
     }
 
     #[test]

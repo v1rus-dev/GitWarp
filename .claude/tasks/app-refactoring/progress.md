@@ -232,3 +232,11 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 5 new; per the implementer the two "found on disk", the older-text and the late-folder ones fail under a matching mutation; the keep-previous-answer one was not mutated.
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo test -p app` (1054 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M3.S10 — Show git prompts in the window that started the job
+- New `app/src/wake.rs` (std-only channel that wakes an async receiver; M3.S11 reuses it) and `prompt_router.rs` (one task without a timer: the job's window, else the active workspace window, else any, else "cancel").
+- `network_service.rs`: one queue for both kinds of prompt; a `JobOrigin` (repository, window) in every interactive job, which is now always registered. `workspace.rs`: prompts queue per window, the 120 ms poll runs only while a prompt dialog is open; a closed window cancels its open questions and hands the queued ones to another window.
+- Tests: 5 for the channel, 6 with two windows, 5 for job origins. Per the implementer, routing, poll end, release hook and two origin tests fail under a matching mutation. The lines of the clone dialog and the bulk run that read the window's id have no test of their own.
+- Done here beyond the plan: an open prompt was not cancelled when its window closed (see `decisions.md`).
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo test -p app` (1070 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; real credential and host-key prompts in two real windows (the app was not run: it would use the developer's real settings).

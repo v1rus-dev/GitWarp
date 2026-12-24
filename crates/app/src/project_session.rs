@@ -34,6 +34,7 @@ use ui::{menu, toast, Button, IconName, ToastKind};
 
 use crate::add_repo_dialog::{self, AddFn, AddRepoDialog};
 use crate::format::{display_path, home_dir};
+use crate::network_service::JobOrigin;
 use crate::open_dialog::{pick_folder, Browse};
 use crate::rescan::{self, AddManyFn, NewFoundDialog, Scanned};
 use crate::welcome::{locate_outcome, LocateOutcome};
@@ -1290,13 +1291,17 @@ impl ProjectSession {
                 match read {
                     Err(error) => project_bulk::classify(kind, &Err(error), None),
                     Ok(facts) => {
-                        let prepared = cx.update(|_, cx| {
+                        let prepared = cx.update(|window, cx| {
+                            let origin = JobOrigin {
+                                repo: Some(name.to_string()),
+                                window: Some(window.window_handle().window_id()),
+                            };
                             project_bulk::prepare(
                                 kind,
                                 &facts,
                                 git,
                                 path.clone(),
-                                &name,
+                                origin,
                                 cancel,
                                 cx,
                             )

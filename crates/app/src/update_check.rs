@@ -485,7 +485,7 @@ fn show_update_toast(
 
 /// A live `Workspace` window: the active one if it is a workspace, else the
 /// first workspace window.
-fn live_workspace_window(cx: &App) -> Option<AnyWindowHandle> {
+pub(crate) fn live_workspace_window(cx: &App) -> Option<AnyWindowHandle> {
     let active = cx
         .active_window()
         .filter(|window| window.downcast::<Workspace>().is_some());
