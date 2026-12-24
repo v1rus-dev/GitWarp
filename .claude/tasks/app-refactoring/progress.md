@@ -402,3 +402,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py HEAD~1` on each move commit: only gains — `pub(super)`, `mod`/`use` lines with their names and paths, `impl` headers, module comments, braces and punctuation. No token lost.
 - Verified: fmt, clippy `-D warnings`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh` on each unit; for `render.rs` also `cargo build -p app` and a line comparison (the only lines missing from the new file are old import lines).
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S11 — Split welcome.rs and project_session.rs
+- Four move commits, cut by script: `welcome/recent_row.rs`, `welcome/init_dialog.rs`, `project_session/bulk.rs`, `project_session/folder.rs`, with the units of the design. `welcome.rs` 2548 → 1741 lines, `project_session.rs` 2176 → 1620. No file outside the two modules changed; their `tests.rs` gained imports only. Unused imports were partly pruned with `cargo fix`.
+- `m5-moved.py` on each move commit and against `1724d20`: no token lost. Gains are `pub(super)`, `mod`/`use` lines with their names and paths, `impl ProjectSession` headers, module comments, braces and punctuation; `crate::project_bulk::` is now written out in two `cfg(test)` accessors of `project_session.rs`.
+- Line comparison of each old file with its new ones ignoring `pub(super)`: only imports, `mod` lines, module comments, `impl` headers, those two accessors and signatures rustfmt re-wrapped.
+- Verified: fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.
