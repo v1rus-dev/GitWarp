@@ -31,8 +31,7 @@ use ui::{
 };
 
 use crate::clone_dialog::CloneDialog;
-use crate::format::{display_path, expand_home, home_dir, relative_time, same_path};
-use crate::history_view::unix_now;
+use crate::format::{display_path, expand_home, home_dir, relative_time, same_path, unix_now};
 use crate::init_flow::{banner_body, details, DialogKind, InitFlow, StatusKind};
 use crate::recent_state::{classify, OpenResult, RecentSelection, RowState};
 use crate::settings::RecentRepo;

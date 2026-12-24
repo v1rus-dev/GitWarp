@@ -561,7 +561,7 @@ impl Render for WelcomeActivity {
 
         let today = if self.today == 0 {
             // Nothing counted yet: the UTC day only places the skeleton.
-            (crate::history_view::unix_now() / 86_400) as i32
+            (crate::format::unix_now() / 86_400) as i32
         } else {
             self.today
         };

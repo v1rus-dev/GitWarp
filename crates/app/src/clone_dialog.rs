@@ -775,7 +775,7 @@ impl CloneDialog {
                     self.progress = Some(1.0);
                     let path = done.path.clone();
                     crate::update_settings(cx, |settings| {
-                        settings.touch_recent(path, crate::history_view::unix_now())
+                        settings.touch_recent(path, crate::format::unix_now())
                     });
                     self.phase = Phase::Done(done);
                 }
@@ -1736,7 +1736,7 @@ fn repo_list(state: &Entity<CloneDialog>, dialog: &CloneDialog, colors: ThemeCol
                     ui::t!("welcome.clone.repos_none", n = repos.len()),
                 );
             }
-            let now = crate::history_view::unix_now();
+            let now = crate::format::unix_now();
             let count = visible.len();
             let rows = visible
                 .iter()

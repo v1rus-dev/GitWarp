@@ -24,8 +24,7 @@ use ui::metrics::{FONT_MONO, FS_LG, FS_MD, FS_SM, FS_XS, R_MD};
 use ui::theme::{ActiveTheme, ThemeColors};
 use ui::{Button, Checkbox, Icon, IconName, ScrollArea, Tooltip};
 
-use crate::format::relative_time;
-use crate::history_view::unix_now;
+use crate::format::{relative_time, unix_now};
 use crate::project_bulk::{spinning_icon, BulkKind, BulkView, CellState, RepoOutcome};
 use crate::project_panel::{
     changes_tip, sync_tip, BulkFn, FoundBanner, ProjectActionFn, RepoMenuFn,

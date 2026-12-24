@@ -35,7 +35,7 @@ use ui::{
     Spinner, ToastKind, Tooltip,
 };
 
-use crate::format::{format_count, relative_time};
+use crate::format::{format_count, relative_time, unix_now};
 use crate::graph_paint::{content_width, lane_centre, overdraw_mask_bounds, paint_row};
 use crate::history_search::{self, Query};
 use crate::history_state::{
@@ -4888,14 +4888,6 @@ fn layout_branch(log: &BranchLog) -> Vec<(CommitInfo, Row<Oid>)> {
             (commit, row)
         })
         .collect()
-}
-
-/// Seconds since the unix epoch; 0 if the clock is before it.
-pub(crate) fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// The 7-character abbreviated hash the history table shows.

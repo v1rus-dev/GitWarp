@@ -27,8 +27,7 @@ use ui::{
     IconName, MenuEntry, MenuItem, TextInput, TextInputEvent, ToastKind, Tooltip,
 };
 
-use crate::format::relative_time;
-use crate::history_view::unix_now;
+use crate::format::{relative_time, unix_now};
 use crate::new_project_dialog::{field_shell, name_error_text, NewProjectDialog};
 use crate::project_status::{aggregate, Aggregate, ProjectStatus};
 use crate::projects::{

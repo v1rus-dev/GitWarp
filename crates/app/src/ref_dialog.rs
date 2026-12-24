@@ -26,8 +26,7 @@ use ui::{
     TextInputEvent, ToastKind,
 };
 
-use crate::format::relative_time;
-use crate::history_view::unix_now;
+use crate::format::{relative_time, unix_now};
 use crate::network_ops::Job;
 use crate::ref_ops::{
     ref_name_error, remote_name_error, remote_url_kind, CardRefKind, CommitCard, RemoteUrlKind,

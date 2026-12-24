@@ -1343,10 +1343,6 @@ impl Request {
     }
 }
 
-pub fn unix_now() -> u64 {
-    crate::history_view::unix_now()
-}
-
 /* --------------------------------- popover -------------------------------- */
 
 /// The popover under a pull request badge.

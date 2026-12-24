@@ -6633,7 +6633,7 @@ impl RepositoryView {
 
     fn render_loaded_info(&self, details: &CommitDetails, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let now = crate::history_view::unix_now();
+        let now = crate::format::unix_now();
         let mut column = div().flex().flex_col().px(px(18.)).py(px(16.)).child(
             div()
                 .mb(px(8.))
@@ -7518,7 +7518,7 @@ impl RepositoryView {
         let now = std::time::Instant::now();
         if self
             .hosting
-            .wants_prs(trigger, now, hosting_status::unix_now())
+            .wants_prs(trigger, now, crate::format::unix_now())
         {
             self.hosting_fetch_prs(cx);
         }
@@ -7568,7 +7568,7 @@ impl RepositoryView {
         if self.hosting.target.as_ref() != Some(&target) {
             return;
         }
-        let effect = self.hosting.finish_prs(result, hosting_status::unix_now());
+        let effect = self.hosting.finish_prs(result, crate::format::unix_now());
         if let Some(effect) = effect {
             log::debug!("pull requests of {}: {effect:?}", target.link.host());
             self.hosting_failed(&target, effect, window, cx);
@@ -7698,7 +7698,7 @@ impl RepositoryView {
             &self.ci_visible,
             true,
             std::time::Instant::now(),
-            hosting_status::unix_now(),
+            crate::format::unix_now(),
         );
         if due.is_empty() {
             return;
@@ -7741,7 +7741,7 @@ impl RepositoryView {
             return;
         }
         let now = std::time::Instant::now();
-        let now_unix = hosting_status::unix_now();
+        let now_unix = crate::format::unix_now();
         // Commits the batch stopped before reaching were never asked.
         for sha in &asked {
             if !answers.iter().any(|(answered, _)| answered == sha) {
@@ -7849,7 +7849,7 @@ impl RepositoryView {
             return;
         };
         if self.hosting.review(pr.number).is_some()
-            || !self.hosting.health.can_request(hosting_status::unix_now())
+            || !self.hosting.health.can_request(crate::format::unix_now())
         {
             return;
         }
@@ -7885,7 +7885,7 @@ impl RepositoryView {
             review.or_else(|| self.hosting.review(number)),
             checks,
             &self.hosting.service_name(),
-            hosting_status::unix_now(),
+            crate::format::unix_now(),
         ))
     }
 
@@ -7907,7 +7907,7 @@ impl RepositoryView {
                 review
             }
             Err(error) => {
-                let effect = self.hosting.record(&error, hosting_status::unix_now());
+                let effect = self.hosting.record(&error, crate::format::unix_now());
                 self.hosting_failed(&target, effect, window, cx);
                 // Not cached: the next popover asks again. The popover stops
                 // saying "loading".

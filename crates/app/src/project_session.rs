@@ -589,7 +589,7 @@ impl ProjectSession {
                 &mut settings.projects,
                 &id,
                 &remembered,
-                crate::history_view::unix_now(),
+                crate::format::unix_now(),
             );
         });
         window.set_window_title(&project_window_title(&self.record.name, &repo_name(&path)));

@@ -23,8 +23,7 @@ use ui::{
     Icon, IconName, Progress, TextInput, TextInputEvent, ToastKind,
 };
 
-use crate::format::{display_path, expand_home, home_dir};
-use crate::history_view::unix_now;
+use crate::format::{display_path, expand_home, home_dir, unix_now};
 use crate::init_flow::PROBE_DEBOUNCE;
 use crate::open_dialog::{pick_folder, Browse};
 use crate::projects::{

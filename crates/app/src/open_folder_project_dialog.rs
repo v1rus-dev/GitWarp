@@ -26,8 +26,7 @@ use ui::{
     TextInput, TextInputEvent, ToastKind,
 };
 
-use crate::format::{display_path, home_dir};
-use crate::history_view::unix_now;
+use crate::format::{display_path, home_dir, unix_now};
 use crate::init_flow::ProbeError;
 use crate::new_project_dialog::{
     checklist, field_shell, name_error_text, pick_head, ChecklistRow, ToggleFn,
