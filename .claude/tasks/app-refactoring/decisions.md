@@ -32,3 +32,10 @@
 - DECISION: the mission's `env.sh` sets `TMPDIR` to `/var/tmp/gitwarp-mission` (on disk) for every session and check — alternatives: free `/tmp`, which holds files of other projects, or drop the doctests from the check, which weakens it — delete `env.sh` and that folder.
 - ASSUMPTION: M1 review: partial staging is refused when a text converter changes a file's diff; the diff is still shown converted — a patch built from it stored the converted text — pass `--no-textconv` in `file_patch` to show raw content and allow it.
 - ASSUMPTION: M1 review: deleting a remote branch that is already gone now succeeds with git's warning (as with several push URLs) instead of failing — only the full ref keeps git from deleting a tag of that name — pass the short name in `delete_remote_branch`.
+
+## M2 — git-core and forge reliability and speed
+- PLAN: plan M2 — 10 steps for G6–G9, G12–G14, the defects under G "Below the cut" and the timeout part of S7 — all of them still hold in the current code, except the line counting of G14, which M1.S4 fixed.
+- PLAN: plan M2 — G6 becomes one shared child runner that also feeds stdin — the same pipe handling is written out in about ten places, and an early exit of git can replace its error with "broken pipe".
+- PLAN: plan M2 — three items are follow-ups: git's quadratic pathspec matching, the memory of the squash check, unused API — no AC needs them.
+- ASSUMPTION: discarding an untracked nested repository will return an error instead of deleting it — deleting would destroy its history, and today the app reports success though nothing happened — use `git clean -ffd` in `discard` to delete it.
+- ASSUMPTION: a gitlink without a `.gitmodules` entry is left out of the submodule list — git cannot update it, so every action offered on it would fail — add it as `Uninitialized` in `submodule::list`.

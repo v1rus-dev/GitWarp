@@ -11,3 +11,8 @@
 - With whitespace hidden, staging a whole hunk can fail with `patch does not apply`, while the `WhitespaceIgnored` text suggests whole hunks (`status.rs`, `ensure_exact`).
 - Conflict markers read `refs/heads/x` when a branch merged by full ref shares its name with a tag (`ops.rs`, `merge`).
 - No test covers `logs/refs` being reported as STASH for a late folder (`repo_watch.rs`, `kinds_of_new_folder`).
+
+## From the M2 planning
+- Git matches every pathspec against every file, so staging all of a huge change set is quadratic inside git: `add` took 0.8 s, 1.8 s and 6.3 s for 5k, 10k and 20k paths, and `restore --staged` 38 s for 60k (git 2.56.1). M2 only removes the failure. `update-index -z --stdin` took 0.6 s for 60k, but it treats ignored files and nested repositories differently.
+- The squash check buffers the whole `log -p` output, 12.8 MB for 1000 commits here (`branch_log.rs`; the audit calls it not urgent).
+- `credential::approve`, `credential::reject` and `HeadCommit::short_oid` have no callers in the app; `with_engine` and `short_oid` are used by tests only. Removing them serves no AC.

@@ -50,7 +50,7 @@
         "AC-7"
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
-      "notes": "Findings S2-S5 S7-S10 S12. S3 and S9 need design care: model session",
+      "notes": "Findings S2-S5 S7-S10 S12. S3 and S9 need design care: model session. S4 builds on M2.S2: cancel returns although an ssh child still holds the pipe. S7 here is only the retry; the stall limit is done in M2.S4",
       "status": "todo"
     },
     {
@@ -258,6 +258,159 @@
       "status": "done",
       "model": "session",
       "attempts": 1
+    },
+    {
+      "id": "M2.S1",
+      "milestone": "M2",
+      "title": "Run child processes without pipe deadlocks",
+      "after": [],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "With a git that writes more than 200 KB to stderr, activity() and commits_on_day() return their result; a git that writes 200 KB before it reads a 200 KB stdin does not hang commit(); when git exits without reading stdin, the returned error holds git's own message, not a broken pipe. The stdin-writing calls named in the plan use the shared runner",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #6 and Cleanups; git-core activity.rs, log.rs, status.rs, credential.rs, branch_log.rs, ops.rs, conflict.rs. A fake git as a unix wrapper script; every hang test needs its own generous time limit. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S2",
+      "milestone": "M2",
+      "title": "Return promptly from cancelled and finished network calls",
+      "after": [],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "Unix tests: cancel with a fake ssh that sleeps 30 s returns Cancelled in well under 10 s; a push whose hook leaves 'sleep 30' in the background returns success in well under 10 s with its ref results; the last stderr lines of a failing git are kept, and a ref line that arrives in the drain sets changed; a cancelled clone leaves no destination folder",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #7; network.rs run_streaming_inner, clone; tests/network_ops.rs. New sleeping processes in tests must end by themselves. See 'M2 - design' in architecture-plan.md",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M2.S3",
+      "milestone": "M2",
+      "title": "Keep network error messages",
+      "after": [
+        "M2.S2"
+      ],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "A failed fetch from a URL with a%20b returns git's message; a ref line whose name contains % sets changed; with 300 lines of hook output the error holds both the first line and the final 'rejected' line, and the kept text stays bounded; progress lines, also with the 'remote: ' prefix, still never appear in the text",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #8; network.rs, unit tests plus one real failed fetch. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S4",
+      "milestone": "M2",
+      "title": "Stop stalled downloads",
+      "after": [],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "With a local server that sends 3 of 100 bytes and stops, download returns 'download cancelled' within a few seconds of cancel, and without cancel fails after the stall limit (a short one injected in the test); a server that sends slowly but steadily for longer than the stall limit succeeds; no .part file is left; existing download tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p forge && cargo test -p app",
+      "notes": "audit/git-core.md #9, audit/services.md #7 (timeout part only: the retry belongs to M3); forge/src/api/releases.rs, api/tests.rs. No new dependency. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S5",
+      "milestone": "M2",
+      "title": "List worktrees with git 2.31 to 2.35",
+      "after": [],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "With a unix wrapper that reports 2.35 and refuses 'worktree list -z', worktrees() equals the result of the real git, including a path with a space and a locked worktree whose reason has a quote and a line break; parser tests cover newline output; from 2.36 on the call still uses -z",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #12; worktree.rs, GitVersion in git.rs. GitVersion::MIN stays. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S6",
+      "milestone": "M2",
+      "title": "Stage, unstage and discard any number of paths",
+      "after": [
+        "M2.S1"
+      ],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "stage, unstage (with and without HEAD) and discard (tracked and untracked) succeed for paths whose total length exceeds the Linux argument limit (about 12000 paths of 200 characters, not 60000: git itself is quadratic); a[1].txt still does not match a1.txt; an empty list changes nothing; discarding an untracked nested repository returns an error naming it, leaves it intact and still removes the other paths",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #13 and 'Discard' under Below the cut; status.rs stage, unstage, discard; the new text goes through Error in error.rs. Use the runner of M2.S1. See 'M2 - design' in architecture-plan.md",
+      "status": "todo",
+      "model": "session"
+    },
+    {
+      "id": "M2.S7",
+      "milestone": "M2",
+      "title": "Read the working status with fewer processes",
+      "after": [
+        "M2.S1",
+        "M2.S6"
+      ],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "status() starts 4 git processes (counted by a unix wrapper) and equals the old result for renames, copies, binaries, type changes, conflicts, untracked files and an unborn branch; untracked files are matched through a set; head_commit() is None on an unborn branch and an error when HEAD resolves but its commit cannot be read",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #14 and 'head_commit' under Below the cut; status.rs side, run_diff, status, head_commit; diff.rs parsers. Merge the duplicated 'HEAD exists' checks into one helper. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S8",
+      "milestone": "M2",
+      "title": "Read a commit's files and diffs in one process",
+      "after": [
+        "M2.S7"
+      ],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "commit changes and the diff of one file start 1 git process each (counted by a unix wrapper) and equal fixed expected results for a root commit, a merge commit against its first parent, a rename, a copy, a binary file and a type change",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md #14; diff.rs changes, file_diff_with; reuse the combined parser of M2.S7. Write the comparison tests first and see them pass on the old code, apart from the count. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S9",
+      "milestone": "M2",
+      "title": "Create and rename tags correctly",
+      "after": [],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "With tag.gpgSign=true a lightweight tag is created and stays lightweight, also after rename; renaming an annotated tag keeps lines that start with # and the exact message; renaming a signed tag leaves no signature text in the message",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md 'Tags' under Below the cut; ops.rs create_tag, rename_tag; tests/ref_ops.rs. Signing tests use a throwaway SSH key and an isolated GNUPGHOME, never the developer's keys. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
+    },
+    {
+      "id": "M2.S10",
+      "milestone": "M2",
+      "title": "List submodules and read credentials safely",
+      "after": [
+        "M2.S1"
+      ],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "acceptance": "submodules() lists the valid submodules when another gitlink has no .gitmodules entry, and is empty when there is no .gitmodules; other failures stay errors; credential::fill never runs SSH_ASKPASS or core.askPass (checked with a script that leaves a marker file) and still returns what a helper stored",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "audit/git-core.md 'Submodules' and 'credential::fill' under Below the cut; submodule.rs, credential.rs. Test credentials come from a fake helper in a temporary config, never the real one; set variables on the child only, never std::env::set_var. See 'M2 - design' in architecture-plan.md",
+      "status": "todo"
     }
   ],
   "found": [
