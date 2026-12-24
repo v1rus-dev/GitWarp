@@ -52,8 +52,9 @@
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
       "notes": "Findings S2-S5 S7-S10 S12. S3 and S9 need design care: model session. S4 builds on M2.S2: cancel returns although an ssh child still holds the pipe. S7 here is only the retry; the stall limit is done in M2.S4. M2.S11 makes a cancel stop git's children too, so the deadline of S4 leaves no hung fetch or ssh behind",
-      "status": "active",
-      "start": "650226ee0d4718877bb3dd520202c10c7431c8e3"
+      "status": "done",
+      "start": "650226ee0d4718877bb3dd520202c10c7431c8e3",
+      "end": "e82a3f2a50834b3ee5f13d6323ce6ae57d24f71c"
     },
     {
       "id": "M4",
