@@ -1,3 +1,5 @@
+use git_core::ConflictGuard;
+
 use super::*;
 
 /// A conflict model over plain strings: `ours` / `theirs` / `base` lines
