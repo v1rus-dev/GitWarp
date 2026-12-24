@@ -11544,6 +11544,237 @@ mod tests {
         assert_eq!(scroll.offset().x, -scroll.max_offset().x);
     }
 
+    fn heatmap_builds(cx: &gpui::VisualTestContext, view: &Entity<RepositoryView>) -> usize {
+        view.read_with(cx, |view, cx| view.activity.read(cx).grid_builds(cx))
+    }
+
+    /// Redraws until the heatmap is reused, so its cache is warm.
+    fn warm_heatmap(cx: &mut gpui::VisualTestContext, view: &Entity<RepositoryView>) {
+        for _ in 0..3 {
+            redraw(cx, view);
+        }
+        let builds = heatmap_builds(cx, view);
+        redraw(cx, view);
+        assert_eq!(heatmap_builds(cx, view), builds, "the cache is not warm");
+    }
+
+    /// The numbers are those of the grid before it was cached.
+    #[gpui::test]
+    fn the_cached_activity_grid_keeps_its_place(cx: &mut gpui::TestAppContext) {
+        let (repo, _day) = day_filter_repo("grid-place");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+
+        for (width, left) in [(1400., -14.), (560., -378.)] {
+            cx.simulate_resize(gpui::size(px(width), px(900.)));
+            cx.run_until_parked();
+            warm_heatmap(&mut cx, &view);
+            assert_eq!(
+                cx.debug_bounds("activity-heatmap-grid"),
+                Some(gpui::Bounds::new(
+                    gpui::point(px(left), px(122.)),
+                    gpui::size(px(634.), px(82.)),
+                )),
+                "at {width} px"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn hovering_and_scrolling_history_does_not_build_the_heatmap(cx: &mut gpui::TestAppContext) {
+        let repo = repo_with_feature_branch("grid-idle");
+        for index in 0..80 {
+            run_git(
+                repo.path(),
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("commit {index}"),
+                ],
+            );
+        }
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        warm_heatmap(&mut cx, &view);
+        let builds = heatmap_builds(&cx, &view);
+
+        for selector in ["history-row-2", "history-row-5", "history-row-3"] {
+            let row = cx.debug_bounds(selector).expect("the row was not drawn");
+            cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+            cx.run_until_parked();
+        }
+        let row = cx.debug_bounds("history-row-5").expect("row 5 is shown");
+        wheel(&mut cx, row.center(), 40.);
+        assert_eq!(heatmap_builds(&cx, &view), builds);
+    }
+
+    #[gpui::test]
+    fn the_strip_is_notified_only_when_the_day_filter_or_its_count_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (repo, day) = day_filter_repo("grid-notify");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let (strip, history) =
+            view.read_with(&cx, |view, _| (view.activity.clone(), view.history.clone()));
+        let notified = Rc::new(std::cell::Cell::new(0));
+        cx.update(|_, cx| {
+            let notified = notified.clone();
+            cx.observe(&strip, move |_, _| notified.set(notified.get() + 1))
+                .detach();
+        });
+
+        for _ in 0..3 {
+            history.update(&mut cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(notified.get(), 0, "an unrelated History change");
+
+        strip.update(&mut cx, |strip, cx| strip.pick_day(day, cx));
+        cx.run_until_parked();
+        let picked = notified.get();
+        assert!(picked > 0, "picking a day");
+
+        history.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(notified.get(), picked, "the filter did not change");
+
+        strip.update(&mut cx, |strip, cx| strip.pick_day(day, cx));
+        cx.run_until_parked();
+        assert!(notified.get() > picked, "clearing the day");
+    }
+
+    /// Hover and the keyboard cursor live in the grid's own keyed state, so
+    /// only the grid (and what holds it) is drawn again.
+    #[gpui::test]
+    fn hover_and_the_keyboard_cursor_redraw_only_the_grid(cx: &mut gpui::TestAppContext) {
+        let (repo, _day) = day_filter_repo("grid-hover");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let grid = cx
+            .debug_bounds("activity-heatmap-grid")
+            .expect("the grid was not drawn");
+        // The Monday of a week near the right end, one row of 12 px per day.
+        let cell =
+            |week: f32| gpui::point(grid.left() + px(week * 12. + 5.), grid.top() + px(5. + 12.));
+        let outside = gpui::point(px(700.), px(600.));
+        cx.simulate_mouse_move(outside, None, gpui::Modifiers::default());
+
+        // The selected cell has no hover style, so GPUI itself redraws nothing
+        // when the pointer arrives on it.
+        let history = view.read_with(&cx, |view, _| view.history.clone());
+        let today = view.read_with(&cx, |view, cx| view.activity.read(cx).today());
+        // The first column starts on the Monday 52 weeks before today's week;
+        // day 0 was a Thursday.
+        let start = today - (today + 3).rem_euclid(7) - 52 * 7;
+        let selected = start + 35 * 7 + 1;
+        history.update(&mut cx, |history, cx| {
+            let filter = crate::history_view::DayFilter {
+                day: selected,
+                me: None,
+            };
+            history.set_day_filter(Some(filter), cx)
+        });
+        cx.run_until_parked();
+        warm_sidebar_tree(&mut cx, &view);
+        warm_heatmap(&mut cx, &view);
+        let tree = tree_builds(&cx, &view);
+        let builds = heatmap_builds(&cx, &view);
+        cx.simulate_mouse_move(cell(35.), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            heatmap_builds(&cx, &view) > builds,
+            "hovering the selected day"
+        );
+        assert!(cx.debug_bounds("activity-heatmap-tip").is_some());
+        assert_eq!(tree_builds(&cx, &view), tree, "hovering the selected day");
+
+        cx.simulate_mouse_move(outside, None, gpui::Modifiers::default());
+        history.update(&mut cx, |history, cx| history.set_day_filter(None, cx));
+        cx.run_until_parked();
+        warm_sidebar_tree(&mut cx, &view);
+        warm_heatmap(&mut cx, &view);
+
+        let tree = tree_builds(&cx, &view);
+        let mut tips = Vec::new();
+        for week in [40., 45.] {
+            let builds = heatmap_builds(&cx, &view);
+            cx.simulate_mouse_move(cell(week), None, gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(heatmap_builds(&cx, &view) > builds, "week {week}");
+            tips.push(
+                cx.debug_bounds("activity-heatmap-tip")
+                    .expect("no tooltip on hover"),
+            );
+        }
+        assert_ne!(tips[0], tips[1], "the tooltip did not follow the pointer");
+        assert_eq!(tree_builds(&cx, &view), tree, "hovering the grid");
+
+        // A click focuses the grid; a day without commits picks nothing.
+        // Far enough from both ends that the ring's tooltip stays centred.
+        cx.simulate_click(cell(30.), gpui::Modifiers::default());
+        cx.simulate_mouse_move(outside, None, gpui::Modifiers::default());
+        // The first key switches the focus modality, which redraws everything.
+        cx.simulate_keystrokes("left");
+        warm_sidebar_tree(&mut cx, &view);
+        warm_heatmap(&mut cx, &view);
+
+        let tree = tree_builds(&cx, &view);
+        let builds = heatmap_builds(&cx, &view);
+        let before = cx
+            .debug_bounds("activity-heatmap-tip")
+            .expect("no keyboard ring");
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(heatmap_builds(&cx, &view) > builds, "the cursor moved");
+        let after = cx
+            .debug_bounds("activity-heatmap-tip")
+            .expect("no keyboard ring");
+        assert_eq!(after.center().x, before.center().x - px(12.));
+        assert_eq!(tree_builds(&cx, &view), tree, "moving the cursor");
+    }
+
+    #[gpui::test]
+    fn new_heatmap_inputs_are_drawn_in_the_first_frame(cx: &mut gpui::TestAppContext) {
+        let (repo, day) = day_filter_repo("grid-first-frame");
+        commit_at(repo.path(), "old", "c0", "2025-05-05T12:00:00Z", "a@x.io");
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        let strip = view.read_with(&cx, |view, _| view.activity.clone());
+
+        warm_heatmap(&mut cx, &view);
+        let builds = heatmap_builds(&cx, &view);
+        commit_at(repo.path(), "d", "c4", "2026-03-12T13:00:00Z", "a@x.io");
+        strip.update(&mut cx, |strip, cx| strip.reload(cx));
+        cx.run_until_parked();
+        assert!(heatmap_builds(&cx, &view) > builds, "a new count");
+
+        type Change = Box<dyn Fn(&mut ActivityStrip, &mut Context<ActivityStrip>)>;
+        let changes: [(&str, Change); 3] = [
+            ("author", Box::new(|strip, cx| strip.show_everyone(cx))),
+            ("year", Box::new(|strip, cx| strip.select_year(2025, cx))),
+            (
+                "day filter",
+                Box::new(move |strip, cx| strip.pick_day(day, cx)),
+            ),
+        ];
+        for (what, change) in changes {
+            // Back to a range that holds the day to pick.
+            if what == "day filter" {
+                strip.update(&mut cx, |strip, cx| strip.select_year(2026, cx));
+                cx.run_until_parked();
+            }
+            warm_heatmap(&mut cx, &view);
+            let builds = heatmap_builds(&cx, &view);
+            // One update only: one frame, and nothing tells the grid itself.
+            strip.update(&mut cx, |strip, cx| change(strip, cx));
+            assert_eq!(heatmap_builds(&cx, &view), builds + 1, "{what}");
+            cx.run_until_parked();
+        }
+    }
+
     /// Enter on a keyboard-selected day filters History; Esc then clears the
     /// filter and the heatmap keeps the focus (a second Enter picks again).
     #[gpui::test]

@@ -5,6 +5,7 @@
 
 mod about_dialog;
 mod accounts;
+mod activity_grid;
 mod activity_strip;
 mod add_repo_dialog;
 mod app_icon;

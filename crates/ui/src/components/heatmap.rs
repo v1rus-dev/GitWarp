@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, ease_in_out, px, Animation, AnimationExt, AnyElement, App, ElementId, FocusHandle,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, ease_in_out, px, size, Animation, AnimationExt, AnyElement, App, ElementId, FocusHandle,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, SharedString,
+    Size, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::actions::{
@@ -112,6 +112,16 @@ impl Heatmap {
             on_clear: None,
             tooltip: None,
         }
+    }
+
+    /// The room a heatmap of `weeks` columns takes, labels included. A view
+    /// embedded cached is not measured from its content, so it needs this.
+    pub fn size(weeks: usize, compact: bool) -> Size<Pixels> {
+        let pitch = if compact { CELL_COMPACT } else { CELL } + GAP;
+        size(
+            px(WEEKDAY_W + weeks.max(1) as f32 * pitch - GAP),
+            px(MONTH_H + 7. * pitch - GAP) + SP_2,
+        )
     }
 
     /// 8px cells instead of 10px.
@@ -391,7 +401,7 @@ impl RenderOnce for Heatmap {
             let state = state.clone();
             let selected = self.selected;
             Rc::new(
-                move |delta: Option<i32>, to: Option<i32>, window: &mut Window, cx: &mut App| {
+                move |delta: Option<i32>, to: Option<i32>, _: &mut Window, cx: &mut App| {
                     let current = state
                         .read(cx)
                         .cursor
@@ -402,8 +412,11 @@ impl RenderOnce for Heatmap {
                         (None, Some(day)) => span.clamp(day),
                         (None, None) => current,
                     };
-                    state.update(cx, |state, _| state.cursor = Some(next));
-                    window.refresh();
+                    // The keyed state notifies the view drawing the grid.
+                    state.update(cx, |state, cx| {
+                        state.cursor = Some(next);
+                        cx.notify();
+                    });
                 },
             )
         };
@@ -502,21 +515,27 @@ impl RenderOnce for Heatmap {
                         })
                         .on_hover({
                             let state = state.clone();
-                            move |hovered, window, cx| {
-                                state.update(cx, |state, _| {
-                                    if *hovered {
-                                        state.hover = Some(day);
-                                    } else if state.hover == Some(day) {
-                                        state.hover = None;
+                            move |hovered, _, cx| {
+                                state.update(cx, |state, cx| {
+                                    let hover = if *hovered {
+                                        Some(day)
+                                    } else {
+                                        state.hover.filter(|&other| other != day)
+                                    };
+                                    if state.hover != hover {
+                                        state.hover = hover;
+                                        cx.notify();
                                     }
                                 });
-                                window.refresh();
                             }
                         })
                         .when_some(on_select, move |this, listener| {
                             this.cursor_pointer().on_click(move |_, window, cx| {
                                 focus.focus(window, cx);
-                                state.update(cx, |state, _| state.cursor = Some(day));
+                                state.update(cx, |state, cx| {
+                                    state.cursor = Some(day);
+                                    cx.notify();
+                                });
                                 listener(day, window, cx);
                             })
                         })

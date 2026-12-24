@@ -779,7 +779,8 @@
       "acceptance": "Hovering and scrolling History builds the heatmap zero times (cfg(test) counter); the strip is notified by History only when the day filter or its count changes; hovering a cell and moving the keyboard cursor redraw the grid without window.refresh() and still show tooltip and ring; a new count, author, year or filter is on screen in the same frame; the existing tests of the activity strip, the grid at the newest week, Escape after a keyboard pick and crates/ui/tests/heatmap.rs pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && cargo test -p ui && cargo build -p ui --examples",
       "notes": "audit/ui-performance.md #8; activity_strip.rs new, render_body; crates/ui/src/components/heatmap.rs. Reuse the pattern of M4.S8. Compare the grid's bounds before and after. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S10",

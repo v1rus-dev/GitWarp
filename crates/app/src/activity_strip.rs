@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, App, Context, Entity, FontWeight, ScrollHandle, SharedString, Subscription,
-    Task, WeakEntity, Window,
+    div, point, px, App, Context, Entity, FontWeight, ScrollHandle, SharedString, StyleRefinement,
+    Subscription, Task, WeakEntity, Window,
 };
 
 use git_core::{Activity, Error, Git, Repo};
@@ -29,6 +29,7 @@ use ui::{
     SegmentItem, Segmented, Select, SelectableText, Skeleton,
 };
 
+use crate::activity_grid::{ActivityGrid, GridInputs};
 use crate::format::format_count;
 use crate::history_view::{DayFilter, HistoryView};
 use crate::workspace::Workspace;
@@ -98,6 +99,13 @@ pub struct ActivityStrip {
     /// Redraws the selection and the bar when the history's filter changes
     /// (also from its own Esc).
     _history_observer: Subscription,
+    /// The history's day filter and its count as last observed: the strip
+    /// draws nothing else from the history.
+    filter_seen: (Option<DayFilter>, Option<usize>),
+    grid: Entity<ActivityGrid>,
+    /// What the grid draws before the first count; kept so that it compares
+    /// equal from frame to frame.
+    no_counts: Counts,
     collapsed: bool,
     /// Off while the Activity statistics setting is off: nothing is counted.
     enabled: bool,
@@ -139,13 +147,25 @@ impl ActivityStrip {
         let collapsed = cx
             .try_global::<crate::AppSettings>()
             .is_some_and(|state| state.settings.activity_collapsed);
-        let observer = cx.observe(&history, |_, _, cx| cx.notify());
+        let observer = cx.observe(&history, |this, history, cx| {
+            let history = history.read(cx);
+            let seen = (history.day_filter().cloned(), history.day_filter_count());
+            if this.filter_seen != seen {
+                this.filter_seen = seen;
+                cx.notify();
+            }
+        });
+        let handle = cx.weak_entity();
+        let grid = cx.new(|_| ActivityGrid::new(handle));
         let mut strip = Self {
             path,
             git,
             workspace,
             history,
             _history_observer: observer,
+            filter_seen: (None, None),
+            grid,
+            no_counts: Rc::default(),
             collapsed,
             enabled: enabled(cx),
             who: Who::Me,
@@ -206,6 +226,23 @@ impl ActivityStrip {
     #[cfg(test)]
     pub(crate) fn is_ready(&self) -> bool {
         matches!(self.status, Status::Ready)
+    }
+
+    /// Times the heatmap was really built.
+    #[cfg(test)]
+    pub(crate) fn grid_builds(&self, cx: &App) -> usize {
+        self.grid.read(cx).builds
+    }
+
+    /// The author switch's "Everyone" and the range select, for tests.
+    #[cfg(test)]
+    pub(crate) fn show_everyone(&mut self, cx: &mut Context<Self>) {
+        self.set_who(Who::Everyone, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_year(&mut self, year: i32, cx: &mut Context<Self>) {
+        self.set_year(Some(year), cx);
     }
 
     #[cfg(test)]
@@ -405,7 +442,7 @@ impl ActivityStrip {
         cx.notify();
     }
 
-    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_filter(&mut self, cx: &mut Context<Self>) {
         self.history
             .update(cx, |history, cx| history.set_day_filter(None, cx));
     }
@@ -696,31 +733,32 @@ impl ActivityStrip {
         };
         let (counts, thresholds, end_day) = match &self.shown {
             Some(shown) => (shown.counts.clone(), shown.thresholds, shown.end_day),
-            None => (Rc::default(), [0; 4], self.today),
+            None => (self.no_counts.clone(), [0; 4], self.today),
         };
-        let selected = filter.as_ref().map(|filter| filter.day);
-        let view = cx.entity();
-        let select_view = view.clone();
-        let mut heatmap = Heatmap::new("activity-heatmap", end_day, WEEKS, {
-            let counts = counts.clone();
-            move |day| {
-                let count = counts.get(&day).copied().unwrap_or(0);
-                (count, git_core::level(count, &thresholds))
-            }
-        })
-        .selected(selected)
-        .loading(loading)
-        .pending_from(pending_from)
-        .on_select(move |day, _, cx| {
-            select_view.update(cx, |this, cx| this.pick_day(day, cx));
-        });
-        if filter.is_some() {
-            // Esc in the grid drops the filter; without one the grid lets it
-            // travel on.
-            heatmap = heatmap.on_clear(move |_, cx| {
-                view.update(cx, |this, cx| this.clear_filter(cx));
-            });
-        }
+        let inputs = GridInputs {
+            end_day,
+            counts,
+            thresholds,
+            loading,
+            pending_from,
+            selected: filter.as_ref().map(|filter| filter.day),
+        };
+        let changed = self.grid.update(cx, |grid, _| grid.show(inputs));
+        let grid = self.grid.clone();
+        // New inputs take a real layout of the grid in this frame; otherwise
+        // the last frame's output is reused.
+        let heatmap = if changed {
+            grid.into_any_element()
+        } else {
+            let size = Heatmap::size(WEEKS, false);
+            grid.cached(
+                StyleRefinement::default()
+                    .w(size.width)
+                    .h(size.height)
+                    .flex_none(),
+            )
+            .into_any_element()
+        };
 
         // Design `.act-side { flex: 1 1 0; min-width: 0 }`: the grid keeps the
         // width it needs and the side column takes what is left.

@@ -309,3 +309,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Tests: nine in `repo_view.rs`, one in `lists.rs`. Checked by the implementer: always cached fails eight tests (first frame, wheel, range, reveal, menu, badge, and the existing F2 and Enter ones); never cached fails all nine; without the notify the `lists.rs` test fails for either button. A reveal with unchanged rows has no test: it cannot happen today.
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1118, 1 ignored).
 - Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
+
+### M4.S9 — Draw the activity grid in a cached view
+- New `activity_grid.rs`: `ActivityGrid` holds the heatmap inputs; the strip embeds it cached, and uncached in a frame with new inputs. The strip is notified by History only when the day filter or its count changes. `ui/.../heatmap.rs`: `Heatmap::size`; hover, cursor move and click notify the keyed state instead of `window.refresh()`.
+- Tests: five in `repo_view.rs`. The implementer checked by mutation that each fails without its part (cache off, always cached, observer always notifying, no hover or cursor notify, wrong size). The notify in `on_click` has no test of its own. Grid bounds were measured on the old code and are asserted.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1123, 1 ignored).
+- The implementer ran `cargo fmt --all`, which rewrote `repo_view.rs` from the shell; the diff was read in full.
+- Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
