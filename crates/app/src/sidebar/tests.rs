@@ -3,13 +3,14 @@ use std::path::PathBuf;
 
 use forge::ServiceKind;
 use git_core::{Head, Oid, Operation, SubmoduleState};
-use ui::{TreeNodeData, TreeNodeTrailing};
+use ui::{IconName, TreeNodeData, TreeNodeTrailing};
 
 use super::menu::sidebar_menu;
 use super::tree::{sidebar_nodes, SORTED_REMOTE_BRANCHES};
 use super::*;
 use crate::remote_accounts::{self, RemoteDisplay};
 use crate::web_links;
+use crate::worktrees_model::WorktreeEntry;
 
 fn reference(kind: RefKind, name: &str) -> Ref {
     Ref {
