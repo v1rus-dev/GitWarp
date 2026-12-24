@@ -697,11 +697,13 @@ impl Repo {
     }
 
     /// Applies `oid` on top of HEAD; a conflict is aborted and returned.
+    /// Refused, changing nothing, while another operation is unfinished.
     pub fn cherry_pick(&self, oid: Oid) -> Result<()> {
         ops::cherry_pick(self, oid)
     }
 
     /// Reverts `oid` with a new commit; a conflict is aborted and returned.
+    /// Refused, changing nothing, while another operation is unfinished.
     pub fn revert(&self, oid: Oid) -> Result<()> {
         ops::revert(self, oid)
     }
@@ -711,8 +713,8 @@ impl Repo {
         ops::reset(self, oid, mode)
     }
 
-    /// Stashes all local changes including untracked files; `false` when the
-    /// work tree was already clean.
+    /// Stashes all local changes including untracked files; `false` when no
+    /// stash was created: a clean work tree, or only submodule changes.
     pub fn stash_save(&self, message: Option<&str>) -> Result<bool> {
         ops::stash_save(self, message)
     }

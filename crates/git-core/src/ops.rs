@@ -695,42 +695,96 @@ pub(crate) fn merge_info(
 /// yet, and leaving `CHERRY_PICK_HEAD` behind would make every later operation
 /// fail until the user cleaned it up in a terminal.
 pub(crate) fn cherry_pick(repo: &Repo, oid: Oid) -> Result<()> {
-    let oid = oid.to_string();
-    let out = repo
-        .command()
-        .args(["cherry-pick", &oid])
-        .output()
-        .map_err(Error::Spawn)?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let error = failure("cherry-pick", out);
-    abort(repo, "cherry-pick");
-    Err(error)
+    pick(repo, "cherry-pick", "CHERRY_PICK_HEAD", &[], oid)
 }
 
 /// Reverts one commit with a new commit, aborting a conflicted revert.
 pub(crate) fn revert(repo: &Repo, oid: Oid) -> Result<()> {
+    pick(repo, "revert", "REVERT_HEAD", &["--no-edit"], oid)
+}
+
+/// Runs `git <command> <oid>` and, when it stops, aborts it. `marker` is the
+/// ref git sets to `oid` while the command is stopped.
+///
+/// `--abort` undoes whatever operation is in progress, not only this one, so
+/// it must never run over an operation the user had already begun: that would
+/// discard their resolved conflicts, or commits of a longer sequence.
+fn pick(
+    repo: &Repo,
+    command: &'static str,
+    marker: &str,
+    options: &[&str],
+    oid: Oid,
+) -> Result<()> {
+    ensure_can_pick(repo, command)?;
     let oid = oid.to_string();
     let out = repo
         .command()
-        .args(["revert", "--no-edit", &oid])
+        .arg(command)
+        .args(options)
+        .arg(&oid)
         .output()
         .map_err(Error::Spawn)?;
     if out.status.success() {
         return Ok(());
     }
-    let error = failure("revert", out);
-    abort(repo, "revert");
+    let error = failure(command, out);
+    // Without the marker git refused before starting: nothing to undo.
+    if matches!(read_ref(repo, marker), Ok(Some(stopped)) if stopped == oid) {
+        let _ = repo.command().args([command, "--abort"]).output();
+    }
     Err(error)
 }
 
-fn abort(repo: &Repo, operation: &str) {
-    let _ = repo
+/// An error when an operation is in progress or paths are unmerged.
+fn ensure_can_pick(repo: &Repo, command: &'static str) -> Result<()> {
+    let refuse = |reason: &str| {
+        Err(Error::Git {
+            command,
+            code: None,
+            stderr: reason.to_owned(),
+        })
+    };
+    // The refs are asked for as well: `operation` looks for files, and a
+    // reftable repository keeps these two elsewhere.
+    if operation(repo)? != Operation::None
+        || read_ref(repo, "CHERRY_PICK_HEAD")?.is_some()
+        || read_ref(repo, "REVERT_HEAD")?.is_some()
+    {
+        return refuse("another operation is in progress; finish or abort it first");
+    }
+    // Left between two commits of a sequence, e.g. after a conflict in the
+    // middle of `cherry-pick A B C` was finished with a plain `git commit`.
+    if repo.git_dir().join("sequencer").exists() {
+        return refuse(
+            "a cherry-pick or revert of several commits is not finished; \
+             continue or abort it in a terminal first",
+        );
+    }
+    let out = repo
         .command()
-        .args([operation, "--abort"])
+        .args(["ls-files", "--unmerged", "-z"])
         .output()
-        .map(drop);
+        .map_err(Error::Spawn)?;
+    if !check_output(out, "ls-files --unmerged")?.stdout.is_empty() {
+        return refuse("there are unresolved conflicts; resolve them first");
+    }
+    Ok(())
+}
+
+/// The object id `name` holds, or `None` when there is no such ref.
+fn read_ref(repo: &Repo, name: &str) -> Result<Option<String>> {
+    let out = repo
+        .command()
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .output()
+        .map_err(Error::Spawn)?;
+    // `--quiet` makes a missing ref a silent exit 1.
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let out = check_output(out, "rev-parse")?;
+    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
 }
 
 pub(crate) fn reset(repo: &Repo, oid: Oid, mode: ResetMode) -> Result<()> {
@@ -738,19 +792,25 @@ pub(crate) fn reset(repo: &Repo, oid: Oid, mode: ResetMode) -> Result<()> {
     run(repo, &["reset", mode.flag(), &oid], "reset")
 }
 
-/// Stashes every change, including untracked files. Returns `false` when there
-/// was nothing to stash, so the caller can say so instead of toasting success.
+/// Stashes every change, including untracked files. Returns `false` when no
+/// stash was created, so the caller can say so instead of toasting success,
+/// and never pops a stash that is not its own.
 pub(crate) fn stash_save(repo: &Repo, message: Option<&str>) -> Result<bool> {
-    let status = crate::status::status(repo)?;
-    if status.staged.is_empty() && status.unstaged.is_empty() && status.conflicted.is_empty() {
-        return Ok(false);
-    }
     let mut args = vec!["stash", "push", "--include-untracked"];
     if let Some(message) = message {
         args.extend(["-m", message]);
     }
-    run(repo, &args, "stash push")?;
-    Ok(true)
+    // Git exits with 0 when it had nothing to stash, and `status` also lists
+    // changes a stash cannot hold (a dirty submodule): only the ref tells.
+    let before = read_ref(repo, "refs/stash")?;
+    if let Err(error) = run(repo, &args, "stash push") {
+        // Without a first commit git refuses even when there is nothing to stash.
+        let status = crate::status::status(repo)?;
+        let clean =
+            status.staged.is_empty() && status.unstaged.is_empty() && status.conflicted.is_empty();
+        return if clean { Ok(false) } else { Err(error) };
+    }
+    Ok(read_ref(repo, "refs/stash")? != before)
 }
 
 pub(crate) fn stash_apply(repo: &Repo, index: usize) -> Result<()> {

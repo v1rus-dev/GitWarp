@@ -120,8 +120,9 @@
       "acceptance": "A refused cherry-pick or revert returns an error and leaves files, HEAD and CHERRY_PICK_HEAD unchanged, also when only .git/sequencer is left; stash_save returns false and the stash list is unchanged when only a submodule is dirty",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #2 #3; ops.rs, ref_dialog.rs, repo_view.rs stash_then_checkout; read audit/red-team-m1.md gaps 1",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M1.S4",

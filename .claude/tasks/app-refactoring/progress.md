@@ -15,3 +15,10 @@
 - Tests: 8 in `tests/branch_calls.rs`, 5 in `tests/merge_ops.rs`. With the old sources restored all 13 failed.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (338 passed), `cargo test -p app` (993 passed, 1 ignored), git 2.56.1.
 - Not verified: a real git older than 2.39 (only a wrapper reporting 2.38, unix); the app was not run (no visible change).
+
+### M1.S3 — Protect an operation in progress and unrelated stashes
+- `ops.rs`: `cherry_pick` and `revert` share `pick`. It refuses before starting git when an operation is in progress, `<git_dir>/sequencer` exists or paths are unmerged, and runs `--abort` only when `CHERRY_PICK_HEAD`/`REVERT_HEAD` names the commit this call asked for.
+- `ops.rs`: `stash_save` returns true only when `refs/stash` changed. The app's `stash_then_checkout` and the dialogs needed no change: they already act on the `false` and show the error.
+- Tests: 5 in `tests/ref_ops.rs`. With the old `ops.rs` restored, the three regression tests failed (operation in progress, only `sequencer` left, dirty submodule); the other two (own conflict is aborted, clean repository without commits) guard existing behaviour.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (343 passed), `cargo test -p app` (993 passed, 1 ignored).
+- Not verified: a reftable repository; the app was not run (only the error text in an existing dialog is new).

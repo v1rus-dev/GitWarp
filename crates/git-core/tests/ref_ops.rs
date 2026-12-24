@@ -351,6 +351,131 @@ fn revert_adds_an_undo_commit() {
     assert!(!dir.join("b.txt").exists());
 }
 
+/// Runs git expecting it to stop with an error.
+fn git_stops(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git is installed");
+    assert!(!out.status.success(), "git {args:?} did not stop");
+}
+
+fn rev(repo: &Repo, dir: &Path, name: &str) -> git_core::Oid {
+    git(dir, &["checkout", "-q", "--detach", name]);
+    let oid = repo.head_commit().unwrap().unwrap().id;
+    git(dir, &["checkout", "-q", "main"]);
+    oid
+}
+
+/// `main` and `side` both changed `a.txt`; `extra` changed it too, on top of
+/// the first commit, and `side~1` adds `clean.txt` without a conflict.
+fn repo_with_conflicting_commits() -> (tempfile::TempDir, Repo) {
+    let (tmp, repo) = repo_with_history();
+    let dir = tmp.path();
+    git(dir, &["branch", "extra"]);
+    git(dir, &["checkout", "-q", "-b", "side"]);
+    commit_file(dir, "clean.txt", "clean\n", "Clean");
+    commit_file(dir, "a.txt", "side\n", "Side");
+    git(dir, &["checkout", "-q", "extra"]);
+    commit_file(dir, "a.txt", "extra\n", "Extra");
+    git(dir, &["checkout", "-q", "main"]);
+    commit_file(dir, "a.txt", "main\n", "Main");
+    (tmp, repo)
+}
+
+fn assert_picks_are_refused(repo: &Repo, oid: git_core::Oid) {
+    let result = repo.cherry_pick(oid);
+    assert!(result.is_err(), "cherry-pick: {result:?}");
+    let result = repo.revert(oid);
+    assert!(result.is_err(), "revert: {result:?}");
+}
+
+#[test]
+fn a_refused_pick_keeps_the_operation_in_progress() {
+    for (command, marker) in [
+        ("cherry-pick", "CHERRY_PICK_HEAD"),
+        ("revert", "REVERT_HEAD"),
+    ] {
+        let (tmp, repo) = repo_with_conflicting_commits();
+        let dir = tmp.path();
+        let extra = rev(&repo, dir, "extra");
+        // Both stop on `a.txt`, which `main` changed after these commits.
+        let stopped = if command == "revert" {
+            "main~1"
+        } else {
+            "side"
+        };
+        git_stops(dir, &[command, stopped]);
+        let head = head_target(&repo);
+        let marker = dir.join(".git").join(marker);
+        let started = fs::read(&marker).unwrap();
+
+        // First with the conflict open, then with it resolved but not committed.
+        fs::write(dir.join("a.txt"), "half resolved\n").unwrap();
+        assert_picks_are_refused(&repo, extra);
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"half resolved\n");
+        fs::write(dir.join("a.txt"), "resolved\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+        assert_picks_are_refused(&repo, extra);
+
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"resolved\n");
+        assert_eq!(fs::read(&marker).unwrap(), started, "{command}");
+        assert_eq!(head_target(&repo), head);
+        assert_eq!(repo.working_status().unwrap().staged_count(), 1);
+    }
+}
+
+#[test]
+fn a_pick_is_refused_when_only_the_sequencer_is_left() {
+    let (tmp, repo) = repo_with_conflicting_commits();
+    let dir = tmp.path();
+    let extra = rev(&repo, dir, "extra");
+    // Stops on the second of three commits; a plain commit finishes that one.
+    git_stops(
+        dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "cherry-pick",
+            "side~1",
+            "side",
+            "extra",
+        ],
+    );
+    fs::write(dir.join("a.txt"), "resolved\n").unwrap();
+    git(dir, &["add", "a.txt"]);
+    git(dir, &["commit", "-q", "-m", "Resolved"]);
+    assert!(!dir.join(".git/CHERRY_PICK_HEAD").exists());
+    assert!(dir.join(".git/sequencer").exists());
+    let head = head_target(&repo);
+
+    assert_picks_are_refused(&repo, extra);
+    assert_eq!(head_target(&repo), head);
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"resolved\n");
+    assert!(dir.join("clean.txt").exists());
+    assert!(dir.join(".git/sequencer").exists());
+}
+
+#[test]
+fn a_conflicting_pick_is_aborted() {
+    let (tmp, repo) = repo_with_conflicting_commits();
+    let dir = tmp.path();
+    let extra = rev(&repo, dir, "extra");
+    let head = head_target(&repo);
+
+    assert_picks_are_refused(&repo, extra);
+    assert_eq!(repo.operation().unwrap(), git_core::Operation::None);
+    assert_eq!(head_target(&repo), head);
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"main\n");
+    assert!(repo.working_status().unwrap().conflicted.is_empty());
+}
+
 #[test]
 fn reset_modes_touch_index_and_work_tree_differently() {
     let (tmp, repo) = repo_with_history();
@@ -437,6 +562,45 @@ fn popping_a_stash_with_the_index_keeps_staged_changes_staged() {
 fn a_clean_work_tree_has_nothing_to_stash() {
     let (_tmp, repo) = repo_with_history();
     assert!(!repo.stash_save(None).unwrap());
+}
+
+#[test]
+fn a_clean_repository_without_commits_has_nothing_to_stash() {
+    let tmp = tempfile::tempdir().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    assert!(!open(tmp.path()).stash_save(None).unwrap());
+}
+
+#[test]
+fn a_dirty_submodule_alone_is_not_stashed() {
+    let (tmp, repo) = repo_with_history();
+    let dir = tmp.path();
+    let lib = tempfile::tempdir().unwrap();
+    git(lib.path(), &["init", "-q"]);
+    commit_file(lib.path(), "l.txt", "lib\n", "lib");
+    let url = lib.path().display().to_string().replace('\\', "/");
+    git(
+        dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &url,
+            "lib",
+        ],
+    );
+    git(dir, &["commit", "-q", "-m", "add submodule"]);
+    fs::write(dir.join("a.txt"), "older work\n").unwrap();
+    git(dir, &["stash", "push", "-q", "-m", "older"]);
+    let stashes = repo.stashes().unwrap();
+    fs::write(dir.join("lib/l.txt"), "changed\n").unwrap();
+    assert_eq!(repo.working_status().unwrap().unstaged_count(), 1);
+
+    assert!(!repo.stash_save(Some("WIP")).unwrap());
+    assert_eq!(repo.stashes().unwrap(), stashes);
+    assert_eq!(fs::read(dir.join("lib/l.txt")).unwrap(), b"changed\n");
 }
 
 #[test]
