@@ -1043,7 +1043,8 @@
       "acceptance": "app_settings.rs holds the settings global, its save queue and their tests; callers still use crate::AppSettings and crate::update_settings; reads whose fallback equals the default go through read_settings; the reads the design excludes are unchanged; a test shows read_settings gives the defaults without the global",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #11. Two commits: the move, then the reads. The settings tests of main.rs keep their names. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S13",

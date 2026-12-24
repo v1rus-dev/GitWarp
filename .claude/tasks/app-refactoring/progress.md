@@ -409,3 +409,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Line comparison of each old file with its new ones ignoring `pub(super)`: only imports, `mod` lines, module comments, `impl` headers, those two accessors and signatures rustfmt re-wrapped.
 - Verified: fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S12 — Settings state in its own module, with a reader
+- `3a34832`: `app_settings.rs` holds `AppSettings`, `update_settings`, `save_settings`, `finish_save`, `flush_settings` and their tests; `main.rs` imports them, so `crate::AppSettings` stays. `save_then_update` and its test stay in `main.rs`, which uses two test helpers of `app_settings::tests`.
+- `737cf04`: `read_settings` with `Settings::default()` as the fallback; the reads of the design go through it, the excluded ones are unchanged. One new test for the reader without and with the global.
+- `m5-moved.py` on the move commit (reported by the implementer): no token lost; gains are `pub(crate)`, `mod`/`use` lines, the module comment and braces.
+- Verified by the main session: diff read; fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (`app`: 1140 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.
