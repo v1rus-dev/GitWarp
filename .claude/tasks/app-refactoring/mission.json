@@ -50,7 +50,7 @@
         "AC-7"
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
-      "notes": "Findings S2-S5 S7-S10 S12. S3 and S9 need design care: model session. S4 builds on M2.S2: cancel returns although an ssh child still holds the pipe. S7 here is only the retry; the stall limit is done in M2.S4",
+      "notes": "Findings S2-S5 S7-S10 S12. S3 and S9 need design care: model session. S4 builds on M2.S2: cancel returns although an ssh child still holds the pipe. S7 here is only the retry; the stall limit is done in M2.S4. M2.S11 makes a cancel stop git's children too, so the deadline of S4 leaves no hung fetch or ssh behind",
       "status": "todo"
     },
     {
@@ -421,6 +421,24 @@
       "notes": "audit/git-core.md 'Submodules' and 'credential::fill' under Below the cut; submodule.rs, credential.rs. Test credentials come from a fake helper in a temporary config, never the real one; set variables on the child only, never std::env::set_var. See 'M2 - design' in architecture-plan.md",
       "status": "done",
       "attempts": 1
+    },
+    {
+      "id": "M2.S11",
+      "milestone": "M2",
+      "title": "Stop git's child processes on cancel",
+      "after": [
+        "M2.S2"
+      ],
+      "covers": [
+        "AC-3",
+        "AC-7"
+      ],
+      "from": "F5",
+      "acceptance": "Unix tests with a fake ssh that writes its pid, waits a few seconds and then serves a local repository: after a cancelled 'fetch --all' and a cancelled pull the call returns Cancelled promptly, the ssh process ends before its wait is over, and refs/remotes is still empty after the time in which the old code filled it. A pull cancelled while it updates the work tree (a slow smudge filter) leaves no index.lock and a clean status. When the processes cannot be listed, git itself is still killed and Cancelled is returned. A call that is not cancelled still leaves a hook's background job alone; the tests of tests/network_prompt_return.rs pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
+      "notes": "crates/git-core/src/network.rs run_streaming_inner, child.rs; new tests next to tests/network_prompt_return.rs. No new dependency and no unsafe code. Windows part by cfg, reported as Not verified. Put tests that wait in parallel, not in a row. See 'M2 - found work' in architecture-plan.md",
+      "status": "todo",
+      "model": "session"
     }
   ],
   "found": [
@@ -462,7 +480,7 @@
       "milestone": "M2",
       "now": false,
       "text": "Cancel kills only the git process itself (network.rs run_streaming_inner). Its children are not killed: the per-remote 'git fetch' of 'fetch --all' and 'pull', submodule clones, and ssh. By code reading, not reproduced: they can run on after Cancelled is returned, until they next write to the closed pipe, so refs may still move or ssh may still ask for a password after the cancel. AC-3 (cancel) and AC-4 (prompts). A fix needs the process tree to be stopped on each OS without a new dependency.",
-      "status": "open"
+      "status": "planned"
     }
   ]
 }

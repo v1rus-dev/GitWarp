@@ -51,3 +51,13 @@ Checked on 2026-12-24 in the current code, with git 2.56.1 in throwaway folders 
 - **G14 commit (S8).** `diff-tree --root --diff-merges=first-parent <commit>` handles root, normal and merge commits in one call; the option exists in 2.31.
 - **Tags (S9).** Lightweight: `--no-sign`. Annotated tags keep following the user's `tag.gpgSign`. Rename: drop the old signature from the message and use `--cleanup=verbatim`.
 - **Submodules, credentials (S10).** `submodule status` stops at the first gitlink without a mapping. Only then, ask again with the paths that are both gitlinks in the index and listed in `.gitmodules`. `credential fill`: an empty `GIT_ASKPASS` makes git skip `core.askPass` and `SSH_ASKPASS`.
+
+## M2 — found work (S11)
+Checked on 2026-12-24 with git 2.56.1 on Linux, with a fake ssh that answers after 3 s.
+- **F5 is real.** When only git is killed, by SIGKILL or SIGTERM, the per-remote `git fetch` of `fetch --all` and the `git fetch` of `pull` run on and still write `refs/remotes`; ssh stays alive in every case. With SIGTERM to the whole tree nothing was left and no ref moved. The app can cancel clone and the bulk Fetch, Pull and Push; M3 adds a deadline to the background `fetch --all`.
+- **Unix.** On cancel, list the processes once (`ps -A -o pid=,ppid=,args=`), collect the descendants of the child, then send SIGTERM through the `kill` command, git first so that it starts nothing new. SIGTERM, not SIGKILL: git removes its lock files on it. Then wait for git for a short bounded time and fall back to `child.kill()`. The listing is bounded too; when it fails, do what is done today. Keep the search for descendants a pure function over the `ps` text, with a unit test.
+- **No process group.** `process_group(0)` would be simpler, but it puts ssh in a background group: started from a terminal, an ssh that asks there would be stopped by the system and hang.
+- **Pull.** Its second half, the fast-forward, writes the index and the work tree and must not be interrupted. Stop only the `git fetch` that is a direct child of the pull, with its descendants; any other child runs to its end, as today. A deeper `fetch` can belong to the checkout of a partial clone: leave it.
+- **Submodule update** can also write work trees, and nothing cancels it today: it keeps the present behaviour.
+- **Windows.** `taskkill /T /F /PID <pid>` from the system folder, without a console window, before `child.kill()`, for fetch, clone and push only. A pull keeps the present behaviour, because its phase is not known there; add that to `followups.md`.
+- **Unchanged:** a call that ends normally stops nothing. A process that detached itself (an ssh ControlMaster, `gc --auto`, the credential cache) is no descendant any more and lives on.
