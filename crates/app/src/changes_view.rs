@@ -26,7 +26,7 @@ use git_core::{
 };
 use ui::actions::{key_binding, Cancel, SelectNext, SelectPrev};
 use ui::components::toast::{self, ToastKind};
-use ui::metrics::{FONT_MONO, FS_SM, FS_XS, MONO};
+use ui::metrics::{FONT_MONO, FS_SM, FS_XS};
 use ui::theme::{ActiveTheme, ThemeColors};
 use ui::{
     Banner, BannerKind, Button, ButtonSize, CountPill, FileRow, IconName, Scrollbar, SegmentItem,
@@ -370,10 +370,7 @@ impl ChangesView {
             let TextAreaEvent::Changed(_) = event;
             cx.notify();
         });
-        let mono_size = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| px(f32::from(state.settings.mono_font_size)))
-            .unwrap_or(MONO);
+        let mono_size = crate::read_settings(cx, |settings| px(f32::from(settings.mono_font_size)));
         let mono_cell = window
             .text_system()
             .ch_advance(
@@ -381,10 +378,7 @@ impl ChangesView {
                 mono_size,
             )
             .unwrap_or(px(7.2));
-        let layout = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.diff_layout)
-            .unwrap_or_default();
+        let layout = crate::read_settings(cx, |settings| settings.diff_layout);
         let focus_lost = cx.on_focus_lost(window, Self::restore_list_focus);
         let mut view = Self {
             path,
@@ -914,10 +908,7 @@ impl ChangesView {
             return;
         }
         let staged = selection.side.staged();
-        let settings = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.clone())
-            .unwrap_or_default();
+        let settings = crate::read_settings(cx, Clone::clone);
         let options = settings.diff_options();
         let word_highlight = settings.diff_word_highlight;
         self.diff_task = Some(cx.spawn(async move |this, cx| {
@@ -2094,10 +2085,8 @@ impl ChangesView {
                         .tooltip(tips.discard.clone())
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
-                            let confirm = cx
-                                .try_global::<crate::AppSettings>()
-                                .map(|state| state.settings.confirm_discard)
-                                .unwrap_or(true);
+                            let confirm =
+                                crate::read_settings(cx, |settings| settings.confirm_discard);
                             discard_view.update(cx, |view, cx| {
                                 if confirm {
                                     view.confirming_discard = Some(Selection { side, index });
@@ -2492,10 +2481,7 @@ impl ChangesView {
     ) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
         let pane_width = px(f32::from(row_width));
-        let show_numbers = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.diff_line_numbers)
-            .unwrap_or(true);
+        let show_numbers = crate::read_settings(cx, |settings| settings.diff_line_numbers);
         let selection = self.selection;
         let staged = selection.is_some_and(|selection| selection.side.staged());
         let can_pick = selection.is_some_and(|selection| self.can_pick(selection));
@@ -2729,10 +2715,7 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
-        let show_numbers = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.diff_line_numbers)
-            .unwrap_or(true);
+        let show_numbers = crate::read_settings(cx, |settings| settings.diff_line_numbers);
         let gutters = if show_numbers { 2. * DIFF_GUTTER } else { 0. };
         let half = px(((f32::from(row_width) - gutters) / 2.).max(0.));
         let highlight = Highlighted::default();

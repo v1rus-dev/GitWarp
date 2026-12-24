@@ -1392,16 +1392,13 @@ pub(crate) fn git_status_item(
 /// The single repositories of Recent as the dropdown lists them: path and the
 /// folder's name.
 pub(crate) fn recent_repos(cx: &App) -> Vec<(PathBuf, SharedString)> {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| {
-            state
-                .settings
-                .recent
-                .iter()
-                .map(|repo| (repo.path.clone(), crate::workspace::repo_name(&repo.path)))
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::read_settings(cx, |settings| {
+        settings
+            .recent
+            .iter()
+            .map(|repo| (repo.path.clone(), crate::workspace::repo_name(&repo.path)))
+            .collect()
+    })
 }
 
 /// The dropdown under the titlebar button: the project's repositories (check

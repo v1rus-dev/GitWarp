@@ -470,21 +470,13 @@ impl HistoryView {
         let row_font = cx.theme().ui_font_size - px(1.);
         // Only the values the rows read: cloning `Settings` per frame is
         // wasted work.
-        let (graph_colored, graph_line_width, date_format) = {
-            let fallback;
-            let settings = match cx.try_global::<crate::AppSettings>() {
-                Some(state) => &state.settings,
-                None => {
-                    fallback = crate::settings::Settings::default();
-                    &fallback
-                }
-            };
+        let (graph_colored, graph_line_width, date_format) = crate::read_settings(cx, |settings| {
             (
                 settings.graph_colored,
                 settings.graph_line_width,
                 settings.date_format,
             )
-        };
+        });
         let columns = self.columns;
         let geometry = self.geometry().clone();
         let hovered = self.hovered;

@@ -544,9 +544,7 @@ impl Render for SettingsView {
 
 /// The in-memory settings, or defaults before the app global exists (tests).
 pub(crate) fn current_settings(cx: &App) -> Settings {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| state.settings.clone())
-        .unwrap_or_default()
+    crate::read_settings(cx, Clone::clone)
 }
 
 impl SettingsView {

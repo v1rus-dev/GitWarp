@@ -874,9 +874,7 @@ pub(crate) fn git_message(error: &Error) -> String {
 }
 
 fn worktree_settings(cx: &App) -> WorktreeSettings {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| state.settings.worktrees.clone())
-        .unwrap_or_default()
+    crate::read_settings(cx, |settings| settings.worktrees.clone())
 }
 
 fn now_secs() -> u64 {

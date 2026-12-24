@@ -99,7 +99,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use app_settings::{flush_settings, update_settings, AppSettings};
+use app_settings::{flush_settings, read_settings, update_settings, AppSettings};
 use git_core::{Git, GitChoice};
 use settings::{Settings, SettingsStore, ThemePref};
 use workspace::Workspace;

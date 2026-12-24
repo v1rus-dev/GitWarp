@@ -56,8 +56,8 @@ use crate::hosting_status::{HostingView, CI_VISIBLE_DEBOUNCE, CI_VISIBLE_MARGIN}
 use crate::ref_menus::{self, RefMenuCtx, RefRowKind};
 use crate::remote_accounts::RemoteTargets;
 use crate::settings::{
-    AUTHOR_WIDTH_DEFAULT, AUTHOR_WIDTH_MIN, DATE_WIDTH_DEFAULT, DATE_WIDTH_MIN,
-    GRAPH_WIDTH_DEFAULT, HASH_WIDTH_DEFAULT, HASH_WIDTH_MIN,
+    AUTHOR_WIDTH_DEFAULT, AUTHOR_WIDTH_MIN, DATE_WIDTH_DEFAULT, DATE_WIDTH_MIN, HASH_WIDTH_DEFAULT,
+    HASH_WIDTH_MIN,
 };
 use crate::sidebar::SidebarAction;
 use crate::web_links::{self, HostLink};
@@ -497,24 +497,16 @@ impl HistoryView {
         record_recent: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (graph_width, author_width, date_width, hash_width, collapse) = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| {
+        let (graph_width, author_width, date_width, hash_width, collapse) =
+            crate::read_settings(cx, |settings| {
                 (
-                    state.settings.graph_width,
-                    state.settings.author_width,
-                    state.settings.date_width,
-                    state.settings.hash_width,
-                    state.settings.collapse_idle_lanes,
+                    settings.graph_width,
+                    settings.author_width,
+                    settings.date_width,
+                    settings.hash_width,
+                    settings.collapse_idle_lanes,
                 )
-            })
-            .unwrap_or((
-                GRAPH_WIDTH_DEFAULT,
-                AUTHOR_WIDTH_DEFAULT,
-                DATE_WIDTH_DEFAULT,
-                HASH_WIDTH_DEFAULT,
-                false,
-            ));
+            });
         let graph_width = clamp_graph_width(graph_width);
         let author_width = clamp_width(author_width, AUTHOR_WIDTH_MIN, AUTHOR_WIDTH_DEFAULT);
         let date_width = clamp_width(date_width, DATE_WIDTH_MIN, DATE_WIDTH_DEFAULT);
@@ -1475,10 +1467,7 @@ impl HistoryView {
         if self.remote_targets.is_empty() {
             return Vec::new();
         }
-        let accounts = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.accounts.clone())
-            .unwrap_or_default();
+        let accounts = crate::read_settings(cx, |settings| settings.accounts.clone());
         let preferred = web_links::upstream_remote(
             self.head(),
             self.refs().unwrap_or(&[]),

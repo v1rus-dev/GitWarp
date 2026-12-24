@@ -498,23 +498,18 @@ const NETWORK_POLL: Duration = Duration::from_millis(80);
 /// Whether the settings ask for CI status. Read fresh, so a toggle takes
 /// effect without waiting for the view to render.
 fn ci_status_enabled(cx: &App) -> bool {
-    cx.try_global::<crate::AppSettings>()
-        .is_none_or(|state| state.settings.show_ci_status)
+    crate::read_settings(cx, |settings| settings.show_ci_status)
 }
 
 /// Whether the settings ask for the background fetch. Read fresh, so a toggle
 /// in Settings applies to windows that are already open.
 fn background_fetch_enabled(cx: &App) -> bool {
-    cx.try_global::<crate::AppSettings>()
-        .is_none_or(|state| state.settings.background_fetch)
+    crate::read_settings(cx, |settings| settings.background_fetch)
 }
 
 /// Pause between background fetches, read fresh from the settings.
 fn background_fetch_interval(cx: &App) -> Duration {
-    let minutes = cx.try_global::<crate::AppSettings>().map_or(
-        crate::settings::Settings::default().fetch_interval_minutes,
-        |state| state.settings.fetch_interval_minutes,
-    );
+    let minutes = crate::read_settings(cx, |settings| settings.fetch_interval_minutes);
     Duration::from_secs(u64::from(minutes) * 60)
 }
 
@@ -902,10 +897,7 @@ impl RepositoryView {
                 }
             });
 
-        let settings = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.clone())
-            .unwrap_or_default();
+        let settings = crate::read_settings(cx, Clone::clone);
         let dock = resolve_dock(settings.dock, f32::from(window.viewport_size().width));
         let details_size = settings
             .details_size
@@ -2592,10 +2584,7 @@ impl RepositoryView {
                 let remote = remote.to_owned();
                 let branch = branch.to_owned();
                 let view = cx.entity();
-                let confirm = cx
-                    .try_global::<crate::AppSettings>()
-                    .map(|state| state.settings.confirm_delete_branch)
-                    .unwrap_or(true);
+                let confirm = crate::read_settings(cx, |settings| settings.confirm_delete_branch);
                 if !confirm {
                     self.start_network_job(
                         Job::DeleteRemoteBranch {
@@ -5019,10 +5008,7 @@ impl RepositoryView {
                 &self.workspace,
             );
         }
-        let recent = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.recent.clone())
-            .unwrap_or_default();
+        let recent = crate::read_settings(cx, |settings| settings.recent.clone());
         let mut entries = Vec::new();
         for repo in recent {
             let name = repo
@@ -6061,10 +6047,7 @@ impl Render for RepositoryView {
         // The settings page may have toggled CI status while this view stayed
         // open: stop the loop, drop the dots and the checks block, or ask for
         // the rows again, without a restart.
-        let show_ci = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.show_ci_status)
-            .unwrap_or(true);
+        let show_ci = crate::read_settings(cx, |settings| settings.show_ci_status);
         if show_ci != self.show_ci_status {
             self.show_ci_status = show_ci;
             if !show_ci {

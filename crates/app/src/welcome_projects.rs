@@ -49,10 +49,7 @@ const ROWS_SHOWN: f32 = 3.;
 
 /// Runs `f` on the projects held by the settings global (none without one).
 pub(crate) fn with_projects<R>(cx: &App, f: impl FnOnce(&[ProjectRecord]) -> R) -> R {
-    match cx.try_global::<crate::AppSettings>() {
-        Some(state) => f(&state.settings.projects),
-        None => f(&[]),
-    }
+    crate::read_settings(cx, |settings| f(&settings.projects))
 }
 
 /// The saved projects, most recently opened first. Stable: projects never

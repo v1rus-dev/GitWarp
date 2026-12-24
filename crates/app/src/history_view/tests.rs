@@ -8,6 +8,7 @@ use super::render::{
 use super::*;
 use crate::history_state::{skeleton_percent, SkeletonColumn};
 use crate::ref_menus::RefMenuEntry;
+use crate::settings::GRAPH_WIDTH_DEFAULT;
 use crate::test_support::{commit_file as commit, run_git as git_in};
 use gpui::prelude::*;
 use gpui::{px, MouseButton, TextStyle};

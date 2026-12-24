@@ -1716,9 +1716,7 @@ fn check_recent(git: Option<Arc<Git>>, path: &Path) -> (RowState, bool) {
 }
 
 fn read_recent(cx: &App) -> Vec<RecentRepo> {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| state.settings.recent.clone())
-        .unwrap_or_default()
+    crate::read_settings(cx, |settings| settings.recent.clone())
 }
 
 /// The last path component, without touching the file system.

@@ -190,10 +190,7 @@ impl WorktreesView {
 
     fn dialog_context(&self, cx: &App) -> WorktreeDialogContext {
         let model = self.model.read(cx);
-        let settings = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.worktrees.clone())
-            .unwrap_or_default();
+        let settings = crate::read_settings(cx, |settings| settings.worktrees.clone());
         WorktreeDialogContext {
             root: model.root().to_path_buf(),
             git: model.git().clone(),
@@ -265,10 +262,8 @@ impl WorktreesView {
             self.refresh(cx);
             return;
         };
-        let confirm_clean = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.worktrees.confirm_remove_clean)
-            .unwrap_or(true);
+        let confirm_clean =
+            crate::read_settings(cx, |settings| settings.worktrees.confirm_remove_clean);
         if !confirm_clean
             && !entry.is_main()
             && entry.locked().is_none()
@@ -491,10 +486,7 @@ impl WorktreesView {
                     .into_any_element()
             }
             _ => {
-                let settings = cx
-                    .try_global::<crate::AppSettings>()
-                    .map(|state| state.settings.worktrees.clone())
-                    .unwrap_or_default();
+                let settings = crate::read_settings(cx, |settings| settings.worktrees.clone());
                 div()
                     .flex()
                     .items_center()

@@ -32,6 +32,14 @@ impl AppSettings {
 
 impl Global for AppSettings {}
 
+/// Runs `f` on the loaded settings, or on the defaults without the global.
+pub(crate) fn read_settings<R>(cx: &App, f: impl FnOnce(&Settings) -> R) -> R {
+    match cx.try_global::<AppSettings>() {
+        Some(state) => f(&state.settings),
+        None => f(&Settings::default()),
+    }
+}
+
 /// Applies `f` to the loaded settings and saves them on the background
 /// executor. The in-memory copy changes at once; a save that is already in
 /// flight makes this one just mark the state dirty, so a burst of changes
@@ -179,6 +187,20 @@ pub(crate) mod tests {
     fn save_state(cx: &App) -> (bool, bool) {
         let state = cx.global::<AppSettings>();
         (state.save_in_flight, state.dirty)
+    }
+
+    #[gpui::test]
+    fn reading_gives_the_defaults_until_the_global_exists(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert_eq!(read_settings(cx, Settings::clone), Settings::default());
+
+            let settings = Settings {
+                theme: ThemePref::Dark,
+                ..Default::default()
+            };
+            cx.set_global(AppSettings::new(None, settings));
+            assert_eq!(read_settings(cx, |s| s.theme), ThemePref::Dark);
+        });
     }
 
     #[gpui::test]

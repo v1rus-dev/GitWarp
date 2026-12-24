@@ -347,9 +347,7 @@ impl Workspace {
 
     /// Clears the project that `OnLaunch::Last` would reopen.
     fn forget_last_project(cx: &mut App) {
-        let remembered = cx
-            .try_global::<crate::AppSettings>()
-            .is_some_and(|state| state.settings.last_project.is_some());
+        let remembered = crate::read_settings(cx, |settings| settings.last_project.is_some());
         if remembered {
             crate::update_settings(cx, |settings| settings.last_project = None);
         }
@@ -658,10 +656,7 @@ impl Workspace {
         }
         // The Git page may have chosen a different executable; resolve it now
         // so the open repository (or the welcome screen) uses it at once.
-        let choice = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.git_choice())
-            .unwrap_or_default();
+        let choice = crate::read_settings(cx, |settings| settings.git_choice());
         if choice != self.git_choice {
             self.git_choice = choice;
             self.retry_git(window, cx);

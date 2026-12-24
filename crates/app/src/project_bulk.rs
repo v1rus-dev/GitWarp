@@ -874,13 +874,9 @@ pub(crate) fn prepare(
     cancel: CancelToken,
     cx: &App,
 ) -> Prepared {
-    let (accounts, remembered) = match cx.try_global::<crate::AppSettings>() {
-        Some(state) => (
-            state.settings.accounts.clone(),
-            state.settings.remote_accounts.clone(),
-        ),
-        None => Default::default(),
-    };
+    let (accounts, remembered) = crate::read_settings(cx, |settings| {
+        (settings.accounts.clone(), settings.remote_accounts.clone())
+    });
     let credentials = facts.credentials(kind, &accounts, &remembered);
     let snapshot = facts.snapshot(credentials.choose.first().cloned());
     if let Some(outcome) = preflight(kind, &snapshot) {

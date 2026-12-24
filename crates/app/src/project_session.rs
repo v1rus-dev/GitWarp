@@ -114,9 +114,7 @@ fn rescan_toast_text(found: &str, truncated: bool) -> String {
 
 /// The layout setting now.
 fn current_layout(cx: &App) -> ProjectLayout {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| state.settings.project_layout)
-        .unwrap_or_default()
+    crate::read_settings(cx, |settings| settings.project_layout)
 }
 
 /// A built repository view and when it was shown last.

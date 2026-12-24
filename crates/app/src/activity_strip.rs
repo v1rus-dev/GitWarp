@@ -87,8 +87,7 @@ struct Shown {
 /// Whether the Activity statistics are switched on in Settings (on until a
 /// settings file says otherwise).
 pub(crate) fn enabled(cx: &App) -> bool {
-    cx.try_global::<crate::AppSettings>()
-        .is_none_or(|state| state.settings.show_activity)
+    crate::read_settings(cx, |settings| settings.show_activity)
 }
 
 pub struct ActivityStrip {
@@ -144,9 +143,7 @@ impl ActivityStrip {
         history: Entity<HistoryView>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let collapsed = cx
-            .try_global::<crate::AppSettings>()
-            .is_some_and(|state| state.settings.activity_collapsed);
+        let collapsed = crate::read_settings(cx, |settings| settings.activity_collapsed);
         let observer = cx.observe(&history, |this, history, cx| {
             let history = history.read(cx);
             let seen = (history.day_filter().cloned(), history.day_filter_count());

@@ -182,10 +182,7 @@ impl RepositoryView {
         };
         let key = (oid, file.path.clone());
         let cached = self.highlight_cache.get(&key).cloned();
-        let settings = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.clone())
-            .unwrap_or_default();
+        let settings = crate::read_settings(cx, Clone::clone);
         let diff_options = settings.diff_options();
         let word_highlight = settings.diff_word_highlight;
         let root = self.root.clone();
@@ -1082,10 +1079,7 @@ impl RepositoryView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
-        let show_numbers = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.diff_line_numbers)
-            .unwrap_or(true);
+        let show_numbers = crate::read_settings(cx, |settings| settings.diff_line_numbers);
         range
             .filter_map(|index| {
                 rows.get(index).map(|row| {
@@ -1125,10 +1119,7 @@ impl RepositoryView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
-        let show_numbers = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.diff_line_numbers)
-            .unwrap_or(true);
+        let show_numbers = crate::read_settings(cx, |settings| settings.diff_line_numbers);
         let gutters = if show_numbers { 2. * DIFF_GUTTER } else { 0. };
         let half = px(((f32::from(width) - gutters) / 2.).max(0.));
         let style = SplitStyle {
