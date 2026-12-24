@@ -281,3 +281,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Measured (release, 300-line file, mean of 10): Rust config 18.2 ms / highlight_text 3.1 ms; TypeScript 5.5 / 4.0; C++ 19.5 / 4.3.
 - Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1091 passed, 1 ignored).
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M4.S5 — Virtualise the commit details file list
+- `repo_view.rs`: the changed-file list is a `uniform_list` (`render_file_rows`) inside the element that keeps the focus, key context and actions; `files_scroll` is a `UniformListScrollHandle`, still not reset for a new commit, as before. Scrollbar is `Scrollbar::uniform`.
+- Tests: five on a 1,000-file commit. Only the virtualisation one failed before the change; geometry, End/Home, wheel + click/right-click and arrows after scrolling the clicked row away guard unchanged behaviour. The menu test checks that an overlay opened and the selection moved, not the menu's entries.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1096, 1 ignored).
+- The implementer made part of its edits through the shell, against the step protocol; the diff was read in full.
+- Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).

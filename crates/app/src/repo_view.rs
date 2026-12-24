@@ -17,8 +17,8 @@ use gpui::{
     actions, canvas, div, point, px, size, uniform_list, AnyElement, App, AppContext, Bounds,
     ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton, ParentElement,
-    Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, Task, TextRun, UniformListScrollHandle, WeakEntity, Window,
+    Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Subscription, Task, TextRun, UniformListScrollHandle, WeakEntity, Window,
 };
 
 use git_core::network::{FetchOptions, Progress};
@@ -561,7 +561,7 @@ pub struct RepositoryView {
     /// Syntax spans per (commit, path), so revisiting a file is free.
     highlight_cache: HashMap<(Oid, String), Arc<Highlighted>>,
     info_scroll: ScrollHandle,
-    files_scroll: ScrollHandle,
+    files_scroll: UniformListScrollHandle,
     /// The file list's keyboard focus; arrow keys move the file selection only
     /// while it is focused.
     files_focus: FocusHandle,
@@ -1291,7 +1291,7 @@ impl RepositoryView {
             diff_layout: settings.diff_layout,
             highlight_cache: HashMap::new(),
             info_scroll: ScrollHandle::new(),
-            files_scroll: ScrollHandle::new(),
+            files_scroll: UniformListScrollHandle::new(),
             files_focus: cx.focus_handle().tab_stop(true),
             repo_bounds: Rc::new(Cell::new(None)),
             branch_bounds: Rc::new(Cell::new(None)),
@@ -5094,7 +5094,8 @@ impl RepositoryView {
             return;
         }
         self.selected_file = Some(index);
-        self.files_scroll.scroll_to_item(index);
+        self.files_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
         self.start_diff(cx);
         cx.notify();
     }
@@ -6995,15 +6996,23 @@ impl RepositoryView {
             return muted_note(ui::t!("repo.details.no_files"), colors);
         }
 
-        let view = cx.entity();
-        let selected = self.selected_file;
-        let mut list = div()
+        let rows = uniform_list(
+            "details-files-rows",
+            files.len(),
+            cx.processor(|view, range, _, cx| view.render_file_rows(range, cx)),
+        )
+        .track_scroll(&self.files_scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        let list = div()
             .id("details-files-list")
+            .debug_selector(|| "details-files-list".to_owned())
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.files_scroll)
+            .flex()
+            .flex_col()
             .track_focus(&self.files_focus)
             .key_context("details-files")
             .on_mouse_down(
@@ -7013,12 +7022,42 @@ impl RepositoryView {
             .on_action(cx.listener(|view, _: &SelectNext, _, cx| view.step_file(1, cx)))
             .on_action(cx.listener(|view, _: &SelectPrev, _, cx| view.step_file(-1, cx)))
             .on_action(cx.listener(|view, _: &SelectFirst, _, cx| view.step_file(isize::MIN, cx)))
-            .on_action(cx.listener(|view, _: &SelectLast, _, cx| view.step_file(isize::MAX, cx)));
-        for (index, file) in files.iter().enumerate() {
-            let view = view.clone();
-            let menu_view = view.clone();
-            list = list.child(
+            .on_action(cx.listener(|view, _: &SelectLast, _, cx| view.step_file(isize::MAX, cx)))
+            .child(rows);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(list)
+            .child(Scrollbar::uniform(
+                "details-files-bar",
+                self.files_scroll.clone(),
+            ))
+    }
+
+    /// The changed-file rows in `range`, for the virtualised list.
+    fn render_file_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let Some(files) = self.details.files() else {
+            return Vec::new();
+        };
+        let view = cx.entity();
+        let selected = self.selected_file;
+        files
+            .iter()
+            .enumerate()
+            .skip(range.start)
+            .take(range.len())
+            .map(|(index, file)| {
+                let view = view.clone();
+                let menu_view = view.clone();
+                // A uniform_list does not stretch its items: the full-width
+                // wrapper holds the row and its side margins.
                 div()
+                    .w_full()
                     .debug_selector(move || format!("details-file-{index}"))
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         menu_view.update(cx, |view, cx| {
@@ -7040,18 +7079,9 @@ impl RepositoryView {
                         .on_click(move |_, _, cx| {
                             view.update(cx, |view, cx| view.select_file(index, cx));
                         }),
-                    ),
-            );
-        }
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(list)
-            .child(Scrollbar::vertical(
-                "details-files-bar",
-                self.files_scroll.clone(),
-            ))
+                    )
+            })
+            .collect()
     }
 
     /// The diff toolbar and the selected file's unified diff.
@@ -9877,6 +9907,179 @@ mod tests {
             };
             assert!(diff.rows.iter().any(|row| row.text.contains("body 20")));
         });
+    }
+
+    /// Opens a repository whose only commit changes `FILES` files, so the
+    /// changed-file list is much taller than its pane.
+    fn open_with_many_files(
+        name: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        crate::test_support::TempRepo,
+        gpui::VisualTestContext,
+        Entity<RepositoryView>,
+    ) {
+        let repo = crate::test_support::TempRepo::new(name);
+        for index in 0..FILES {
+            let name = format!("f{index:03}.txt");
+            std::fs::write(repo.path().join(name), format!("body {index:03}\n")).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "many files"]);
+        let (cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.details.files().map(<[git_core::ChangedFile]>::len),
+                Some(FILES)
+            );
+        });
+        (repo, cx, view)
+    }
+
+    const FILES: usize = 1000;
+
+    /// The bounds of a file row, if it was drawn inside the list's viewport.
+    fn shown_file_row(
+        cx: &mut gpui::VisualTestContext,
+        index: usize,
+    ) -> Option<gpui::Bounds<Pixels>> {
+        let list = cx
+            .debug_bounds("details-files-list")
+            .expect("the file list was not drawn");
+        // `debug_bounds` takes a static selector.
+        let selector: &'static str = Box::leak(format!("details-file-{index}").into_boxed_str());
+        cx.debug_bounds(selector)
+            .filter(|row| row.top() >= list.top() && row.bottom() <= list.bottom())
+    }
+
+    /// Turns the mouse wheel over the file list, `pixels` downwards.
+    fn wheel_files(cx: &mut gpui::VisualTestContext, pixels: f32) {
+        let list = cx
+            .debug_bounds("details-files-list")
+            .expect("the file list was not drawn");
+        cx.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-pixels))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_file_list_builds_only_the_rows_near_the_viewport(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_with_many_files("details-files-virtual", cx);
+        assert!(shown_file_row(&mut cx, 0).is_some());
+        assert!(
+            cx.debug_bounds("details-file-999").is_none(),
+            "a row far below the fold was built"
+        );
+
+        view.update(&mut cx, |view, cx| view.select_file(FILES - 1, cx));
+        cx.run_until_parked();
+        assert!(shown_file_row(&mut cx, FILES - 1).is_some());
+    }
+
+    /// The rows fill the list's width, follow each other without gaps and
+    /// keep the theme's row height.
+    #[gpui::test]
+    fn the_file_rows_keep_their_geometry(cx: &mut gpui::TestAppContext) {
+        use ui::ActiveTheme;
+
+        let (_repo, mut cx, _view) = open_with_many_files("details-files-geometry", cx);
+        let row_height = cx.update(|_, cx| cx.theme().row_height);
+        let list = cx
+            .debug_bounds("details-files-list")
+            .expect("the file list was not drawn");
+        let first = shown_file_row(&mut cx, 0).expect("row 0 is shown");
+        let second = shown_file_row(&mut cx, 1).expect("row 1 is shown");
+
+        assert_eq!(first.origin, list.origin);
+        assert_eq!(first.size, gpui::size(list.size.width, row_height));
+        assert_eq!(second.origin, gpui::point(first.left(), first.bottom()));
+        assert_eq!(second.size, first.size);
+    }
+
+    #[gpui::test]
+    fn end_and_home_show_the_selected_file_row(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_with_many_files("details-files-ends", cx);
+        let row = shown_file_row(&mut cx, 1).expect("row 1 is shown");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.selected_file, Some(FILES - 1))
+        });
+        assert!(shown_file_row(&mut cx, FILES - 1).is_some());
+
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(0)));
+        assert!(shown_file_row(&mut cx, 0).is_some());
+    }
+
+    #[gpui::test]
+    fn wheel_scrolled_file_rows_take_clicks_and_open_their_menu(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+
+        use ui::ActiveTheme;
+
+        let (_repo, mut cx, view) = open_with_many_files("details-files-wheel", cx);
+        // Row 100 lands at the top of the list.
+        let row_height = cx.update(|_, cx| cx.theme().row_height);
+        wheel_files(&mut cx, f32::from(row_height) * 100.);
+        assert!(shown_file_row(&mut cx, 0).is_none());
+
+        let row = shown_file_row(&mut cx, 101).expect("row 101 is shown after the wheel");
+        cx.simulate_click(row.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(101)));
+        let layers = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| ui::overlay::layer_count(window, cx))
+        };
+        assert_eq!(layers(&mut cx), 0);
+
+        let row = shown_file_row(&mut cx, 103).expect("row 103 is shown");
+        cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(103)));
+        assert_eq!(layers(&mut cx), 1, "the file menu did not open");
+    }
+
+    /// The clicked row is gone after the wheel moved it out of view; the list
+    /// itself must still hold the keyboard.
+    #[gpui::test]
+    fn arrow_keys_work_after_the_clicked_file_row_is_scrolled_away(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_with_many_files("details-files-away", cx);
+        let row = shown_file_row(&mut cx, 1).expect("row 1 is shown");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        wheel_files(&mut cx, 5200.);
+        assert!(shown_file_row(&mut cx, 1).is_none());
+
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(2)));
+        assert!(shown_file_row(&mut cx, 2).is_some());
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.selected_file, Some(1)));
     }
 
     /// Clicking a parent's short hash selects that commit in the history.

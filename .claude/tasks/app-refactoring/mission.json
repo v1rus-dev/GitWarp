@@ -712,7 +712,8 @@
       "acceptance": "With a commit of 1,000 files row 0 has debug_bounds and row 999 has none until it is scrolled to; End selects and shows the last file, Home the first; the arrow keys, a click and the right-click menu work after scrolling; the_file_list_selects_files_and_answers_arrow_keys passes unchanged; row geometry (6 px margins, row height) is as before",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #2; repo_view.rs render_files_body, select_file, files_scroll. Compare the bounds of row 0 before and after the change. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S6",
