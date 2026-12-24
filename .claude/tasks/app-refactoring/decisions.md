@@ -42,3 +42,4 @@
 - ASSUMPTION: after git exits, output of a process it left behind is collected only until 500 ms of silence or 3 s in total, then read and discarded — what git wrote is already in the pipe, and closing the pipe would kill a hook's background job — change `DRAIN_IDLE` and `DRAIN_TOTAL` in `network.rs`.
 - ASSUMPTION: after a cancel the pipes are closed, so a process git left behind dies on its next write; this also holds for a token cancelled later, as in a bulk operation — the user asked to stop — return from the readers only on EOF.
 - ASSUMPTION: long network output keeps 100 first and 100 last lines, with an English `[... N lines omitted ...]` mark among git's own lines — same total as the old 200 limit — change `KEPT_LINES` in `network.rs`.
+- ASSUMPTION: the download stall limit is 30 s without any data — long enough for a slow link, ends a dead one — change `DOWNLOAD_STALL_LIMIT` in `forge/src/api/releases.rs`.

@@ -319,7 +319,8 @@
       "acceptance": "With a local server that sends 3 of 100 bytes and stops, download returns 'download cancelled' within a few seconds of cancel, and without cancel fails after the stall limit (a short one injected in the test); a server that sends slowly but steadily for longer than the stall limit succeeds; no .part file is left; existing download tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p forge && cargo test -p app",
       "notes": "audit/git-core.md #9, audit/services.md #7 (timeout part only: the retry belongs to M3); forge/src/api/releases.rs, api/tests.rs. No new dependency. See 'M2 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M2.S5",

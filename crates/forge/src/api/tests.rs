@@ -1,9 +1,11 @@
 use super::repos::list_repos_at;
 use super::*;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 type Seen = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
@@ -1012,5 +1014,153 @@ fn download_follows_redirects_and_rejects_a_redirect_to_plain_http() {
         )
         .unwrap_err();
     assert!(matches!(err, ApiError::Rejected(_)), "{err:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Raw server for downloads that stall or trickle (the `Stub` sends whole
+/// bodies): reads one request, then hands the connection to `serve`.
+fn raw_server(serve: impl FnOnce(TcpStream) + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.ends_with("\r\n\r\n") {}
+        serve(stream);
+    });
+    url
+}
+
+/// Keeps the connection open until the client closes it or the read times out.
+fn hold(mut stream: TcpStream) {
+    let _ = stream.read(&mut [0u8; 1]);
+}
+
+/// Answers with 3 bytes of a 100-byte body, then goes silent.
+fn stalling_server() -> String {
+    raw_server(|mut stream| {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
+            .unwrap();
+        hold(stream);
+    })
+}
+
+/// Downloads on its own thread and fails the test, instead of hanging it, when
+/// there is no result within `limit`.
+fn download_within(
+    url: String,
+    dest: std::path::PathBuf,
+    cancel: Arc<AtomicBool>,
+    stall_limit: Duration,
+    limit: Duration,
+) -> Result<(), ApiError> {
+    let (sender, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = Client::for_tests().download_with_stall_limit(
+            &url,
+            &dest,
+            |_, _| {},
+            &cancel,
+            true,
+            stall_limit,
+        );
+        let _ = sender.send(outcome);
+    });
+    result
+        .recv_timeout(limit)
+        .expect("the download did not return in time")
+}
+
+fn cancel_shortly() -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        flag.store(true, Ordering::Relaxed);
+    });
+    cancel
+}
+
+#[test]
+fn download_cancel_interrupts_a_stalled_body() {
+    let dir = temp_dir("dl-stall-cancel");
+    let dest = dir.join("file.bin");
+    let err = download_within(
+        stalling_server(),
+        dest.clone(),
+        cancel_shortly(),
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert_eq!(err, ApiError::Unreachable("download cancelled".to_string()));
+    assert!(!dest.exists());
+    assert!(!dir.join("file.bin.part").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_gives_up_on_a_stalled_body() {
+    let dir = temp_dir("dl-stall-limit");
+    let dest = dir.join("file.bin");
+    let err = download_within(
+        stalling_server(),
+        dest.clone(),
+        Arc::default(),
+        Duration::from_secs(1),
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ApiError::Unreachable(_)), "{err:?}");
+    assert!(!dest.exists());
+    assert!(!dir.join("file.bin.part").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_cancel_interrupts_the_wait_for_an_answer() {
+    let dir = temp_dir("dl-no-answer");
+    let err = download_within(
+        raw_server(hold),
+        dir.join("file.bin"),
+        cancel_shortly(),
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert_eq!(err, ApiError::Unreachable("download cancelled".to_string()));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn download_slower_than_the_stall_limit_in_total_succeeds() {
+    // 20 bytes, one every 200 ms: 4 s in total against a 2 s stall limit.
+    let url = raw_server(|mut stream| {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+            .unwrap();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(200));
+            if stream.write_all(b"x").is_err() {
+                return;
+            }
+        }
+    });
+    let dir = temp_dir("dl-slow");
+    let dest = dir.join("file.bin");
+    download_within(
+        url,
+        dest.clone(),
+        Arc::default(),
+        Duration::from_secs(2),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "x".repeat(20));
     let _ = std::fs::remove_dir_all(&dir);
 }
