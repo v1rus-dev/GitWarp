@@ -166,11 +166,11 @@ pub(crate) fn branch_ref(repo: &Repo, name: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn local_branch_exists(repo: &Repo, name: &str) -> Result<bool> {
+pub(crate) fn local_branch_exists(repo: &Repo, name: &str) -> Result<bool> {
     ref_exists(repo, &format!("refs/heads/{name}"))
 }
 
-fn ref_exists(repo: &Repo, full_name: &str) -> Result<bool> {
+pub(crate) fn ref_exists(repo: &Repo, full_name: &str) -> Result<bool> {
     let out = repo
         .command()
         .args(["rev-parse", "-q", "--verify", full_name])

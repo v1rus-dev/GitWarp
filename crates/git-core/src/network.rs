@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::{check_output, Error, Git, Head, Repo, Result};
+use crate::{check_output, refs, Error, Git, Head, Repo, Result};
 
 /// Extra environment (askpass, SSH settings) and whether git may interactively
 /// prompt. `NetworkContext::default()` is non-interactive.
@@ -357,7 +357,12 @@ pub fn pull(
     if let Some(remote) = remote {
         cmd.arg(remote);
         if let Some(branch) = branch {
-            cmd.arg(branch);
+            // The full ref: git would fetch a tag of the same name instead.
+            if branch.starts_with("refs/") {
+                cmd.arg(branch);
+            } else {
+                cmd.arg(format!("refs/heads/{branch}"));
+            }
         }
     }
     run_streaming(cmd, "pull", context, cancel, on_progress)
@@ -447,9 +452,32 @@ pub fn push(
         cmd.arg(remote);
     }
     if let Some(refspec) = &options.refspec {
-        cmd.arg(refspec);
+        cmd.arg(qualified(repo, refspec)?);
     }
     run_streaming(cmd, "push", context, cancel, on_progress)
+}
+
+/// `refspec` with full refs where a short branch name could also mean a tag,
+/// which git refuses to push as ambiguous. A lone name stays short unless a
+/// local tag shares it, so `remote.<name>.push` still maps it.
+fn qualified(repo: &Repo, refspec: &str) -> Result<String> {
+    let spec = refspec.strip_prefix('+').unwrap_or(refspec);
+    let force = if spec.len() < refspec.len() { "+" } else { "" };
+    let (src, dst) = match spec.split_once(':') {
+        Some((src, dst)) => (src, Some(dst)),
+        None => (spec, None),
+    };
+    if src.is_empty() || src.starts_with("refs/") || !refs::local_branch_exists(repo, src)? {
+        return Ok(refspec.to_owned());
+    }
+    let dst = match dst {
+        Some(dst) if dst.is_empty() || dst.starts_with("refs/") => dst.to_owned(),
+        // The remote may have a tag of this name that the local one does not.
+        Some(dst) => format!("refs/heads/{dst}"),
+        None if refs::ref_exists(repo, &format!("refs/tags/{src}"))? => format!("refs/heads/{src}"),
+        None => return Ok(refspec.to_owned()),
+    };
+    Ok(format!("{force}refs/heads/{src}:{dst}"))
 }
 
 /// Pushes to each of `urls` in its own git process and reports a result per
@@ -538,6 +566,7 @@ fn push_refspec(
             }
         },
     };
+    let refspec = qualified(repo, &refspec)?;
     let spec = refspec.trim_start_matches('+');
     let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
     let dst = dst.strip_prefix("refs/heads/").unwrap_or(dst);
@@ -560,10 +589,16 @@ fn record_push(
     branch: &str,
     set_upstream_to: bool,
 ) -> Result<()> {
+    // `local` alone would resolve to a tag of the same name.
+    let source = if refs::local_branch_exists(repo, local)? {
+        format!("refs/heads/{local}")
+    } else {
+        local.to_owned()
+    };
     let out = repo
         .command()
         .args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("{local}^{{commit}}"))
+        .arg(format!("{source}^{{commit}}"))
         .output()
         .map_err(Error::Spawn)?;
     let out = check_output(out, "rev-parse")?;
