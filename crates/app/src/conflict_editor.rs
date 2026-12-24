@@ -775,17 +775,6 @@ impl TextState {
             self.rebuild_result();
         }
     }
-
-    /// The border colour of conflict `index`'s box, and whether it is thick.
-    fn box_style(&self, index: usize, colors: ThemeColors) -> (Hsla, bool) {
-        if self.focused == Some(index) {
-            (colors.focus, true)
-        } else if self.resolutions.get(index).is_none_or(is_unresolved) {
-            (colors.warning, false)
-        } else {
-            (colors.border_strong, false)
-        }
-    }
 }
 
 enum Load {
@@ -1515,6 +1504,17 @@ struct BoxStyle {
     bottom: bool,
 }
 
+/// The border colour of conflict `index`'s box, and whether it is thick.
+fn box_style(state: &TextState, index: usize, colors: ThemeColors) -> (Hsla, bool) {
+    if state.focused == Some(index) {
+        (colors.focus, true)
+    } else if state.resolutions.get(index).is_none_or(is_unresolved) {
+        (colors.warning, false)
+    } else {
+        (colors.border_strong, false)
+    }
+}
+
 /// Applies the conflict box (or the plain pane separator) to a cell.
 fn boxed<T: Styled>(cell: T, style: Option<BoxStyle>, colors: ThemeColors) -> T {
     let Some(style) = style else {
@@ -1926,7 +1926,7 @@ impl ConflictEditor {
             _ => (None, false, false),
         };
         let style = index.map(|index| {
-            let (color, thick) = state.box_style(index, colors);
+            let (color, thick) = box_style(state, index, colors);
             BoxStyle {
                 color,
                 thick,
@@ -2147,7 +2147,7 @@ impl ConflictEditor {
             ResultLine::AutoLabel { .. } => None,
         };
         let style = region.map(|index| {
-            let (color, thick) = state.box_style(index, colors);
+            let (color, thick) = box_style(state, index, colors);
             BoxStyle {
                 color,
                 thick,
