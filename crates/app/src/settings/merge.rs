@@ -119,11 +119,43 @@ pub(super) fn merge(base: &Settings, ours: &Settings, disk: &Settings) -> Settin
         project_layout: plain!(project_layout),
         last_project: plain!(last_project),
     };
+    keep_reopened(&mut merged, base, ours, disk);
     merged.recent.sort_by_key(|repo| Reverse(repo.last_opened));
     merged.recent.truncate(RECENT_LIMIT);
     trim_worktree_recency(&mut merged.worktree_recency);
     merged.normalize();
     merged
+}
+
+/// Puts back what was opened again here after the other process's newer entries
+/// had pushed it past the limit: nobody deleted it. A recent repository the
+/// user removed stays removed; worktree times only ever leave by the limit.
+fn keep_reopened(merged: &mut Settings, base: &Settings, ours: &Settings, disk: &Settings) {
+    for mine in &ours.recent {
+        let Some(before) = base.recent.iter().find(|repo| repo.path == mine.path) else {
+            continue;
+        };
+        let pushed_out = disk.recent.len() >= RECENT_LIMIT
+            && disk
+                .recent
+                .iter()
+                .all(|repo| repo.path != mine.path && repo.last_opened >= before.last_opened);
+        if pushed_out && mine.last_opened > before.last_opened {
+            merged.recent.push(mine.clone());
+        }
+    }
+    for (path, opened) in &ours.worktree_recency {
+        if base
+            .worktree_recency
+            .get(path)
+            .is_some_and(|before| before < opened)
+        {
+            merged
+                .worktree_recency
+                .entry(path.clone())
+                .or_insert(*opened);
+        }
+    }
 }
 
 /// The value changed here, else the one on disk.
@@ -542,6 +574,30 @@ mod tests {
         assert!(times.is_sorted_by(|a, b| a >= b), "{times:?}");
         assert!(recent_paths(&merged).contains(&"/mine"));
         assert!(!recent_paths(&merged).contains(&"/0"));
+    }
+
+    #[test]
+    fn a_repository_reopened_after_the_limit_pushed_it_out_is_kept() {
+        let mut base = Settings::default();
+        base.touch_recent(PathBuf::from("/mine"), 1);
+        base.touch_worktree(std::path::Path::new("/w/mine"), 1);
+        let mut ours = base.clone();
+        ours.touch_recent(PathBuf::from("/mine"), 1_000);
+        ours.touch_worktree(std::path::Path::new("/w/mine"), 1_000);
+        let mut disk = base.clone();
+        for n in 0..RECENT_LIMIT as u64 {
+            disk.touch_recent(PathBuf::from(format!("/{n}")), 10 + n);
+        }
+        for n in 0..WORKTREE_RECENCY_LIMIT as u64 {
+            disk.touch_worktree(std::path::Path::new(&format!("/w/{n}")), 10 + n);
+        }
+
+        let merged = merge(&base, &ours, &disk);
+
+        assert_eq!(recent_paths(&merged)[0], "/mine");
+        assert_eq!(merged.recent.len(), RECENT_LIMIT);
+        assert_eq!(merged.worktree_recency.get("/w/mine"), Some(&1_000));
+        assert_eq!(merged.worktree_recency.len(), WORKTREE_RECENCY_LIMIT);
     }
 
     #[test]
