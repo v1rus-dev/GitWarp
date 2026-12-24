@@ -820,7 +820,8 @@
       "acceptance": "progress.md records, for the build at M4's start commit and the current one, with a throwaway profile and a generated repository (2,000 untracked files, a 1,000-file commit, 500 branches), whether History, Changes with a side-by-side diff, the sidebar and the activity strip look the same, and the CPU time of the process over the same scripted scroll; differences that M4 caused are fixed with a test; if the app cannot draw here, a Not verified line says why; the developer's profile, keychain and SSH files are not touched",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && cargo test -p ui && cargo build -p ui --examples",
       "notes": "'Look at it' in the design. Build the old commit in a git worktree outside the repository under $TMPDIR and remove it afterwards. Keep screenshots out of git. The commit of this step may contain only notes. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     }
   ],
   "found": [
@@ -886,6 +887,14 @@
       "milestone": "M4",
       "now": false,
       "text": "Flaky test git-core git::tests::hung_executable_times_out: failed once in a full cargo test --workspace run (assert at git.rs:554, message not captured), passed on rerun; predates the mission. It can turn the milestone and final gate red (AC-7). Unverified guess: spawning a freshly written script races with another test's fork (ETXTBSY).",
+      "status": "open"
+    },
+    {
+      "id": "F9",
+      "step": "M4.S11",
+      "milestone": "M4",
+      "now": false,
+      "text": "Changes, side-by-side diff: at a 1200x800 window both panes are about 165 px wide, long lines are cut and about 320 px to the right of the diff stay empty. Same before M4 (pixel-identical on d2ae0449), seen under Xvfb only; possibly a defect in the split width. No AC names it (AC-7 keeps the look).",
       "status": "open"
     }
   ]
