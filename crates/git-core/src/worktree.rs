@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{check_output, Error, Oid, Repo, Result};
+use crate::{check_output, Error, GitVersion, Oid, Repo, Result};
 
 /// One work tree attached to the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,14 +22,24 @@ pub struct Worktree {
     pub main: bool,
 }
 
+/// The first git with `worktree list -z`.
+const NUL_OUTPUT_SINCE: GitVersion = GitVersion {
+    major: 2,
+    minor: 36,
+    patch: 0,
+};
+
 pub(crate) fn list(repo: &Repo) -> Result<Vec<Worktree>> {
-    let out = repo
-        .command()
-        .args(["worktree", "list", "--porcelain", "-z"])
-        .output()
-        .map_err(Error::Spawn)?;
+    let nul = repo.git_version() >= NUL_OUTPUT_SINCE;
+    let mut command = repo.command();
+    command.args(["worktree", "list", "--porcelain"]);
+    if nul {
+        command.arg("-z");
+    }
+    let out = command.output().map_err(Error::Spawn)?;
     let out = check_output(out, "worktree list")?;
-    Ok(parse_worktrees(&out.stdout, repo.root()))
+    let separator = if nul { b'\0' } else { b'\n' };
+    Ok(parse_worktrees(&out.stdout, separator, repo.root()))
 }
 
 /// Checks out `branch` in a new worktree at `path`.
@@ -135,19 +145,19 @@ pub(crate) fn prune(repo: &Repo) -> Result<()> {
     check_output(out, "worktree prune").map(drop)
 }
 
-/// Porcelain `-z` output: NUL-separated attributes, an empty field ending a
-/// record. Unknown attributes are ignored.
-fn parse_worktrees(bytes: &[u8], root: &Path) -> Vec<Worktree> {
+/// Porcelain output: attributes ended by `separator` (NUL with `-z`, else a
+/// newline), an empty field ending a record. Unknown attributes are ignored.
+fn parse_worktrees(bytes: &[u8], separator: u8, root: &Path) -> Vec<Worktree> {
     let mut out = Vec::new();
     let mut record = Record::default();
-    for field in bytes.split(|&b| b == 0) {
+    for field in bytes.split(|&b| b == separator) {
         if field.is_empty() {
             if let Some(worktree) = record.finish(root, out.is_empty()) {
                 out.push(worktree);
             }
             record = Record::default();
         } else {
-            record.attribute(field);
+            record.attribute(field, separator == b'\n');
         }
     }
     // Be lenient with output that does not end in an empty field.
@@ -155,6 +165,39 @@ fn parse_worktrees(bytes: &[u8], root: &Path) -> Vec<Worktree> {
         out.push(worktree);
     }
     out
+}
+
+/// Reverses git's C-style quoting; `None` when `value` is not quoted.
+fn unquote(value: &[u8]) -> Option<String> {
+    let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    let mut out = Vec::with_capacity(inner.len());
+    let mut bytes = inner.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        out.push(match bytes.next()? {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            // Three octal digits; the first one is at most 3.
+            first @ b'0'..=b'3' => {
+                let mut code = first - b'0';
+                for _ in 0..2 {
+                    let digit = bytes.next().filter(|d| (b'0'..=b'7').contains(d))?;
+                    code = code * 8 + (digit - b'0');
+                }
+                code
+            }
+            other => other,
+        });
+    }
+    Some(crate::decode_bytes(out))
 }
 
 /// An all-zero `HEAD` (unborn branch) means there is no commit yet.
@@ -179,7 +222,9 @@ struct Record {
 }
 
 impl Record {
-    fn attribute(&mut self, field: &[u8]) {
+    /// `quoted`: newline output, where git C-quotes a lock reason that would
+    /// not fit on its line. Paths are printed as they are.
+    fn attribute(&mut self, field: &[u8], quoted: bool) {
         let (key, value) = match field.iter().position(|&b| b == b' ') {
             Some(i) => (&field[..i], Some(&field[i + 1..])),
             None => (field, None),
@@ -197,7 +242,12 @@ impl Record {
             b"bare" => self.bare = true,
             b"detached" => self.detached = true,
             // A lock or prunable entry without a reason has no value at all.
-            b"locked" => self.locked = Some(text()),
+            b"locked" => {
+                self.locked = Some(match value.filter(|_| quoted).and_then(unquote) {
+                    Some(reason) => reason,
+                    None => text(),
+                });
+            }
             b"prunable" => self.prunable = true,
             _ => {}
         }
@@ -232,7 +282,7 @@ mod tests {
             "worktree /repo\0HEAD {OID}\0branch refs/heads/main\0\0\
              worktree /repo/wt\0HEAD {OID}\0detached\0locked testing\0\0"
         );
-        let list = parse_worktrees(raw.as_bytes(), Path::new("/repo"));
+        let list = parse_worktrees(raw.as_bytes(), 0, Path::new("/repo"));
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].path, Path::new("/repo"));
         assert_eq!(list[0].branch.as_deref(), Some("main"));
@@ -249,7 +299,7 @@ mod tests {
     #[test]
     fn parses_a_lock_without_a_reason_and_unknown_attributes() {
         let raw = format!("worktree /repo\0HEAD {OID}\0locked\0future-attribute value\0\0");
-        let list = parse_worktrees(raw.as_bytes(), Path::new("/elsewhere"));
+        let list = parse_worktrees(raw.as_bytes(), 0, Path::new("/elsewhere"));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].locked.as_deref(), Some(""));
         assert!(!list[0].current);
@@ -262,7 +312,7 @@ mod tests {
         let raw = "worktree /bare.git\0bare\0\0\
                    worktree /gone\0HEAD 0123456789abcdef0123456789abcdef01234567\0\
                    branch refs/heads/gone\0prunable gitdir file points to non-existent location\0\0";
-        let list = parse_worktrees(raw.as_bytes(), Path::new("/bare.git"));
+        let list = parse_worktrees(raw.as_bytes(), 0, Path::new("/bare.git"));
         assert_eq!(list.len(), 2);
         assert!(list[0].bare && list[0].current);
         assert_eq!(list[0].branch, None);
@@ -272,15 +322,15 @@ mod tests {
 
     #[test]
     fn empty_output_has_no_worktrees() {
-        assert!(parse_worktrees(b"", Path::new("/repo")).is_empty());
-        assert!(parse_worktrees(b"\0\0", Path::new("/repo")).is_empty());
+        assert!(parse_worktrees(b"", 0, Path::new("/repo")).is_empty());
+        assert!(parse_worktrees(b"\0\0", 0, Path::new("/repo")).is_empty());
     }
 
     #[test]
     fn an_unborn_head_has_no_commit() {
         let raw = "worktree /repo\0HEAD 0000000000000000000000000000000000000000\0\
                    branch refs/heads/main\0\0";
-        let list = parse_worktrees(raw.as_bytes(), Path::new("/repo"));
+        let list = parse_worktrees(raw.as_bytes(), 0, Path::new("/repo"));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].head, None);
         assert_eq!(list[0].branch.as_deref(), Some("main"));
@@ -289,8 +339,37 @@ mod tests {
     #[test]
     fn a_missing_trailing_separator_still_finishes_the_record() {
         let raw = format!("worktree /repo\0HEAD {OID}\0branch refs/heads/main");
-        let list = parse_worktrees(raw.as_bytes(), Path::new("/repo"));
+        let list = parse_worktrees(raw.as_bytes(), 0, Path::new("/repo"));
         assert_eq!(list.len(), 1);
         assert!(list[0].current);
+    }
+
+    #[test]
+    fn parses_newline_output() {
+        let raw = format!(
+            "worktree /repo with space\nHEAD {OID}\nbranch refs/heads/main\n\n\
+             worktree /wt\\n\nHEAD {OID}\ndetached\nlocked plain reason\n\
+             prunable gitdir file points to non-existent location\n\n"
+        );
+        let list = parse_worktrees(raw.as_bytes(), b'\n', Path::new("/elsewhere"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path, Path::new("/repo with space"));
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        // A backslash in a path is literal: git does not quote paths.
+        assert_eq!(list[1].path, Path::new("/wt\\n"));
+        assert_eq!(list[1].locked.as_deref(), Some("plain reason"));
+        assert!(list[1].detached && list[1].prunable);
+    }
+
+    #[test]
+    fn a_quoted_lock_reason_is_unquoted_in_newline_output_only() {
+        let field = r#"locked "a \"b\"\n\\c\t\001""#;
+        let raw = format!("worktree /repo\n{field}\n\n");
+        let list = parse_worktrees(raw.as_bytes(), b'\n', Path::new("/repo"));
+        assert_eq!(list[0].locked.as_deref(), Some("a \"b\"\n\\c\t\u{1}"));
+
+        let raw = format!("worktree /repo\0{field}\0\0");
+        let list = parse_worktrees(raw.as_bytes(), 0, Path::new("/repo"));
+        assert_eq!(list[0].locked.as_deref(), field.strip_prefix("locked "));
     }
 }

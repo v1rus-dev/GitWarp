@@ -119,3 +119,9 @@
 - Tests: 4 in `api/tests.rs` (raw local server). Per the implementer, the 3 stall and cancel tests failed on the old body (no return within 10 s); the slow-but-steady one guards against a whole-body limit.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p forge`, `-p ui`, `-p app` — all passed.
 - Not verified: Windows and macOS; a real GitHub download; the app was not run (no visible change).
+
+### M2.S5 — List worktrees with git 2.31 to 2.35
+- `worktree.rs`: `-z` is passed from git 2.36 on; below it the newline output is parsed and a C-quoted lock reason is unquoted. `GitVersion::MIN` is unchanged.
+- Tests: 2 in `tests/worktree_versions.rs` (unix, wrapper reporting 2.35.0 and 2.36.0), 2 parser tests. The 2.35 test failed on the old code; the 2.36 one passed there and guards the kept `-z`. The existing parser tests only got the new separator argument.
+- Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core`, `-p app` (1001 passed, 1 ignored), `-p ui`, git 2.56.1.
+- Not verified: Windows and macOS; a real git older than 2.36 (there a worktree path holding a line break cannot be read, as git does not quote it); the app was not run (no visible change).
