@@ -83,3 +83,8 @@
 - Tests: 4 in `ssh.rs`, on temporary files only. With the fallback switched off 2 failed (malformed file, old key that cannot be removed); the other two (host not in a malformed file, parser) guard kept behaviour and new code.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (380 passed), `cargo test -p app` (1000 passed, 1 ignored), `cargo build -p app`, OpenSSH 10.6.
 - Not verified: Windows and macOS; an older OpenSSH; the app was not run (no visible change).
+
+### Replan of M1 after its red check
+- Cause: the linker had no space left in `/tmp`; no code of the mission is involved. `env.sh` now points `TMPDIR` to a folder on disk.
+- Verified: the unchanged M1 check passes with that `TMPDIR`: fmt, clippy, both builds, `cargo test --workspace` including the 4 `ui` doctests.
+- Left for the developer: `/tmp` is about 98% full with files of other projects; nothing there was deleted. `/var/tmp/gitwarp-mission` can be removed after the mission.

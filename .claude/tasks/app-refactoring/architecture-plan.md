@@ -34,3 +34,6 @@ Checked on 2026-12-24 with git 2.56.1 and OpenSSH 10.6 in throwaway folders.
 - **F2 check-ignore (S10).** The only production git call in `app` that bypasses `Git::command`.
 - **F3 damaged known_hosts (S11).** With a malformed line `ssh-keygen -R` exits 1 and edits nothing, but `ssh-keygen -F <host> -f <draft>` still exits 0 and prints `# Host <host> found: line <N>` for plain and hashed entries. When `-R` fails, drop those lines from the draft by number. Lines reported with the suffix `CA` or `REVOKED` stay: `-R` keeps them too. When `-R` fails it writes no backup, so the fallback must keep the previous content for `known_hosts.old` itself. `forget_host` already returns the error and stays as it is.
 - **F4 speed of the trusted-host list.** No AC needs it: see `followups.md`.
+
+## M1 — red milestone check
+Not a code defect: `/tmp` was full and the `ui` doctests could not be linked. `env.sh` moves `TMPDIR` to disk; S1–S11 stand as they are and no step is added.
