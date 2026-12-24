@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use git_core::{activity, commits_on_day, Error, Git, GitChoice, Repo};
+use git_core::{activity, commits_on_day, ConflictKind, Error, Git, GitChoice, Repo};
 
 /// Well over any pipe buffer.
 const NOISE: &str = "head -c 204800 /dev/zero | tr '\\0' w";
@@ -110,6 +110,35 @@ fn commits_on_day_survives_a_git_that_floods_stderr() {
 
     let got = within_limit(move || commits_on_day(&repo, day, None)).unwrap();
     assert_eq!(got.len(), 1);
+}
+
+#[test]
+fn a_conflict_is_read_from_a_git_that_floods_stderr() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    stage_file(d);
+    git(d, &["commit", "-q", "-m", "base"]);
+    git(d, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(d.join("f.txt"), "theirs\n").unwrap();
+    git(d, &["commit", "-q", "-a", "-m", "theirs"]);
+    git(d, &["checkout", "-q", "main"]);
+    std::fs::write(d.join("f.txt"), "ours\n").unwrap();
+    git(d, &["commit", "-q", "-a", "-m", "ours"]);
+    let merge = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(["merge", "-q", "other"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert_eq!(merge.status.code(), Some(1), "{merge:?}");
+    let bin = tempfile::tempdir().unwrap();
+    let body = format!("{NOISE} >&2");
+    let repo = open_with_fake(d, bin.path(), "cat-file", &body);
+
+    let got = within_limit(move || repo.conflict("f.txt")).unwrap();
+    assert!(matches!(got, ConflictKind::Text(_)), "{got:?}");
 }
 
 #[test]

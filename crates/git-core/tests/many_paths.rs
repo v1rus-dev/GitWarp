@@ -217,6 +217,19 @@ fn discard_counts_the_nested_repositories_it_does_not_name() {
     );
 }
 
+#[test]
+fn discard_keeps_a_file_that_was_added_after_it_was_listed() {
+    let (tmp, repo) = new_repo();
+    let d = tmp.path();
+    write(d, "a.txt", "a\n");
+    git(d, &["add", "a.txt"]);
+
+    repo.discard(&[], &["a.txt".to_owned()]).unwrap();
+
+    assert_eq!(read(d, "a.txt"), "a\n");
+    assert_eq!(staged(d), "a.txt\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn discard_removes_a_dangling_symlink() {

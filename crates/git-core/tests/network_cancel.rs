@@ -281,6 +281,61 @@ fn a_pull_cancelled_in_its_fast_forward_still_updates_the_whole_work_tree() {
     assert_eq!(git(&local, &["status", "--porcelain"]), "");
 }
 
+#[test]
+fn a_cancelled_submodule_update_still_completes_the_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib");
+    let main = tmp.path().join("main");
+    init(&lib);
+    init(&main);
+    std::fs::write(lib.join(".gitattributes"), "*.slow filter=slow\n").unwrap();
+    for n in 0..3 {
+        std::fs::write(lib.join(format!("{n}.slow")), "content\n").unwrap();
+    }
+    git(&lib, &["add", "."]);
+    git(&lib, &["commit", "-q", "-m", "lib"]);
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    git(&main, &[&add[..], &[lib.to_str().unwrap(), "lib"]].concat());
+    git(&main, &["commit", "-q", "-m", "submodule"]);
+    // The state of a fresh clone: recorded, neither cloned nor checked out.
+    git(&main, &["submodule", "deinit", "-q", "--all", "--force"]);
+    std::fs::remove_dir_all(main.join(".git/modules")).unwrap();
+
+    // The filter reports on stderr, as git-lfs does: after the cancel such a
+    // report meets the pipe, and a required filter that fails ends the checkout.
+    let marker = tmp.path().join("started");
+    let smudge = format!(
+        "touch '{}'; sleep 1; echo smudging >&2 && cat",
+        marker.display()
+    );
+    // The clone does not exist yet, so its configuration comes from the
+    // environment.
+    let config = [
+        ("protocol.file.allow", "always"),
+        ("filter.slow.smudge", smudge.as_str()),
+        ("filter.slow.required", "true"),
+    ];
+    let mut env = isolated_env();
+    env.push(("GIT_CONFIG_COUNT".to_owned(), config.len().to_string()));
+    for (n, (key, value)) in config.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{n}"), key.to_owned()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}"), value.to_owned()));
+    }
+    let repo = open(&main);
+
+    let result = cancel_at_marker(&marker, move |cancel| {
+        let context = NetworkContext::with_env(env);
+        network::update_submodule(&repo, "lib", &context, &cancel, |_| {})
+    });
+
+    assert!(matches!(result, Err(Error::Cancelled { .. })), "{result:?}");
+    let lock = main.join(".git/modules/lib/index.lock");
+    wait_until("the submodule is checked out", || {
+        (0..3).all(|n| main.join(format!("lib/{n}.slow")).exists()) && !lock.exists()
+    });
+    assert_eq!(git(&main.join("lib"), &["status", "--porcelain"]), "");
+}
+
 /// Runs `a_cancel_with_a_fake_ps` in a process that finds a `ps` with `body`
 /// first. The variable cannot be changed for one test of this process.
 fn cancel_with_ps(body: &str) {

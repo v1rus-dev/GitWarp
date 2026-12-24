@@ -579,8 +579,8 @@ pub(crate) fn discard_all(repo: &Repo) -> Result<()> {
 
 /// Restores tracked files from the index and removes untracked ones.
 ///
-/// An untracked path that git leaves in place is [`Error::NotRemoved`]; the
-/// other paths are removed all the same.
+/// A nested repository among the untracked paths is left in place and reported
+/// as [`Error::NotRemoved`]; the other paths are removed all the same.
 pub(crate) fn discard(repo: &Repo, tracked: &[String], untracked: &[String]) -> Result<()> {
     if !tracked.is_empty() {
         run_with_paths(
@@ -609,11 +609,12 @@ fn clean(repo: &Repo, paths: &[String]) -> Result<()> {
         result = result.and(run);
     }
     result?;
-    // git skips a nested repository without a word and reports success. A
-    // dangling link still counts as present, so the link itself is asked for.
+    // git skips a nested repository without a word and reports success. It also
+    // keeps a path that became tracked or ignored since it was listed, which is
+    // no error.
     let mut left = paths
         .iter()
-        .filter(|path| fs::symlink_metadata(repo.root().join(path)).is_ok());
+        .filter(|path| is_nested_repository(&repo.root().join(path)));
     match left.next() {
         Some(path) => Err(Error::NotRemoved {
             path: path.clone(),
@@ -621,6 +622,12 @@ fn clean(repo: &Repo, paths: &[String]) -> Result<()> {
         }),
         None => Ok(()),
     }
+}
+
+/// Whether `path` is a real directory, not a link to one, with a `.git` entry.
+fn is_nested_repository(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir())
+        && fs::symlink_metadata(path.join(".git")).is_ok()
 }
 
 /// Runs `git <args>` on `paths`, taken literally and passed through stdin:

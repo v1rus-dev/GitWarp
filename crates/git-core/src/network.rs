@@ -1191,11 +1191,12 @@ fn run_streaming_inner(
     let Some(stderr) = child.stderr.take() else {
         return (Err(Error::Parse("git stderr")), String::new());
     };
-    // The fast-forward of a cancelled pull runs on and reports its progress: a
-    // closed pipe would end it with half of the work tree updated.
+    // What a cancel leaves running (the fast-forward of a pull, the clone and
+    // checkout of a submodule update) still writes to the pipes: closing them
+    // would end it with a work tree half updated.
     let close_pipes = match reach {
-        Reach::PullFetch => CancelToken::new(),
-        Reach::Tree | Reach::GitOnly => cancel.clone(),
+        Reach::Tree => cancel.clone(),
+        Reach::PullFetch | Reach::GitOnly => CancelToken::new(),
     };
     let (tx, events) = mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
