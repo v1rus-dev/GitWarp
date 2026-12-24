@@ -53,3 +53,14 @@
 - ASSUMPTION: done in M2.S11: a pull's pipe is read to its end after a cancel — closing it killed the running fast-forward with half of the work tree updated — pass `cancel` to the readers for `Reach::PullFetch` in `run_streaming_inner`.
 - ASSUMPTION: a child that git starts in the few milliseconds between the process listing and the signal is missed by a cancel — closing the gap needs git to be paused first, and a crash would leave it paused — send SIGSTOP before the listing in `process_tree.rs`.
 - ASSUMPTION: on cancel git gets 2 s to clean up, and `ps` and `kill` 2 s each — the cancel stays prompt on a busy machine — change `EXIT_LIMIT` and `TOOL_LIMIT` in `process_tree.rs`.
+
+## M3 — App services
+- PLAN: plan M3 — 11 steps for S2–S5, S7–S10 and S12 — all hold in the current code; S6 was done in M1.S8 and the timeout part of S7 in M2.S4.
+- PLAN: plan M3 — S3 is split: failed saves, save order and the quit order (S8) come first, the merge with a second process is a step of its own — the first part is small and useful without the second.
+- PLAN: plan M3 — S9 wakes on a prompt instead of polling only while a job runs, and the watcher poll follows as its own step — no job type can be forgotten and an idle window has no such timers.
+- PLAN: plan M3 — checks for outside changes are coalesced too, which the audit does not list — they drop older answers in the same way as the status reads of S2.
+- ASSUMPTION: a background fetch is cancelled after 10 minutes without any output — with several remotes git prints nothing during a download, so a shorter limit would cut healthy ones each time — change the limit planned in M3.S5.
+- ASSUMPTION: a background fetch no longer opens the desktop's own ssh password dialog, so a key that only such a program unlocks is not fetched in the background until it is in the agent — the fetch is documented as never asking — drop the three variables planned in M3.S5.
+- ASSUMPTION: an account, project or recent entry deleted in one process stays deleted although the other one changed it — switching a tab already changes a project, so the opposite rule would bring deleted ones back — let "ours" win in the merge planned in M3.S8.
+- ASSUMPTION: a running process does not show what another one changed in the settings until it is started again — the finding is about lost data, live syncing would be a new feature — adopt the merged settings after a save.
+- ASSUMPTION: an update that fails verification is not downloaded again before the next daily check — the file would most likely be the same — retry on every error in M3.S6.
