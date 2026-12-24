@@ -451,6 +451,12 @@ impl ChangesView {
         !self.message.read(cx).text().trim().is_empty()
     }
 
+    /// Status reads started so far.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads
+    }
+
     /// Whether an operation of this view (stage, commit, discard...) is running.
     pub fn is_busy(&self) -> bool {
         self.busy

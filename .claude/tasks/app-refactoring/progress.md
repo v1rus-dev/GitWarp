@@ -192,3 +192,9 @@ Not verified: Windows and macOS; a real git 2.31.
 - For M3.S4: a repeat after a read in flight can run one check in a view parked meanwhile (harmless, as a re-baseline already could).
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1015 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M3.S4 — Resume and focus without duplicate reads
+- `repo_view.rs`: resume and window activation record the quiet reads they owe (`CatchUp`); the fingerprint check starts only what its own reload did not cover, or all of them at once when it cannot run. `changes_view.rs`: a test-only read counter.
+- Tests: 5 new; with the reads made eager again the resume, repeated-check and activation ones fail (checked by the main session). The job and re-baseline ones pin behaviour.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1020 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; the app was not run (no visible change).

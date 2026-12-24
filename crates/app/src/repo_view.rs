@@ -608,6 +608,8 @@ pub struct RepositoryView {
     /// A check was asked for during that read. Apart from `check_wanted`, which a
     /// re-baseline ending during the read would consume.
     check_again: bool,
+    /// What a resume or a window activation still has to read. See [`CatchUp`].
+    catch_up: CatchUp,
     /// Fingerprint reads started by checks, for tests.
     #[cfg(test)]
     check_reads: usize,
@@ -814,6 +816,17 @@ fn check_start(app_busy: bool, baseline_in_flight: bool) -> CheckStart {
     } else {
         CheckStart::Run
     }
+}
+
+/// Quiet reads owed to the views by a resume or a window activation. They wait for
+/// the check for outside changes, so that what its reload covers is not read twice.
+/// Kept on the view: a discarded or repeated check must not lose them.
+#[derive(Clone, Copy, Debug, Default)]
+struct CatchUp {
+    /// The worktrees and the sidebar lists.
+    lists: bool,
+    /// The Changes status.
+    status: bool,
 }
 
 /// What to do with a finished check, given the generations of checks and re-baselines when
@@ -1279,6 +1292,7 @@ impl RepositoryView {
             check_wanted: false,
             check_reading: false,
             check_again: false,
+            catch_up: CatchUp::default(),
             #[cfg(test)]
             check_reads: 0,
             last_quiet_changes: None,
@@ -1327,17 +1341,16 @@ impl RepositoryView {
         }
         self.hosting_sync(PrTrigger::Focus, cx);
         self.ensure_ci_timer(window, cx);
-        self.check_external_changes(cx);
-        self.fetch_on_activation(cx);
         let now = Instant::now();
         // A busy Changes view re-reads the status itself; don't spend the interval on it.
         if !self.changes.read(cx).is_busy()
             && fetch_due(self.last_quiet_changes, now, QUIET_CHANGES_MIN)
         {
             self.last_quiet_changes = Some(now);
-            self.changes
-                .update(cx, |changes, cx| changes.refresh_quiet(cx));
+            self.catch_up.status = true;
         }
+        self.check_external_changes(cx);
+        self.fetch_on_activation(cx);
     }
 
     /// Gives the view its project, or takes it away. The first time a project
@@ -1465,13 +1478,11 @@ impl RepositoryView {
             return;
         }
         self.active = true;
+        self.catch_up = CatchUp {
+            lists: true,
+            status: true,
+        };
         self.check_external_changes(cx);
-        self.worktrees_model
-            .update(cx, |worktrees, cx| worktrees.reload_quiet(cx));
-        // Re-reads the sidebar lists and remotes and runs the hosting sync.
-        self.refresh_quiet_with(hosting_status::INTERNAL_RELOAD, cx);
-        self.changes
-            .update(cx, |changes, cx| changes.refresh_quiet(cx));
         self.start_background_fetch(cx);
         self.reapply_view_settings(window, cx);
         self.schedule_watcher(cx);
@@ -1606,6 +1617,9 @@ impl RepositoryView {
     /// re-baseline is still being read the check waits for it, so the app's own
     /// change is not mistaken for an outside one. Only one read runs at a time:
     /// any number of calls during it make exactly one more check after it.
+    ///
+    /// The reads in [`Self::catch_up`] start after the check, or at once when it
+    /// cannot run.
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
         let app_busy = self.ref_action_running
             || self.network.is_some()
@@ -1614,6 +1628,7 @@ impl RepositoryView {
         match check_start(app_busy, self.baseline_in_flight) {
             CheckStart::Skip => {
                 self.check_wanted = true;
+                self.start_catch_up(cx);
                 return;
             }
             CheckStart::Defer => {
@@ -1623,6 +1638,7 @@ impl RepositoryView {
             CheckStart::Run => {}
         }
         let Ok(git) = self.git.clone() else {
+            self.start_catch_up(cx);
             return;
         };
         if self.check_reading {
@@ -1646,8 +1662,15 @@ impl RepositoryView {
             this.update(cx, |view, cx| {
                 view.check_reading = false;
                 let again = std::mem::take(&mut view.check_again);
-                let asked_again = new
-                    .is_some_and(|new| view.apply_check(new, generation, baseline_generation, cx));
+                let asked_again = match new {
+                    Some(new) => view.apply_check(new, generation, baseline_generation, again, cx),
+                    None => {
+                        if !again {
+                            view.start_catch_up(cx);
+                        }
+                        false
+                    }
+                };
                 if again && !asked_again {
                     view.check_external_changes(cx);
                 }
@@ -1658,12 +1681,14 @@ impl RepositoryView {
     }
 
     /// Handles the fingerprint a check read, given the generations when it
-    /// started. Returns whether it has asked for another check itself.
+    /// started. `repeats` says that another check follows this one. Returns
+    /// whether it has asked for another check itself.
     fn apply_check(
         &mut self,
         new: Fingerprint,
         generation: u64,
         baseline_generation: u64,
+        repeats: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         match check_outcome(
@@ -1696,7 +1721,31 @@ impl RepositoryView {
             self.changes
                 .update(cx, |changes, cx| changes.refresh_quiet(cx));
         }
+        self.catch_up.lists &= decision.refs.is_none();
+        self.catch_up.status &= !decision.changes;
+        if !repeats {
+            self.start_catch_up(cx);
+        }
         false
+    }
+
+    /// Starts the reads still owed. A parked view keeps them: [`Self::resume`]
+    /// asks for all of them again.
+    fn start_catch_up(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
+        let owed = std::mem::take(&mut self.catch_up);
+        if owed.lists {
+            self.worktrees_model
+                .update(cx, |worktrees, cx| worktrees.reload_quiet(cx));
+            // Re-reads the sidebar lists and remotes and runs the hosting sync.
+            self.refresh_quiet_with(hosting_status::INTERNAL_RELOAD, cx);
+        }
+        if owed.status {
+            self.changes
+                .update(cx, |changes, cx| changes.refresh_quiet(cx));
+        }
     }
 
     /// Starts the file watcher for `root` once per root (never in tests: the
@@ -11386,6 +11435,127 @@ mod tests {
         view.read_with(&cx, |view, _| {
             assert!(!view.check_reading && !view.check_again && !view.check_wanted);
         });
+    }
+
+    /// Worktree, sidebar and status reads started so far.
+    fn all_read_counts(
+        view: &Entity<RepositoryView>,
+        cx: &gpui::VisualTestContext,
+    ) -> (usize, usize, usize) {
+        let (worktrees, sidebar) = read_counts(view, cx);
+        let status = view.read_with(cx, |view, cx| view.changes.read(cx).reads());
+        (worktrees, sidebar, status)
+    }
+
+    fn reads_since(
+        before: (usize, usize, usize),
+        view: &Entity<RepositoryView>,
+        cx: &gpui::VisualTestContext,
+    ) -> (usize, usize, usize) {
+        let after = all_read_counts(view, cx);
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+    }
+
+    fn park_and_resume(
+        view: &Entity<RepositoryView>,
+        cx: &mut gpui::VisualTestContext,
+        while_parked: impl FnOnce(),
+    ) {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.park(window, cx)));
+        while_parked();
+        cx.update(|window, cx| view.update(cx, |view, cx| view.resume(window, cx)));
+    }
+
+    #[gpui::test]
+    fn one_resume_reads_each_view_once(cx: &mut gpui::TestAppContext) {
+        for (name, commit_while_parked) in
+            [("resume-reads-commit", true), ("resume-reads-idle", false)]
+        {
+            let repo = crate::test_support::TempRepo::new(name);
+            commit(repo.path(), "a.txt", "one\n");
+            let (mut cx, view) = open_repo_view(&repo, cx);
+            let before = all_read_counts(&view, &cx);
+
+            park_and_resume(&view, &mut cx, || {
+                if commit_while_parked {
+                    outside_commit(repo.path());
+                }
+            });
+            cx.run_until_parked();
+
+            assert_eq!(reads_since(before, &view, &cx), (1, 1, 1), "{name}");
+            let commits = if commit_while_parked { 2 } else { 1 };
+            assert_eq!(commit_count(&view, &cx), commits, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    fn one_activation_after_an_outside_commit_reads_the_status_once(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("activation-reads");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let before = all_read_counts(&view, &cx);
+
+        // A new file, so the check sees the index change as well.
+        commit(repo.path(), "b.txt", "two\n");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.note_fetched();
+                // Opening the window has used up the status throttle.
+                view.last_quiet_changes = None;
+                view.on_window_activated(window, cx);
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(reads_since(before, &view, &cx).2, 1);
+        assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    #[gpui::test]
+    fn a_resume_during_a_job_reads_at_once(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("resume-reads-job");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let before = all_read_counts(&view, &cx);
+
+        view.update(&mut cx, |view, cx| view.set_bulk_running(true, cx));
+        park_and_resume(&view, &mut cx, || {});
+
+        assert_eq!(reads_since(before, &view, &cx), (1, 1, 1));
+    }
+
+    /// A second check asked for while the first one reads: the owed reads wait
+    /// for the second one and are still made once.
+    #[gpui::test]
+    fn a_repeated_check_keeps_the_owed_reads(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("resume-reads-repeat");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let before = all_read_counts(&view, &cx);
+
+        park_and_resume(&view, &mut cx, || {});
+        view.update(&mut cx, |view, cx| view.check_external_changes(cx));
+        assert_eq!(reads_since(before, &view, &cx), (0, 0, 0));
+        cx.run_until_parked();
+
+        assert_eq!(reads_since(before, &view, &cx), (1, 1, 1));
+    }
+
+    /// A check overtaken by a re-baseline is made again; the owed reads follow
+    /// the repeated one.
+    #[gpui::test]
+    fn a_check_overtaken_by_a_rebaseline_keeps_the_owed_reads(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("resume-reads-rebaseline");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let before = all_read_counts(&view, &cx);
+
+        park_and_resume(&view, &mut cx, || {});
+        view.update(&mut cx, |view, cx| view.rebaseline_fingerprint(cx));
+        cx.run_until_parked();
+
+        assert_eq!(reads_since(before, &view, &cx), (1, 1, 1));
     }
 
     /// A file staged in a terminal is counted by Changes after activation,
