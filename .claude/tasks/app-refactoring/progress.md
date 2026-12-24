@@ -288,3 +288,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1096, 1 ignored).
 - The implementer made part of its edits through the shell, against the step protocol; the diff was read in full.
 - Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
+
+### M4.S6 — Virtualise the Changes file lists
+- `changes_view.rs`: the three groups share one `uniform_list` path (`render_group_rows`); each group has a scroll handle and a focus handle (`FileList`) that takes the focus of a row no longer drawn; key caps and tooltips are computed once per group; the conflict menu scrolls an off-screen row into view and takes its anchor from the scroll handle, so `conflict_row_bounds` is gone.
+- Main session added, after reading the diff: an emptied list takes no focus (a second Space would have unstaged the only file) and starts at the top again after a reload, both as before; one test each, both fail without the fix.
+- Tests: eight in total. The four focus/menu ones fail without their part of the change (checked by the implementer); the virtualisation one does not compile on the old code, so it was not run there; the geometry one guards values measured on the old code.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1104, 1 ignored).
+- Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).

@@ -729,7 +729,8 @@
       "acceptance": "With 2,000 untracked files row 0 has debug_bounds and row 1,999 has none until it is scrolled to, in each of the three groups' code path; tooltips and key caps are computed once per group; after a click on a row and scrolling it out of view Space stages, Ctrl+Shift+Z asks to discard and the arrow keys move the selection; Shift+F10 on an off-screen conflicted row scrolls it into view and opens the menu at the row; an empty group, the height of the conflicts group and row geometry are as before; the existing Changes tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #1; changes_view.rs render_group, render_files, open_selected_conflict_menu, conflict_row_bounds, conflict_button_bounds, bind_keys. Read the focus trap in the design first: the key test must fail without the fallback focus. Log the Tab order change as ASSUMPTION. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S7",

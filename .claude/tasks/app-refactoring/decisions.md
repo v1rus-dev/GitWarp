@@ -86,3 +86,4 @@
 - PLAN: plan M4 — U1 also keeps the focus inside the list — the audit misses that the keys of Changes work only while a row has the focus, and a virtualised row loses it when it scrolls away.
 - PLAN: plan M4 — S11 runs the app with a throwaway profile — M1–M3 were never seen on screen, and M4 changes how four screens are drawn.
 - ASSUMPTION: only a later ref dialog drops a Create tag dialog still waiting for its remote; another modal or a repository switch in that moment does not — the wait is one `git remote` before the sidebar lists first load — bump `ref_dialog_generation` in those places too.
+- ASSUMPTION: the row buttons of Changes files that are scrolled off screen are no longer in the Tab order — accepted by the audit, the price of building only visible rows — draw all rows again in `render_group`.

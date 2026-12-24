@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    actions, canvas, div, px, uniform_list, AnyElement, App, AppContext, Bounds, Context, Div,
-    Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription, Task,
-    TextRun, UniformListScrollHandle, Window,
+    actions, canvas, div, point, px, size, uniform_list, AnyElement, App, AppContext, Bounds,
+    Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    Subscription, Task, TextRun, UniformListScrollHandle, Window,
 };
 
 use git_core::{
@@ -29,8 +29,8 @@ use ui::components::toast::{self, ToastKind};
 use ui::metrics::{FONT_MONO, FS_SM, FS_XS, MONO};
 use ui::theme::{ActiveTheme, ThemeColors};
 use ui::{
-    Banner, BannerKind, Button, ButtonSize, CountPill, FileRow, IconName, ScrollArea, Scrollbar,
-    SegmentItem, Segmented, SelectableText, Skeleton, Switch, TextArea, TextAreaEvent,
+    Banner, BannerKind, Button, ButtonSize, CountPill, FileRow, IconName, Scrollbar, SegmentItem,
+    Segmented, SelectableText, Skeleton, Switch, TextArea, TextAreaEvent,
 };
 
 use crate::conflict_editor::{self, ConflictEditor, EditorEvent};
@@ -208,6 +208,62 @@ fn bounds_probe(
     .inset_0()
 }
 
+/// The state of one group's virtualised file list.
+struct FileList {
+    scroll: UniformListScrollHandle,
+    /// Takes the focus of a row that is no longer drawn, so the row keys keep
+    /// working: a row's own focus handle dies with the row.
+    focus: FocusHandle,
+}
+
+impl FileList {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle().tab_stop(false),
+        }
+    }
+}
+
+/// The texts every row of a group shares.
+struct RowTips {
+    stage: SharedString,
+    discard: SharedString,
+}
+
+impl RowTips {
+    fn new(side: Side, cx: &App) -> Self {
+        let unstaged = side == Side::Unstaged;
+        let stage = match (
+            unstaged,
+            crate::settings_ui::keybindings::key_cap(cx, "stage"),
+        ) {
+            (true, Some(cap)) => ui::t!("changes.row.stage_with_key", cap = cap),
+            (false, Some(cap)) => ui::t!("changes.row.unstage_with_key", cap = cap),
+            (true, None) => ui::t!("changes.row.stage"),
+            (false, None) => ui::t!("changes.row.unstage"),
+        };
+        let discard = match crate::settings_ui::keybindings::key_cap(cx, "discard") {
+            Some(cap) => ui::t!("changes.row.discard_with_key", cap = cap.replace(' ', "+")),
+            None => ui::t!("changes.row.discard"),
+        };
+        Self {
+            stage: stage.to_string().into(),
+            discard: discard.to_string().into(),
+        }
+    }
+}
+
+/// The key context of a group's rows. A conflicted row also gets
+/// `changes-conflict`, for the keys that open its resolve menu.
+fn row_context(side: Side) -> &'static str {
+    if side == Side::Conflicted {
+        "changes-file changes-conflict"
+    } else {
+        "changes-file"
+    }
+}
+
 /// One consistent read of the work tree.
 #[derive(Debug)]
 pub struct Snapshot {
@@ -274,9 +330,8 @@ pub struct ChangesView {
     confirming_abort: bool,
     /// "Keep merging" of the abort confirm: focused when the confirm opens.
     keep_focus: FocusHandle,
-    /// Painted bounds of the conflicted rows (by index) and of their "…"
-    /// buttons, to anchor the resolve menu.
-    conflict_row_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Painted bounds of the drawn conflicted rows' "…" buttons (by index),
+    /// to anchor the resolve menu.
     conflict_button_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// The conflict editor, while it replaces the lists and the diff.
     editor: Option<(Entity<ConflictEditor>, Subscription)>,
@@ -284,9 +339,10 @@ pub struct ChangesView {
     /// next paint so its keys keep working.
     refocus: bool,
     focus: FocusHandle,
-    conflicts_scroll: ScrollHandle,
-    unstaged_scroll: ScrollHandle,
-    staged_scroll: ScrollHandle,
+    conflicts_list: FileList,
+    unstaged_list: FileList,
+    staged_list: FileList,
+    _focus_lost: Subscription,
     diff_scroll: UniformListScrollHandle,
     mono_cell: Pixels,
     layout: DiffLayout,
@@ -325,6 +381,7 @@ impl ChangesView {
             .try_global::<crate::AppSettings>()
             .map(|state| state.settings.diff_layout)
             .unwrap_or_default();
+        let focus_lost = cx.on_focus_lost(window, Self::restore_list_focus);
         let mut view = Self {
             path,
             git,
@@ -355,14 +412,14 @@ impl ChangesView {
             prefill: None,
             confirming_abort: false,
             keep_focus: cx.focus_handle().tab_stop(true),
-            conflict_row_bounds: Rc::default(),
             conflict_button_bounds: Rc::default(),
             editor: None,
             refocus: false,
             focus: cx.focus_handle().tab_stop(false),
-            conflicts_scroll: ScrollHandle::new(),
-            unstaged_scroll: ScrollHandle::new(),
-            staged_scroll: ScrollHandle::new(),
+            conflicts_list: FileList::new(cx),
+            unstaged_list: FileList::new(cx),
+            staged_list: FileList::new(cx),
+            _focus_lost: focus_lost,
             diff_scroll: UniformListScrollHandle::new(),
             mono_cell,
             layout,
@@ -373,6 +430,31 @@ impl ChangesView {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    fn file_list(&self, side: Side) -> &FileList {
+        match side {
+            Side::Conflicted => &self.conflicts_list,
+            Side::Unstaged => &self.unstaged_list,
+            Side::Staged => &self.staged_list,
+        }
+    }
+
+    /// Hands the focus of a row that is gone (scrolled off screen, or no
+    /// longer listed) to its group's list.
+    fn restore_list_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = window.focus_lost_restore_target(cx) else {
+            return;
+        };
+        // An emptied list takes no focus: its keys would act on a selection
+        // that moved to another group.
+        let status = self.status();
+        if SIDES.into_iter().any(|side| {
+            self.file_list(side).focus == target
+                && status.is_some_and(|status| !files_of(status, side).is_empty())
+        }) {
+            window.focus(&target, cx);
+        }
     }
 
     /// The status once loaded; `None` while loading or after a failure, so the
@@ -396,6 +478,7 @@ impl ChangesView {
             _ => ChangeCounts::default(),
         };
         self.state = state;
+        self.conflict_button_bounds.borrow_mut().clear();
     }
 
     fn last_arc(&self) -> Option<Arc<WorkingStatus>> {
@@ -1386,13 +1469,39 @@ impl ChangesView {
         let Some(path) = self.file(selection).map(|file| file.path.clone()) else {
             return;
         };
-        let bounds = self
-            .conflict_row_bounds
-            .borrow()
-            .get(&selection.index)
-            .copied();
+        let bounds = self.reveal_conflict_row(selection.index, cx);
         let anchor = anchor_or_pointer(bounds, window);
         self.open_conflict_menu(path, anchor, window, cx);
+    }
+
+    /// Where the conflicted row `index` is, or will be once a row off screen
+    /// is scrolled to the nearest edge (applied at the next paint). `None`
+    /// before the list was first painted.
+    fn reveal_conflict_row(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let row_height = cx.theme().row_height;
+        let scroll = &self.conflicts_list.scroll;
+        let (list, offset) = {
+            let state = scroll.0.borrow();
+            (state.base_handle.bounds(), state.base_handle.offset())
+        };
+        if list.size.height <= px(0.) {
+            return None;
+        }
+        let top = list.top() + row_height * index as f32 + offset.y;
+        let lowest = (list.bottom() - row_height).max(list.top());
+        let top_on_screen = top.clamp(list.top(), lowest);
+        if top_on_screen != top {
+            scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+        Some(Bounds::new(
+            point(list.left(), top_on_screen),
+            size(list.size.width, row_height),
+        ))
     }
 
     /// The menu of the conflicted `path`: take a side, or mark it resolved.
@@ -1856,15 +1965,12 @@ impl ChangesView {
             StatusState::Loaded(status) => status.clone(),
             _ => Arc::default(),
         };
-        let (conflicted, unstaged, staged) = (&status.conflicted, &status.unstaged, &status.staged);
-        if !conflicted.is_empty() {
+        if !status.conflicted.is_empty() {
             panel = panel.child(self.render_group(
                 Side::Conflicted,
                 ui::t!("changes.group.conflicts"),
-                conflicted,
                 SharedString::default(),
-                self.conflicts_scroll.clone(),
-                view.clone(),
+                status.clone(),
                 cx,
             ));
         }
@@ -1872,47 +1978,38 @@ impl ChangesView {
             .child(self.render_group(
                 Side::Unstaged,
                 ui::t!("changes.group.unstaged"),
-                unstaged,
                 ui::t!("changes.group.unstaged_empty"),
-                self.unstaged_scroll.clone(),
-                view.clone(),
+                status.clone(),
                 cx,
             ))
             .child(self.render_group(
                 Side::Staged,
                 ui::t!("changes.group.staged"),
-                staged,
                 ui::t!("changes.group.staged_empty"),
-                self.staged_scroll.clone(),
-                view,
+                status,
                 cx,
             ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_group(
+    /// The rows of one group in `range`, for the virtualised list.
+    fn render_group_rows(
         &mut self,
         side: Side,
-        title: SharedString,
         files: &[WorkingFile],
-        empty: SharedString,
-        scroll: ScrollHandle,
-        view: Entity<Self>,
+        tips: &RowTips,
+        range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let colors = cx.theme().colors;
+    ) -> Vec<Div> {
         let busy = self.busy;
-        let has_conflicts = self.conflicted_count() > 0;
-        let conflict_row_bounds = self.conflict_row_bounds.clone();
+        let view = cx.entity();
         let conflict_button_bounds = self.conflict_button_bounds.clone();
-        let all_view = view.clone();
-        let all_label = match side {
-            Side::Unstaged | Side::Conflicted => ui::t!("changes.group.stage_all"),
-            Side::Staged => ui::t!("changes.group.unstage_all"),
-        };
+        // A row that is not drawn now must not leave its bounds behind.
+        if side == Side::Conflicted {
+            conflict_button_bounds.borrow_mut().clear();
+        }
         let side_name = side_id(side);
-        let mut rows = Vec::with_capacity(files.len());
-        for (index, file) in files.iter().enumerate() {
+        let mut rows = Vec::with_capacity(range.len());
+        for (index, file) in files.iter().enumerate().skip(range.start).take(range.len()) {
             let selected = self.selection == Some(Selection { side, index });
             let status = status_letter(file);
             let path = file.path.clone();
@@ -1927,15 +2024,6 @@ impl ChangesView {
                 IconName::Plus
             } else {
                 IconName::Minus
-            };
-            let stage_tip = match (
-                side == Side::Unstaged,
-                crate::settings_ui::keybindings::key_cap(cx, "stage"),
-            ) {
-                (true, Some(cap)) => ui::t!("changes.row.stage_with_key", cap = cap),
-                (false, Some(cap)) => ui::t!("changes.row.unstage_with_key", cap = cap),
-                (true, None) => ui::t!("changes.row.stage"),
-                (false, None) => ui::t!("changes.row.unstage"),
             };
             if side == Side::Conflicted {
                 let menu_view = view.clone();
@@ -1969,7 +2057,7 @@ impl ChangesView {
                     Button::ghost(format!("stage-{side:?}-{index}"))
                         .size(ButtonSize::Xs)
                         .icon_only(stage_icon)
-                        .tooltip(stage_tip)
+                        .tooltip(tips.stage.clone())
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
                             stage_view.update(cx, |view, cx| view.stage_file(side, index, cx));
@@ -1981,15 +2069,7 @@ impl ChangesView {
                     Button::ghost(format!("discard-{side:?}-{index}"))
                         .size(ButtonSize::Xs)
                         .icon_only(IconName::Undo)
-                        .tooltip(
-                            match crate::settings_ui::keybindings::key_cap(cx, "discard") {
-                                Some(cap) => ui::t!(
-                                    "changes.row.discard_with_key",
-                                    cap = cap.replace(' ', "+")
-                                ),
-                                None => ui::t!("changes.row.discard"),
-                            },
-                        )
+                        .tooltip(tips.discard.clone())
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
                             let confirm = cx
@@ -2010,60 +2090,95 @@ impl ChangesView {
             let debug_id = format!("changes-{side_name}-{index}");
             let menu_view = view.clone();
             let menu_path = file.path.clone();
-            let row_slot = conflict_row_bounds.clone();
             rows.push(
+                // A uniform_list does not stretch its items: the full-width
+                // wrapper holds the row and its side margins.
                 div()
+                    .w_full()
                     .debug_selector(move || debug_id.clone())
-                    // A conflicted row also gets `changes-conflict`, for the
-                    // keys that open its resolve menu.
-                    .key_context(if side == Side::Conflicted {
-                        "changes-file changes-conflict"
-                    } else {
-                        "changes-file"
-                    })
+                    .key_context(row_context(side))
                     .when(side == Side::Conflicted, |this| {
-                        this.relative()
-                            .child(bounds_probe(row_slot, index))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                move |event: &MouseDownEvent, window, cx| {
-                                    let position = event.position;
-                                    let path = menu_path.clone();
-                                    menu_view.update(cx, |view, cx| {
-                                        view.select(Side::Conflicted, index, cx);
-                                        view.open_conflict_menu(
-                                            path,
-                                            MenuAnchor::Pointer(position),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            )
+                        this.on_mouse_down(
+                            MouseButton::Right,
+                            move |event: &MouseDownEvent, window, cx| {
+                                let position = event.position;
+                                let path = menu_path.clone();
+                                menu_view.update(cx, |view, cx| {
+                                    view.select(Side::Conflicted, index, cx);
+                                    view.open_conflict_menu(
+                                        path,
+                                        MenuAnchor::Pointer(position),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
                     })
                     .child(row.on_click(move |_, _, cx| {
                         select_view.update(cx, |view, cx| view.select(side, index, cx));
                     })),
             );
         }
+        rows
+    }
 
-        let list = if files.is_empty() {
+    /// One group: its header and the virtualised list of its files.
+    fn render_group(
+        &mut self,
+        side: Side,
+        title: SharedString,
+        empty: SharedString,
+        status: Arc<WorkingStatus>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = cx.theme().colors;
+        let busy = self.busy;
+        let has_conflicts = self.conflicted_count() > 0;
+        let all_view = cx.entity();
+        let all_label = match side {
+            Side::Unstaged | Side::Conflicted => ui::t!("changes.group.stage_all"),
+            Side::Staged => ui::t!("changes.group.unstage_all"),
+        };
+        let count = files_of(&status, side).len();
+        let list = self.file_list(side);
+        let (scroll, list_focus) = (list.scroll.clone(), list.focus.clone());
+        let root_focus = self.focus.clone();
+        let body = if count == 0 {
+            // A list that was emptied, also by a reload, starts at the top again.
+            scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.), px(0.)));
             div()
                 .px(px(16.))
                 .py(px(10.))
                 .text_size(FS_SM)
                 .text_color(colors.muted)
                 .child(empty)
-                .into_any_element()
         } else {
+            let tips = RowTips::new(side, cx);
+            let rows = uniform_list(
+                SharedString::from(format!("changes-scroll-{side:?}")),
+                count,
+                cx.processor(move |view, range, _, cx| {
+                    view.render_group_rows(side, files_of(&status, side), &tips, range, cx)
+                }),
+            )
+            .track_scroll(&scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full();
             div()
-                .w_full()
+                .size_full()
                 .flex()
-                .flex_col()
-                .children(rows)
-                .into_any_element()
+                .child(rows)
+                .child(Scrollbar::uniform(
+                    SharedString::from(format!("changes-scroll-{side:?}-bar")),
+                    scroll,
+                ))
         };
-        let count = files.len();
         let conflicts = side == Side::Conflicted;
         let stage_all = Button::new(format!("stage-all-{side:?}"))
             .size(ButtonSize::Small)
@@ -2103,7 +2218,23 @@ impl ChangesView {
                     .child(div().flex_1())
                     .when(!conflicts, |this| this.child(stage_all)),
             )
-            .child(ScrollArea::new(format!("changes-scroll-{side:?}"), scroll).child(list))
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .track_focus(&list_focus)
+                    .key_context(row_context(side))
+                    // A click beside the rows focuses the view, as it did
+                    // before the list could hold the focus.
+                    .on_any_mouse_down(move |_, window, cx| {
+                        if !window.default_prevented() {
+                            window.focus(&root_focus, cx);
+                            window.prevent_default();
+                        }
+                    })
+                    .child(body),
+            )
     }
 
     fn render_diff(&mut self, pane_width: f32, colors: ThemeColors, cx: &mut Context<Self>) -> Div {
@@ -3907,6 +4038,246 @@ mod tests {
             assert_eq!(view.staged_count(), 1, "Space did not stage the file");
             assert_eq!(view.unstaged_count(), 0);
         });
+    }
+
+    /// Row geometry as measured before the lists were virtualised.
+    #[gpui::test]
+    fn virtualised_rows_keep_their_geometry(cx: &mut gpui::TestAppContext) {
+        let repo = conflicted_a_txt("changes-row-geometry");
+        write(repo.path(), "u1.txt", "u\n");
+        write(repo.path(), "u2.txt", "u\n");
+        write(repo.path(), "s1.txt", "s\n");
+        git(repo.path(), &["add", "s1.txt"]);
+        let (mut cx, _view) = open_changes(&repo, cx);
+        for (id, top) in [
+            ("changes-conflicted-0", 101.),
+            ("changes-unstaged-0", 162.),
+            ("changes-unstaged-1", 188.),
+            ("changes-staged-0", 460.),
+        ] {
+            let row = cx.debug_bounds(id).expect(id);
+            assert_eq!(row.origin, point(px(0.), px(top)), "{id}");
+            assert_eq!(row.size, size(px(299.), px(26.)), "{id}");
+        }
+    }
+
+    /// Scrolls one group's list until row `index` is at the bottom edge.
+    fn scroll_group(
+        cx: &mut gpui::VisualTestContext,
+        view: &Entity<ChangesView>,
+        side: Side,
+        index: usize,
+    ) {
+        view.update(cx, |view, cx| {
+            view.file_list(side)
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Bottom);
+            cx.notify();
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn only_the_visible_rows_of_every_group_are_built(cx: &mut gpui::TestAppContext) {
+        let repo = conflicted_files("changes-virtual", 12);
+        for n in 0..2000 {
+            write(repo.path(), &format!("u{n:04}.txt"), "u\n");
+        }
+        for n in 0..100 {
+            write(repo.path(), &format!("s{n:03}.txt"), "s\n");
+        }
+        git(repo.path(), &["add", "s*.txt"]);
+        let (mut cx, view) = open_changes(&repo, cx);
+        for (side, first, last, index) in [
+            (
+                Side::Conflicted,
+                "changes-conflicted-0",
+                "changes-conflicted-11",
+                11,
+            ),
+            (
+                Side::Unstaged,
+                "changes-unstaged-0",
+                "changes-unstaged-1999",
+                1999,
+            ),
+            (Side::Staged, "changes-staged-0", "changes-staged-99", 99),
+        ] {
+            assert!(cx.debug_bounds(first).is_some(), "{first} not drawn");
+            assert!(cx.debug_bounds(last).is_none(), "{last} was built");
+            scroll_group(&mut cx, &view, side, index);
+            assert!(cx.debug_bounds(last).is_some(), "{last} not scrolled to");
+            assert!(cx.debug_bounds(first).is_none(), "{first} still built");
+        }
+    }
+
+    /// Clicks the first unstaged row of 100 untracked files and scrolls it out
+    /// of view.
+    fn click_and_scroll_away(
+        name: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        crate::test_support::TempRepo,
+        gpui::VisualTestContext,
+        Entity<ChangesView>,
+    ) {
+        let repo = crate::test_support::TempRepo::new(name);
+        write(repo.path(), "base.txt", "base\n");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        for n in 0..100 {
+            write(repo.path(), &format!("u{n:03}.txt"), "u\n");
+        }
+        let (mut cx, view) = open_changes(&repo, cx);
+        let row = cx.debug_bounds("changes-unstaged-0").expect("the row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        scroll_group(&mut cx, &view, Side::Unstaged, 99);
+        assert!(cx.debug_bounds("changes-unstaged-0").is_none());
+        (repo, cx, view)
+    }
+
+    #[gpui::test]
+    fn space_stages_a_selected_row_scrolled_out_of_view(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = click_and_scroll_away("changes-offscreen-space", cx);
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            let status = view.status().expect("loaded");
+            assert_eq!(status.staged.len(), 1, "Space did not stage the file");
+            assert_eq!(status.staged[0].path, "u000.txt");
+        });
+    }
+
+    #[gpui::test]
+    fn discard_and_arrow_keys_work_for_a_row_scrolled_out_of_view(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = click_and_scroll_away("changes-offscreen-keys", cx);
+        cx.simulate_keystrokes("secondary-shift-z");
+        cx.run_until_parked();
+        let first = Selection {
+            side: Side::Unstaged,
+            index: 0,
+        };
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.confirming_discard, Some(first));
+        });
+        cx.simulate_keystrokes("down down");
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.selection, Some(Selection { index: 2, ..first }));
+        });
+        cx.simulate_keystrokes("up");
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.selection, Some(Selection { index: 1, ..first }));
+        });
+    }
+
+    /// Only a row holds the row keys: a click beside the rows leaves them off.
+    #[gpui::test]
+    fn a_click_beside_the_rows_does_not_arm_the_row_keys(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_edited("changes-click-beside", cx);
+        let row = cx.debug_bounds("changes-unstaged-0").expect("the row");
+        cx.simulate_click(
+            point(row.center().x, row.bottom() + px(40.)),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert_eq!(view.staged_count(), 0));
+    }
+
+    #[gpui::test]
+    fn shift_f10_on_an_offscreen_conflict_scrolls_it_into_view(cx: &mut gpui::TestAppContext) {
+        let repo = conflicted_files("changes-offscreen-menu", 12);
+        let (mut cx, view) = open_changes(&repo, cx);
+        let row = cx.debug_bounds("changes-conflicted-0").expect("the row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        scroll_group(&mut cx, &view, Side::Conflicted, 11);
+        assert!(cx.debug_bounds("changes-conflicted-0").is_none());
+
+        cx.simulate_keystrokes("shift-f10");
+        for _ in 0..4 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.debug_bounds("changes-conflicted-0"),
+            Some(row),
+            "the row was not scrolled into view"
+        );
+        cx.update(|window, cx| {
+            assert_eq!(ui::overlay::layer_count(window, cx), 1, "no menu opened");
+        });
+    }
+
+    /// A merge that stops with `count` conflicted files.
+    #[gpui::test]
+    fn space_twice_on_the_only_file_stages_it_once(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("changes-space-only-file");
+        write(repo.path(), "base.txt", "base\n");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        write(repo.path(), "only.txt", "o\n");
+        let (mut cx, view) = open_changes(&repo, cx);
+        let row = cx.debug_bounds("changes-unstaged-0").expect("the row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.simulate_keystrokes("space");
+            cx.run_until_parked();
+        }
+        view.update(&mut cx, |view, _| {
+            assert_eq!((view.unstaged_count(), view.staged_count()), (0, 1));
+        });
+    }
+
+    #[gpui::test]
+    fn a_reload_puts_a_scrolled_list_back_at_the_top(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = click_and_scroll_away("changes-reload-scroll", cx);
+        let status = view.update(&mut cx, |view, cx| {
+            let status = view.last_arc().expect("a loaded status");
+            view.set_state(StatusState::Loading(Some(status.clone())));
+            cx.notify();
+            status
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        view.update(&mut cx, |view, cx| {
+            view.set_state(StatusState::Loaded(status));
+            cx.notify();
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("changes-unstaged-0").is_some());
+    }
+
+    fn conflicted_files(name: &str, count: usize) -> crate::test_support::TempRepo {
+        let repo = crate::test_support::TempRepo::new(name);
+        let dir = repo.path();
+        git(dir, &["config", "core.autocrlf", "false"]);
+        let write_all = |content: &str| {
+            for n in 0..count {
+                write(dir, &format!("c{n:02}.txt"), content);
+            }
+        };
+        write_all("base\n");
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        git(dir, &["branch", "side"]);
+        write_all("one\n");
+        git(dir, &["commit", "-q", "-am", "main"]);
+        git(dir, &["switch", "-q", "side"]);
+        write_all("two\n");
+        git(dir, &["commit", "-q", "-am", "side"]);
+        git(dir, &["switch", "-q", "main"]);
+        let outcome = Repo::open(crate::test_support::git(), dir)
+            .unwrap()
+            .merge("side", git_core::MergeType::FastForwardIfPossible)
+            .unwrap();
+        assert!(matches!(outcome, git_core::MergeOutcome::Stopped { .. }));
+        repo
     }
 
     #[gpui::test]
