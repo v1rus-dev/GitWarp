@@ -136,8 +136,9 @@
       "acceptance": "Partial staging stores the bytes git add would store: CRLF kept with core.autocrlf=false, LF with core.autocrlf=true or .gitattributes text=auto, for tracked and untracked files; non-UTF-8 content is refused and the index is unchanged; rendered diff text has no CR",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #4 step 1; status.rs, diff.rs, changes_view.rs; read audit/red-team-m1.md gaps 3, 8",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M1.S5",

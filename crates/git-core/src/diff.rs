@@ -4,6 +4,8 @@
 //! parsers are free functions so the `-z` output formats can be tested
 //! without a repository.
 
+use std::borrow::Cow;
+
 use crate::{check_output, Error, Oid, Repo, Result};
 
 /// How a diff treats whitespace-only changes.
@@ -157,8 +159,11 @@ pub struct DiffLine {
     pub kind: LineKind,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
-    /// The line without its trailing newline or its `+`/`-`/` ` marker.
+    /// The line without its line ending or its `+`/`-`/` ` marker.
     pub text: String,
+    /// A `\r` followed the text. It is kept apart so it is never shown, but a
+    /// patch built from this line can restore it.
+    pub cr: bool,
     /// Whether git printed `\ No newline at end of file` after this line.
     pub no_newline: bool,
 }
@@ -182,6 +187,14 @@ pub struct FileDiff {
     pub path: String,
     /// Git considers the content binary: there are no hunks to show.
     pub binary: bool,
+    /// The text of the hunks is not exactly what git would store (it is not
+    /// UTF-8, or git could not convert the file), so no patch can be built
+    /// from it.
+    pub lossy: bool,
+    /// The whitespace changes this diff leaves out.
+    pub whitespace: DiffWhitespace,
+    /// The mode of a new file (`100644`, `100755`, `120000`).
+    pub new_file_mode: Option<String>,
     pub hunks: Vec<Hunk>,
 }
 
@@ -502,10 +515,14 @@ pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<NamedFile>> {
 
 /// Parses one file's unified patch.
 pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
-    let text = String::from_utf8_lossy(raw);
-    if text.lines().count() > LINE_CAP {
+    if raw.split_inclusive(|byte| *byte == b'\n').count() > LINE_CAP {
         return Err(Error::TooLarge { what: "diff" });
     }
+    parse_patch_uncapped(raw)
+}
+
+/// [`parse_patch`] for a patch whose size the caller has already limited.
+pub(crate) fn parse_patch_uncapped(raw: &[u8]) -> Result<FileDiff> {
     let mut diff = FileDiff::default();
     // The paths in the `diff --git` header are only a fallback for a patch
     // whose `+++`/`---` lines are absent (a binary file).
@@ -514,10 +531,20 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
     // Inside a hunk an added line can itself start with `+++ ` (or a removed
     // line with `--- `), which must not be mistaken for a file header.
     let mut in_hunk = false;
+    // The numbers the next old-side and new-side lines get.
+    let (mut old_next, mut new_next) = (0, 0);
 
-    for line in text.split_inclusive('\n') {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let (line, cr) = match line.strip_suffix(b"\r") {
+            Some(line) => (line, true),
+            None => (line, false),
+        };
+        // Decoded line by line: git may cut the section text of a hunk header
+        // inside a character, which says nothing about the content.
+        let line = String::from_utf8_lossy(line);
+        let replaced = matches!(line, Cow::Owned(_));
+        let line = line.as_ref();
         if line.starts_with("diff --git ") {
             in_hunk = false;
             if let Some((a, b)) = parse_diff_git_header(line) {
@@ -534,6 +561,8 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
             if rest != "/dev/null" {
                 path = Some(strip_ab_prefix(rest));
             }
+        } else if let (false, Some(mode)) = (in_hunk, line.strip_prefix("new file mode ")) {
+            diff.new_file_mode = Some(mode.to_owned());
         } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
             diff.binary = true;
         } else if let Some(header) = line.strip_prefix("@@ ") {
@@ -541,6 +570,7 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
             let header = format!("@@ {header}");
             let (old_start, old_count, new_start, new_count) =
                 parse_hunk_header(&header).ok_or(Error::Parse("hunk header"))?;
+            (old_next, new_next) = (old_start, new_start);
             diff.hunks.push(Hunk {
                 header,
                 old_start,
@@ -560,33 +590,17 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
                 Some('-') => (LineKind::Removed, &line[1..]),
                 _ => continue,
             };
-            let old_line = match kind {
-                LineKind::Added => None,
-                _ => Some(
-                    hunk.old_start
-                        + hunk
-                            .lines
-                            .iter()
-                            .filter(|line| line.kind != LineKind::Added)
-                            .count() as u32,
-                ),
-            };
-            let new_line = match kind {
-                LineKind::Removed => None,
-                _ => Some(
-                    hunk.new_start
-                        + hunk
-                            .lines
-                            .iter()
-                            .filter(|line| line.kind != LineKind::Removed)
-                            .count() as u32,
-                ),
-            };
+            diff.lossy |= replaced;
+            let old_line = (kind != LineKind::Added).then_some(old_next);
+            let new_line = (kind != LineKind::Removed).then_some(new_next);
+            old_next += u32::from(old_line.is_some());
+            new_next += u32::from(new_line.is_some());
             hunk.lines.push(DiffLine {
                 kind,
                 old_line,
                 new_line,
                 text: text.to_string(),
+                cr,
                 no_newline: false,
             });
         }
@@ -813,6 +827,30 @@ mod tests {
             ]
         );
         assert!(hunk.lines[4].no_newline);
+    }
+
+    #[test]
+    fn a_carriage_return_is_recorded_but_not_part_of_the_text() {
+        let diff = parse_patch(b"@@ -1,2 +1,2 @@\n a\r\n-b\n+b\r\n").unwrap();
+        let lines: Vec<_> = diff.hunks[0]
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.cr))
+            .collect();
+        assert_eq!(lines, [("a", true), ("b", false), ("b", true)]);
+        assert!(!diff.lossy);
+    }
+
+    #[test]
+    fn only_undecodable_content_makes_a_diff_lossy() {
+        // A replacement character in the file itself is ordinary text.
+        let valid = parse_patch("@@ -1 +1 @@\n-a\n+\u{FFFD}\n".as_bytes()).unwrap();
+        assert!(!valid.lossy);
+        let latin1 = parse_patch(b"@@ -1 +1 @@\n-a\n+caf\xe9\n").unwrap();
+        assert!(latin1.lossy);
+        // Git cuts a long section name at a byte count.
+        let cut = parse_patch(b"@@ -1 +1 @@ fn \xd0\n-a\n+b\n").unwrap();
+        assert!(!cut.lossy);
     }
 
     #[test]

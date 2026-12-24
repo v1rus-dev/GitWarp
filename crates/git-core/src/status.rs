@@ -365,7 +365,18 @@ impl ScratchIndex {
         );
     }
 
-    fn try_copy(repo: &Repo, original: &Path) -> std::io::Result<Self> {
+    /// An index a command may add entries to: a copy of the real one, or an
+    /// empty one in a fresh repository. Unlike [`Self::copy_of`] a failure is
+    /// an error, since the command must never run on the real index.
+    fn for_writing(repo: &Repo) -> Result<Self> {
+        match Self::try_copy(repo, &repo.git_dir().join("index")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::unused(repo)),
+            copy => copy.map_err(Error::Io),
+        }
+    }
+
+    /// A guard for a scratch path where no file exists yet.
+    fn unused(repo: &Repo) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let copy = repo.git_dir().join(format!(
@@ -373,8 +384,12 @@ impl ScratchIndex {
             std::process::id(),
             unix_now()
         ));
+        Self(copy)
+    }
+
+    fn try_copy(repo: &Repo, original: &Path) -> std::io::Result<Self> {
         // The guard exists before the copy, so Drop removes a partly written one.
-        let scratch = Self(copy);
+        let scratch = Self::unused(repo);
         fs::copy(original, &scratch.0)?;
         // Keep the original's mtime: git decides which entries are "racily clean" (same
         // second as the index was written, so their stat data proves nothing) by comparing
@@ -600,6 +615,7 @@ pub(crate) fn stage_selection(
     diff: &FileDiff,
     picks: &[HunkPick],
 ) -> Result<()> {
+    ensure_exact(file, diff)?;
     let patch = build_patch(file, diff, picks).ok_or(Error::Parse("patch selection"))?;
     apply_patch(repo, &patch, true, false)
 }
@@ -611,8 +627,20 @@ pub(crate) fn unstage_selection(
     diff: &FileDiff,
     picks: &[HunkPick],
 ) -> Result<()> {
+    ensure_exact(file, diff)?;
     let patch = build_patch(file, diff, picks).ok_or(Error::Parse("patch selection"))?;
     apply_patch(repo, &patch, true, true)
+}
+
+/// Refuses a diff whose text is not the exact content: a patch built from it
+/// would write other bytes into the index.
+fn ensure_exact(file: &WorkingFile, diff: &FileDiff) -> Result<()> {
+    if diff.lossy {
+        return Err(Error::InexactDiff {
+            path: file.path.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Creates a commit from the index. Returns the new commit's id.
@@ -699,6 +727,11 @@ pub(crate) fn worktree_file(repo: &Repo, path: &str) -> Result<WorktreeFile> {
 
 /// A patch-shaped view of an untracked file: every line is an addition, so
 /// the same diff model and the same hunk controls work on it.
+///
+/// The lines are the content `git add` would store, after line-ending
+/// conversion and clean filters. When git cannot provide it as text (a
+/// read-only repository, a filter with binary output) the raw file is shown
+/// instead, marked [`FileDiff::lossy`].
 pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
     let text = match worktree_file(repo, path)? {
         WorktreeFile::Binary => {
@@ -710,6 +743,49 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
         }
         WorktreeFile::Text(text) => text,
     };
+    match converted_untracked_diff(repo, path) {
+        Ok(diff) if !diff.binary => return Ok(diff),
+        Ok(_) => {}
+        Err(error) => warn_once(
+            repo.git_dir(),
+            &format!("cannot read an untracked file through git ({error}); showing it unconverted"),
+        ),
+    }
+    Ok(raw_untracked_diff(path, text))
+}
+
+/// Lets git diff the untracked file against nothing, in a scratch index where
+/// it is marked as intended to be added.
+fn converted_untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
+    let scratch = ScratchIndex::for_writing(repo)?;
+    let mut command = literal_command(repo);
+    scratch.apply(&mut command);
+    command.args(["add", "--intent-to-add", "--", path]);
+    let out = command.output().map_err(Error::Spawn)?;
+    check_output(out, "add --intent-to-add")?;
+
+    let mut command = literal_command(repo);
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    scratch.apply(&mut command);
+    // `--text`: a file is binary here only when it holds a NUL byte, whatever
+    // its attributes say. `--no-textconv`: the stored content, not a rendering.
+    command.args(["diff", "-p", "--text", "--no-textconv", "--no-renames"]);
+    command.args(["--no-color", "--no-ext-diff", "--", path]);
+    let out = command.output().map_err(Error::Spawn)?;
+    let out = check_output(out, "diff -p")?;
+    // Limited by the size check in `worktree_file`.
+    let mut diff = crate::diff::parse_patch_uncapped(&out.stdout)?;
+    diff.path = path.to_string();
+    diff.old_path = None;
+    diff.binary = out.stdout.contains(&0);
+    for hunk in &mut diff.hunks {
+        // Git leaves out a count of one.
+        hunk.header = format!("@@ -0,0 +1,{} @@", hunk.new_count);
+    }
+    Ok(diff)
+}
+
+fn raw_untracked_diff(path: &str, text: WorktreeText) -> FileDiff {
     let mut lines: Vec<crate::DiffLine> = text
         .lines
         .into_iter()
@@ -719,6 +795,7 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
             old_line: None,
             new_line: Some(index as u32 + 1),
             text: content,
+            cr: false,
             no_newline: false,
         })
         .collect();
@@ -726,10 +803,9 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
         last.no_newline = !text.ends_with_newline;
     }
     let count = lines.len() as u32;
-    Ok(FileDiff {
+    FileDiff {
         path: path.to_string(),
-        old_path: None,
-        binary: false,
+        lossy: true,
         hunks: if count == 0 {
             Vec::new()
         } else {
@@ -742,7 +818,8 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
                 lines,
             }]
         },
-    })
+        ..FileDiff::default()
+    }
 }
 
 /// The index side of one file.
@@ -799,7 +876,9 @@ fn file_patch(
     }
     let out = command.output().map_err(Error::Spawn)?;
     let out = check_output(out, "diff -p")?;
-    crate::diff::parse_patch(&out.stdout)
+    let mut diff = crate::diff::parse_patch(&out.stdout)?;
+    diff.whitespace = options.whitespace;
+    Ok(diff)
 }
 
 /// One side's changed files, from `git diff`'s name-status and numstat.
@@ -965,45 +1044,25 @@ fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Optio
             let picked = pick.picks_line(index);
             match line.kind {
                 crate::LineKind::Context => {
-                    lines.push(' ');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
+                    push_line(&mut lines, ' ', line);
                     old_count += 1;
                     new_count += 1;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
                 }
                 crate::LineKind::Added if picked => {
-                    lines.push('+');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
+                    push_line(&mut lines, '+', line);
                     new_count += 1;
                     changed = true;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
                 }
                 crate::LineKind::Added => {}
                 crate::LineKind::Removed if picked => {
-                    lines.push('-');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
+                    push_line(&mut lines, '-', line);
                     old_count += 1;
                     changed = true;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
                 }
                 crate::LineKind::Removed => {
-                    lines.push(' ');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
+                    push_line(&mut lines, ' ', line);
                     old_count += 1;
                     new_count += 1;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
                 }
             }
         }
@@ -1028,7 +1087,10 @@ fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Optio
         quote_path("b/", new_path)
     );
     match file.kind {
-        ChangeKind::Added => patch.push_str("new file mode 100644\n"),
+        ChangeKind::Added => patch.push_str(&format!(
+            "new file mode {}\n",
+            diff.new_file_mode.as_deref().unwrap_or("100644")
+        )),
         ChangeKind::Deleted => patch.push_str("deleted file mode 100644\n"),
         _ => {}
     }
@@ -1043,6 +1105,19 @@ fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Optio
     patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
     patch.push_str(&body);
     Some(patch)
+}
+
+/// Writes one patch line with the line ending it has in the file.
+fn push_line(out: &mut String, marker: char, line: &crate::DiffLine) {
+    out.push(marker);
+    out.push_str(&line.text);
+    if line.cr {
+        out.push('\r');
+    }
+    out.push('\n');
+    if line.no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
 }
 
 /// A patch-header path: `prefix` plus `path`, quoted the way git quotes a
@@ -1151,15 +1226,14 @@ mod tests {
             old_line: None,
             new_line: None,
             text: text.to_string(),
+            cr: false,
             no_newline: false,
         }
     }
 
     fn diff(lines: Vec<DiffLine>) -> FileDiff {
         FileDiff {
-            old_path: None,
             path: "src/a.rs".into(),
-            binary: false,
             hunks: vec![Hunk {
                 header: "@@ -1,3 +1,4 @@".into(),
                 old_start: 1,
@@ -1168,6 +1242,7 @@ mod tests {
                 new_count: 4,
                 lines,
             }],
+            ..FileDiff::default()
         }
     }
 

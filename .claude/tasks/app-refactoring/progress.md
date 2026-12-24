@@ -22,3 +22,12 @@
 - Tests: 5 in `tests/ref_ops.rs`. With the old `ops.rs` restored, the three regression tests failed (operation in progress, only `sequencer` left, dirty submodule); the other two (own conflict is aborted, clean repository without commits) guard existing behaviour.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (343 passed), `cargo test -p app` (993 passed, 1 ignored).
 - Not verified: a reftable repository; the app was not run (only the error text in an existing dialog is new).
+
+### M1.S4 — Stage exact bytes
+- `diff.rs`: `DiffLine.cr` keeps a trailing `\r` out of the text; `FileDiff` gains `lossy` (hunk content is not UTF-8), `whitespace` (for M1.S5) and `new_file_mode`. Lines are decoded one by one, so a section name git cut inside a character does not count as lossy. Line numbers are now counted incrementally (was quadratic).
+- `status.rs`: `untracked_diff` shows what `git add` would store (scratch index, `add --intent-to-add`, `diff`); the real index is never used. If git cannot give text, the raw file is shown and marked `lossy`. `build_patch` restores `\r`; staging or unstaging a part of a `lossy` diff returns the new `Error::InexactDiff`.
+- `changes_view.rs` needed no change: it already shows the error text.
+- Done beyond the plan: a partly staged new file keeps its mode (executable, symlink).
+- Tests: 10 in `tests/partial_staging.rs`, 2 in `diff.rs`. On the old sources (with the new names stubbed) 6 of the 10 failed: tracked CRLF, line-ending-only change, untracked CRLF, non-UTF-8, binary filter, file mode. The other four (autocrlf, `text=auto`, clean git dir, 30,000-line file) passed there and guard existing behaviour. The 2 in `diff.rs` test new fields and were not run on the old code.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (355 passed), `cargo test -p app` (993 passed, 1 ignored), `cargo build -p app`, git 2.56.1.
+- Not verified: Windows and macOS; a real LFS or git-crypt filter; the app was not run, so the refusal message and the CRLF view were not checked on screen.
