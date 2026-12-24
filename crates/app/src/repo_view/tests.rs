@@ -1,7 +1,9 @@
 use super::layout::{label_extra_width, TOOLBAR_LABELS};
 use super::*;
 use crate::test_support::{commit_file as commit, run_git, set_settings};
+use git_core::CommitDetails;
 use gpui::px;
+use ui::metrics::DOCK_HEADER;
 
 #[test]
 fn full_message_text_is_the_raw_message() {
