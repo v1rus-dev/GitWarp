@@ -85,3 +85,4 @@
 - PLAN: plan M4 — U9 extends the set page by page instead of borrowing parents or moving to the background — measured 34 ms per run at 100,000 commits and still 24 ms with borrowed parents; the walk order makes one pass over new rows enough.
 - PLAN: plan M4 — U1 also keeps the focus inside the list — the audit misses that the keys of Changes work only while a row has the focus, and a virtualised row loses it when it scrolls away.
 - PLAN: plan M4 — S11 runs the app with a throwaway profile — M1–M3 were never seen on screen, and M4 changes how four screens are drawn.
+- ASSUMPTION: only a later ref dialog drops a Create tag dialog still waiting for its remote; another modal or a repository switch in that moment does not — the wait is one `git remote` before the sidebar lists first load — bump `ref_dialog_generation` in those places too.

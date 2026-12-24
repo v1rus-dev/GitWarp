@@ -652,7 +652,8 @@
       "acceptance": "With the sidebar lists loaded, opening Create tag starts no git process on the UI thread and offers the same remote as git_core::network::default_remote for: origin present, origin absent, no remotes; before the lists are loaded the dialog still opens, with the remote read in the background; the existing ref dialog tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #6; repo_view.rs ref_dialog_context, open_ref_dialog; network_ops::default_remote_of. Test the rule against default_remote on temporary repositories, and the not-loaded case in a gpui test. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S2",

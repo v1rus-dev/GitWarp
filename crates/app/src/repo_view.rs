@@ -565,6 +565,9 @@ pub struct RepositoryView {
     _worktree_switcher_release: Option<Subscription>,
     /// The stage 7 dialog currently open, if any.
     ref_dialog: Option<Entity<RefDialog>>,
+    /// Bumped per ref dialog; a dialog still waiting for its remote is dropped
+    /// when a later one was asked for.
+    ref_dialog_generation: u64,
     /// The Merge dialog while it is open (kept so its state outlives `open`).
     merge_dialog: Option<Entity<crate::merge_dialog::MergeDialog>>,
     /// The "Create pull request" dialog while it is open.
@@ -1279,6 +1282,7 @@ impl RepositoryView {
             worktree_switcher: None,
             _worktree_switcher_release: None,
             ref_dialog: None,
+            ref_dialog_generation: 0,
             merge_dialog: None,
             pr_dialog: None,
             pr_model,
@@ -3363,7 +3367,11 @@ impl RepositoryView {
     }
 
     /// The refs, remotes and HEAD a ref dialog needs.
-    fn ref_dialog_context(&self, kind: &RefDialogKind, cx: &Context<Self>) -> RefDialogContext {
+    fn ref_dialog_context(
+        &self,
+        default_remote: Option<String>,
+        cx: &Context<Self>,
+    ) -> RefDialogContext {
         let (refs, head_oid, branch) = {
             let history = self.history.read(cx);
             let refs = history.refs().unwrap_or(&[]).to_vec();
@@ -3387,17 +3395,6 @@ impl RepositoryView {
             .sidebar_extras
             .as_ref()
             .and_then(|extras| extras.signing_key.clone());
-        // Only the Create tag dialog pushes to a remote; other dialogs skip the
-        // git spawn on the UI thread.
-        let default_remote = if matches!(kind, RefDialogKind::CreateTag { .. }) {
-            self.git
-                .as_ref()
-                .ok()
-                .and_then(|git| Repo::open(git.clone(), &self.root).ok())
-                .and_then(|repo| git_core::network::default_remote(&repo).ok().flatten())
-        } else {
-            None
-        };
         let view = cx.entity();
         let network: crate::ref_dialog::NetworkAction = Rc::new(move |job, window, cx| {
             view.update(cx, |view, cx| view.start_network_job(job, window, cx));
@@ -3429,7 +3426,55 @@ impl RepositoryView {
         if let Some(previous) = self.ref_dialog.clone() {
             previous.update(cx, |dialog, cx| dialog.close(window, cx));
         }
-        let context = self.ref_dialog_context(&kind, cx);
+        self.ref_dialog_generation = self.ref_dialog_generation.wrapping_add(1);
+        // Only the Create tag dialog pushes to a remote.
+        if !matches!(kind, RefDialogKind::CreateTag { .. }) {
+            self.show_ref_dialog(kind, None, window, cx);
+            return;
+        }
+        if let Some(extras) = self.sidebar_extras.as_ref() {
+            let remote = network_ops::default_remote_of(&extras.remotes).map(str::to_owned);
+            self.show_ref_dialog(kind, remote, window, cx);
+            return;
+        }
+        let Ok(git) = self.git.clone() else {
+            self.show_ref_dialog(kind, None, window, cx);
+            return;
+        };
+        // The lists are not loaded yet: ask git off the UI thread.
+        let generation = self.ref_dialog_generation;
+        let root = self.root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let remote = cx
+                .background_executor()
+                .spawn(async move {
+                    Repo::open(git, &root)
+                        .and_then(|repo| git_core::network::default_remote(&repo))
+                        .unwrap_or_else(|error| {
+                            log::warn!("could not read the default remote: {error}");
+                            None
+                        })
+                })
+                .await;
+            this.update_in(cx, |view, window, cx| {
+                if generation == view.ref_dialog_generation {
+                    view.show_ref_dialog(kind, remote, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Builds and shows the dialog; `default_remote` is only for Create tag.
+    fn show_ref_dialog(
+        &mut self,
+        kind: RefDialogKind,
+        default_remote: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let context = self.ref_dialog_context(default_remote, cx);
         let change = ref_change_for_dialog(&kind);
         let view = cx.entity();
         // A removed remote must not leave its remembered account behind.
@@ -11303,6 +11348,120 @@ mod tests {
             out.status.success(),
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn the_cached_remote_rule_matches_git_core() {
+        for (name, remotes, expected) in [
+            (
+                "remote-origin",
+                &["alpha", "origin"][..],
+                Some("origin".to_owned()),
+            ),
+            (
+                "remote-other",
+                &["zeta", "alpha"][..],
+                Some("alpha".to_owned()),
+            ),
+            ("remote-none", &[][..], None),
+        ] {
+            let temp = crate::test_support::TempRepo::new(name);
+            for remote in remotes {
+                run_git(temp.path(), &["remote", "add", remote, "../nowhere"]);
+            }
+            let repo = git_core::Repo::open(crate::test_support::git(), temp.path()).unwrap();
+            let cached =
+                network_ops::default_remote_of(&repo.remotes().unwrap()).map(str::to_owned);
+            assert_eq!(cached, expected, "{name}");
+            assert_eq!(
+                cached,
+                git_core::network::default_remote(&repo).unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A repository with one commit and an `origin` remote, opened.
+    fn open_tag_repo(
+        name: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        crate::test_support::TempRepo,
+        gpui::VisualTestContext,
+        Entity<RepositoryView>,
+    ) {
+        let repo = crate::test_support::TempRepo::new(name);
+        commit(repo.path(), "a.txt", "one\n");
+        run_git(repo.path(), &["remote", "add", "origin", "../nowhere"]);
+        let (cx, view) = open_repo_view(&repo, cx);
+        (repo, cx, view)
+    }
+
+    fn open_tag_dialog(
+        view: &mut RepositoryView,
+        window: &mut Window,
+        cx: &mut Context<RepositoryView>,
+    ) {
+        let oid = view.head_oid(cx).expect("the history loaded HEAD");
+        let card = view.card_for(oid, cx);
+        view.open_ref_dialog(RefDialogKind::CreateTag { card }, window, cx);
+    }
+
+    fn offered_remote(
+        cx: &gpui::VisualTestContext,
+        view: &Entity<RepositoryView>,
+    ) -> Option<String> {
+        let dialog = view
+            .read_with(cx, |view, _| view.ref_dialog.clone())
+            .expect("the tag dialog opened");
+        dialog.read_with(cx, |dialog, _| {
+            dialog.push_remote_for_test().map(str::to_owned)
+        })
+    }
+
+    #[gpui::test]
+    fn the_tag_dialog_offers_the_cached_remote_at_once(cx: &mut gpui::TestAppContext) {
+        let (repo, mut cx, view) = open_tag_repo("tag-cached-remote", cx);
+        assert!(view.read_with(&cx, |view, _| view.sidebar_extras.is_some()));
+        // Behind the view's back: a git read would now answer `moved`.
+        run_git(repo.path(), &["remote", "rename", "origin", "moved"]);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| open_tag_dialog(view, window, cx));
+        });
+        assert_eq!(offered_remote(&cx, &view).as_deref(), Some("origin"));
+    }
+
+    #[gpui::test]
+    fn the_tag_dialog_waits_for_the_remote_while_the_lists_load(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_tag_repo("tag-read-remote", cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.sidebar_extras = None;
+                open_tag_dialog(view, window, cx);
+            });
+        });
+        assert!(view.read_with(&cx, |view, _| view.ref_dialog.is_none()));
+        cx.run_until_parked();
+        assert_eq!(offered_remote(&cx, &view).as_deref(), Some("origin"));
+    }
+
+    #[gpui::test]
+    fn a_late_remote_does_not_replace_a_newer_dialog(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_tag_repo("tag-superseded", cx);
+        let newer = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.sidebar_extras = None;
+                open_tag_dialog(view, window, cx);
+                view.open_ref_dialog(RefDialogKind::Remote { editing: None }, window, cx);
+                view.ref_dialog.clone().expect("the remote dialog opened")
+            })
+        });
+        cx.run_until_parked();
+        let current = view.read_with(&cx, |view, _| view.ref_dialog.clone());
+        assert_eq!(
+            current.map(|dialog| dialog.entity_id()),
+            Some(newer.entity_id())
         );
     }
 

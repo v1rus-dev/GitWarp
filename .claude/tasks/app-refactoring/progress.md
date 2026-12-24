@@ -255,3 +255,10 @@ Not verified: Windows and macOS; a real git 2.31.
 
 ### M3 close — review
 Review over 650226e..HEAD: three fixes (two in the settings merge for the recent list limit, one for the status reads after a watcher RESCAN), each with a test seen failing first. Full M3 check green, 1909 tests. Receipt `finalize-M3.md`. Not verified: the app was not run.
+
+## M4 — Rendering
+
+### M4.S1 — Create tag without git on the UI thread
+- `repo_view.rs`: Create tag takes the remote from the loaded sidebar lists (`default_remote_of`); before they are loaded it reads it on the background executor and then opens the dialog. A later ref dialog drops the pending one (`ref_dialog_generation`); `show_ref_dialog` builds the dialog. `ref_dialog.rs`: a test accessor only. Four new tests.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p ui`, `-p app` (1913 passed, 0 failed).
+- Not verified: Windows and macOS; the app was not run (no visible change).

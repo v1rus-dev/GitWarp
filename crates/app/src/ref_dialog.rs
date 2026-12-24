@@ -480,6 +480,12 @@ impl RefDialog {
         self.touched = true;
     }
 
+    /// The remote the tag dialog offers to push to.
+    #[cfg(test)]
+    pub(crate) fn push_remote_for_test(&self) -> Option<&str> {
+        self.push_remote.as_deref()
+    }
+
     /// The tests press the primary button.
     #[cfg(test)]
     pub(crate) fn submit_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
