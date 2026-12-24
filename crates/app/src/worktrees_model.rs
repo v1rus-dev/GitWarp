@@ -19,11 +19,11 @@ use git_core::{ChangedEntry, Error, Git, Head, Oid, RefKind, Repo, Worktree};
 use ui::{toast, ToastKind};
 
 use crate::format::{display_path, expand_home, home_dir};
+use crate::path_preview::PathRequest;
 use crate::ref_ops::ref_name_error;
 use crate::settings::{AfterCreate, WorktreeSettings};
 use crate::workspace::{repo_name, Workspace};
 use crate::worktree_dialog::BranchChoice;
-use crate::worktree_path::worktree_path_for;
 
 /// One worktree with everything the pages show about it.
 #[derive(Clone, Debug)]
@@ -147,6 +147,8 @@ pub struct WorktreesModel {
     #[cfg(test)]
     reads: usize,
     generation: u64,
+    /// Reads whose answer was applied.
+    applied: u64,
     error: Option<String>,
     creating: bool,
     /// The current worktree's recency is recorded once per model.
@@ -183,6 +185,7 @@ impl WorktreesModel {
             #[cfg(test)]
             reads: 0,
             generation: 0,
+            applied: 0,
             error: None,
             creating: false,
             recorded_current: false,
@@ -280,17 +283,23 @@ impl WorktreesModel {
         check_branch(name, &self.entries, &self.branches, &self.remote_branches)
     }
 
-    /// The folder quick create would use for `branch`.
-    pub fn preview_path(&self, branch: &str, cx: &App) -> PathBuf {
-        self.path_for(branch, &worktree_settings(cx))
-    }
-
-    fn path_for(&self, branch: &str, settings: &WorktreeSettings) -> PathBuf {
-        let base = expand_home(&settings.base, self.home.as_deref());
-        let repo = repo_name(&self.root).to_string();
-        worktree_path_for(&base, &settings.template, &repo, branch, |path| {
-            path.exists() || self.entries.iter().any(|entry| entry.path() == path)
-        })
+    /// What the folder quick create would use for `branch` depends on.
+    pub(crate) fn path_request(&self, branch: &str, cx: &App) -> PathRequest {
+        let settings = worktree_settings(cx);
+        let mut listed: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        listed.sort();
+        PathRequest {
+            base: expand_home(&settings.base, self.home.as_deref()),
+            template: settings.template,
+            repo: repo_name(&self.root).to_string(),
+            branch: branch.to_owned(),
+            listed,
+            reads: self.applied,
+        }
     }
 
     #[cfg(test)]
@@ -376,6 +385,7 @@ impl WorktreesModel {
         }
         self.loading = false;
         self.loaded = true;
+        self.applied = self.applied.wrapping_add(1);
         match result {
             Ok(loaded) => {
                 self.error = None;
@@ -579,29 +589,40 @@ impl WorktreesModel {
             return;
         };
         let settings = worktree_settings(cx);
-        let path = self.path_for(&name, &settings);
-        let plan = CreatePlan {
-            kind,
-            branch: name.clone(),
-            path: path.clone(),
-            start: self.start_point,
-            // The files come from the worktree this window shows.
-            copy_env_from: settings
-                .copy_env
-                .then(|| self.current().map(|entry| entry.path().to_path_buf()))
-                .flatten(),
-        };
+        let request = self.path_request(&name, cx);
+        let start = self.start_point;
+        // The files come from the worktree this window shows.
+        let copy_env_from = settings
+            .copy_env
+            .then(|| self.current().map(|entry| entry.path().to_path_buf()))
+            .flatten();
         let root = self.root.clone();
-        let label = display_path(&path, self.home.as_deref());
+        let home = self.home.clone();
         self.creating = true;
-        toast::show(
-            ToastKind::Info,
-            ui::t!("worktrees.toast.creating", label = label),
-            window,
-            cx,
-        );
         let after = settings.after_create;
         cx.spawn_in(window, async move |this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move { request.free_path() })
+                .await;
+            let label = display_path(&path, home.as_deref());
+            // The worktree is made even when the toast cannot be shown.
+            this.update_in(cx, |_, window, cx| {
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!("worktrees.toast.creating", label = label),
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+            let plan = CreatePlan {
+                kind,
+                branch: name.clone(),
+                path: path.clone(),
+                start,
+                copy_env_from,
+            };
             let result = cx
                 .background_executor()
                 .spawn(async move { create_on_disk(git, &root, &plan) })
@@ -1529,6 +1550,61 @@ mod tests {
         let root = opened.read_with(&cx, |model, _| model.root().to_path_buf());
         assert_eq!(root.canonicalize().unwrap(), linked.canonicalize().unwrap());
         let _ = std::fs::remove_dir_all(&linked);
+    }
+
+    #[gpui::test]
+    fn create_picks_a_free_folder_that_appeared_after_the_preview(cx: &mut gpui::TestAppContext) {
+        let repo = TempRepo::new("model-create-late");
+        commit(repo.path(), "a.txt", "one\n");
+        let base = sibling(&repo, "wts");
+        let (mut cx, workspace) = open_workspace(git(), cx);
+        cx.update(|_, cx| {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
+                    worktrees: WorktreeSettings {
+                        base: base.display().to_string(),
+                        template: "{branch}".to_owned(),
+                        after_create: AfterCreate::Stay,
+                        copy_env: false,
+                        ..WorktreeSettings::default()
+                    },
+                    ..crate::settings::Settings::default()
+                },
+            ));
+        });
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| w.open_repository(path, window, cx));
+        });
+        cx.run_until_parked();
+        let model = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository_for_test()
+                .unwrap()
+                .read(cx)
+                .worktrees_model()
+        });
+        let shown = model.read_with(&cx, |model, cx| {
+            model.path_request("feat/new", cx).free_path()
+        });
+        assert_eq!(shown, base.join("feat-new"));
+
+        cx.update(|window, cx| {
+            model.update(cx, |model, cx| {
+                model.create("feat/new", window, cx);
+                assert!(model.is_creating());
+            });
+        });
+        // Not looked up on the UI thread: a folder made now is still seen.
+        std::fs::create_dir_all(&shown).unwrap();
+        std::fs::write(shown.join("taken.txt"), "x").unwrap();
+        cx.run_until_parked();
+
+        assert!(base.join("feat-new-2").join(".git").is_file());
+        assert!(!shown.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[gpui::test]

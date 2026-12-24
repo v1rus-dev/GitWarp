@@ -226,3 +226,9 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 12 for the merge, 6 for two stores on one path. With the merge disabled the three two-process ones fail (checked). The held-lock test asserts only the lower time bound.
 - Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p app` (1049 passed, 1 ignored).
 - Not verified: Windows and macOS (file lock, rename while another process reads); two real app processes; the app was not run (no visible change).
+
+### M3.S9 — Compute the quick-create path off the UI thread
+- New `app/src/path_preview.rs`: a path request (no disk) and a per-view preview with a generation check; the Worktrees page and the switcher show the first candidate free among the listed worktrees until the background answer arrives. `create` looks for the free folder in its background task; the "creating" toast follows it.
+- Tests: 5 new; per the implementer the two "found on disk", the older-text and the late-folder ones fail under a matching mutation; the keep-previous-answer one was not mutated.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo test -p app` (1054 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; the app was not run (no visible change).

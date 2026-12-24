@@ -38,6 +38,7 @@ mod new_project_dialog;
 mod open_dialog;
 mod open_folder_project_dialog;
 mod palette;
+mod path_preview;
 mod pr_logic;
 mod pr_panel;
 mod project_bulk;

@@ -584,7 +584,8 @@
       "acceptance": "preview_path no longer touches the disk; when the first folder exists on disk the shown path becomes the '-2' one after parking, in the Worktrees page and in the switcher; an answer for an older text is ignored; while the answer is pending a path is shown; create still picks a free folder, also when one appeared after the preview",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #12; worktrees_model.rs preview_path, path_for, create; worktrees_view.rs quick_card; worktree_switcher.rs refresh. worktree_path_for stays pure. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S10",
