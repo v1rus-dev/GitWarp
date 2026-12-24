@@ -2,4 +2,4 @@
 
 Status: PASS
 Date: 2026-12-24
-Detail: .claude/tasks/app-refactoring/finalize-M3.md
+Detail: .claude/tasks/app-refactoring/finalize-M4.md

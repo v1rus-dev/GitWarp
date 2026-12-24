@@ -334,3 +334,7 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - A `sh` process now writes the scripts of `git::tests::hung_executable_times_out`, `merge_ops` `rejecting_pre_merge_commit_hook_is_a_stopped_merge` and `network_ops` `multi_push_gives_the_hooks_reason_for_a_declined_target` (on Unix; Windows keeps `fs::write`). Assertions unchanged, no product code.
 - Verified: fmt, clippy `-p git-core --all-targets -D warnings`, `cargo test -p git-core` (all passed), 400 runs of the `git::` and `ssh::` unit tests with 0 failures (before: 18 of 400).
 - Not verified: Windows and macOS.
+
+### M4 close review
+- Fixed in `changes_view.rs`: a list no longer takes or keeps the row keys once it is emptied or a status read moved the selection to another group. In `repo_view.rs`: a late Create tag dialog is dropped when another layer is open. Three tests, each seen failing first. Part of the edit in `changes_view.rs` was made through the shell.
+- Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (1964 passed). Receipt: `finalize-M4.md`.
