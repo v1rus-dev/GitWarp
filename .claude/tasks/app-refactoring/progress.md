@@ -88,3 +88,8 @@
 - Cause: the linker had no space left in `/tmp`; no code of the mission is involved. `env.sh` now points `TMPDIR` to a folder on disk.
 - Verified: the unchanged M1 check passes with that `TMPDIR`: fmt, clippy, both builds, `cargo test --workspace` including the 4 `ui` doctests.
 - Left for the developer: `/tmp` is about 98% full with files of other projects; nothing there was deleted. `/var/tmp/gitwarp-mission` can be removed after the mission.
+
+### M1 close — review
+- Fixed in review: push, pull, the pull request dialog and remote branch delete use full refs; a text-converted diff refuses partial staging; `diff.submodule` is overridden; Forget removes hashed and multi-name rows; SSH hosts starting with `-` are refused. Details in `finalize-M1.md`.
+- Verified: full M1 check green; the new tests failed without their fixes. The `forget_host` lock test can only pass falsely on a slow machine.
+- Not verified: Windows and macOS; the app was not run.
