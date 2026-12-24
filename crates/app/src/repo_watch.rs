@@ -660,12 +660,23 @@ fn watch_new_dir(
 
 /// Turns one debouncer delivery into a signal; `None` when nothing relevant happened.
 fn signal_of(layout: &GitLayout, result: DebounceEventResult) -> Option<WatchSignal> {
+    use notify_debouncer_full::notify::{
+        event::{AccessKind, AccessMode},
+        EventKind,
+    };
     let mut signal = WatchSignal::default();
     match result {
         Ok(events) => {
             for event in &events {
                 if event.need_rescan() {
                     signal.kinds |= Kinds::RESCAN;
+                }
+                // Git opens what it reads (inotify reports that), so counting reads would
+                // make every reload trigger the next one. Only closing after a write counts.
+                if matches!(event.kind, EventKind::Access(access)
+                    if access != AccessKind::Close(AccessMode::Write))
+                {
+                    continue;
                 }
                 // Every path counts: a `x.lock -> x` rename carries both, and the final
                 // name is the one that matters.
@@ -1369,6 +1380,74 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         git_cli(&root, &["commit", "-q", "--allow-empty", "-m", "two"]);
         assert!(wait_for(&rx, Kinds::REFS | Kinds::HEAD));
+    }
+
+    /// Git opens the files it reads. Those opens must not signal, or every reload the watcher
+    /// asks for would ask for the next one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_by_git_do_not_signal() {
+        let repo = TempRepo::new("watch-reads");
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_cli(&root, &["add", "a.txt"]);
+        git_cli(&root, &["commit", "-q", "-m", "one"]);
+        let layout = GitLayout::new(Some(&root), &root.join(".git"), &root.join(".git"));
+        let (tx, rx) = mpsc::channel();
+        let _watcher = RepoWatcher::start(&layout, move |s| {
+            let _ = tx.send(s);
+        })
+        .expect("the watcher starts");
+        // Drain whatever the start itself reported: wait until nothing arrives for 1 s.
+        while rx.recv_timeout(Duration::from_secs(1)).is_ok() {}
+
+        for args in [&["status", "--porcelain"][..], &["for-each-ref"][..]] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        }
+        let signal = rx.recv_timeout(Duration::from_secs(2));
+        assert!(signal.is_err(), "a read was reported: {signal:?}");
+    }
+
+    #[test]
+    fn signal_ignores_reads_but_not_writes_or_rescans() {
+        use notify_debouncer_full::notify::event::{AccessKind, AccessMode, Flag, ModifyKind};
+        use notify_debouncer_full::notify::{Event, EventKind};
+        use notify_debouncer_full::DebouncedEvent;
+        let l = layout();
+        let signal = |event: Event| {
+            signal_of(&l, Ok(vec![DebouncedEvent::new(event, Instant::now())])).map(|s| s.kinds)
+        };
+        let on_index = |kind| signal(Event::new(kind).add_path("/r/.git/index".into()));
+
+        for kind in [
+            AccessKind::Any,
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Other,
+        ] {
+            assert_eq!(on_index(EventKind::Access(kind)), None, "{kind:?}");
+        }
+        assert_eq!(
+            on_index(EventKind::Access(AccessKind::Close(AccessMode::Write))),
+            Some(Kinds::INDEX)
+        );
+        assert_eq!(
+            on_index(EventKind::Modify(ModifyKind::Any)),
+            Some(Kinds::INDEX)
+        );
+        // A rescan request counts whatever kind carries it.
+        for kind in [EventKind::Other, EventKind::Access(AccessKind::Any)] {
+            let event = Event::new(kind).set_flag(Flag::Rescan);
+            assert_eq!(signal(event), Some(Kinds::RESCAN), "{kind:?}");
+        }
     }
 
     #[test]

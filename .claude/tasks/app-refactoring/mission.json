@@ -89,7 +89,8 @@
       "acceptance": "With a committed file, a Linux real-watcher test sees no signal for 2 s after GIT_OPTIONAL_LOCKS=0 git status and git for-each-ref once start-up signals are drained, and the same test sees one on the old code; Close(Write), Modify and rescan events still signal",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #1; crates/app/src/repo_watch.rs; read audit/red-team-m1.md gaps 10",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M1.S2",
