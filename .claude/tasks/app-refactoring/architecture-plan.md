@@ -99,3 +99,12 @@ Checked on 2026-12-24 in the current code, with git 2.56.1 and OpenSSH 10.6 in t
 - A window shows one credential and one host-key dialog at a time and queues the rest. A dialog that was dismissed is noticed only by polling `layer_gone`, so a window polls while a dialog of this kind is open and not otherwise.
 
 **Watcher channel (S9; step S11).** The same channel replaces the 250 ms `WATCH_POLL`. The loop still ends when the watcher with its senders is gone.
+
+## M3 — found work (S12)
+Checked on 2026-12-24 in the current code.
+- **F6 local disk errors (S12).** `io_error` in `forge/src/api/releases.rs` turns every I/O error of `Client::download` into `ApiError::Unreachable`, so a full disk looks like a network failure and M3.S6 downloads the whole file again every 15 minutes: the repetition its design avoids for files that do not verify.
+  - Add one `ApiError` variant for a failure of the local file. Use it for `create_dir_all`, `File::create`, `write_all`, `flush` and `rename`. The body read in `fetch` and the thread start keep `Unreachable`: the first is the network, the second downloads nothing.
+  - `stage_in` maps that variant to `UpdateError::Io` through a small pure function, everything else to `UpdateError::Download`. `after_stage_error` stays as it is.
+  - Where `ApiError` is matched exhaustively, the new variant joins the "other" group; API calls never return it. Only log texts change.
+  - `/dev/full` behind a `.part` symlink gives a real "no space left" on Linux: `File::create` follows the link, and the clean-up removes the link only.
+- **F7 leaked dialogs.** Confirmed by reading GPUI 0.3.10: elements built outside a draw go to the thread-local `ELEMENT_ARENA`, which nothing clears. No AC needs a fix: see `followups.md`.

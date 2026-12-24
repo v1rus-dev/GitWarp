@@ -25,3 +25,6 @@
 - When `ps` fails on Unix, a cancelled pull leaves its `git fetch` running, as on Windows (`process_tree.rs`).
 - Windows: `taskkill /F` on a cancelled fetch or push may leave ref `.lock` files (`process_tree.rs`). Not verified.
 - With `.gitmodules` deleted but not staged and an unmapped gitlink present, the submodule list is empty instead of an error (`submodule.rs`, `mapped_gitlinks`).
+
+## From M3
+- F7 (from M3.S10): a closed dialog stays in memory. `open_with_view` in `crates/ui/src/components/dialog.rs` builds the dialog once outside a draw; GPUI puts those elements into a thread-local arena that is never cleared, and their click handlers hold the dialog's state strongly. Whatever a dialog holds stays too, such as text typed into the credential dialog. Clean-up on drop does not run either: the folder scan of the Open dialog is stopped by the drop of `InitFlow`. Read in code; only the git prompt dialogs were observed. Fix: take the initial focus and `busy` without building elements, or hold weak entities in the handlers.

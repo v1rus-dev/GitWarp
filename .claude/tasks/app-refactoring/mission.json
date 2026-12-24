@@ -619,6 +619,23 @@
       "notes": "audit/services.md #9; repo_view.rs start_watcher. Use the wake channel of M3.S10. The watcher is never started in tests, so extract the loop to test it with a plain sender. See 'M3 - design' in architecture-plan.md",
       "status": "done",
       "attempts": 1
+    },
+    {
+      "id": "M3.S12",
+      "milestone": "M3",
+      "title": "Do not repeat a download that failed on the local disk",
+      "after": [
+        "M3.S6"
+      ],
+      "covers": [
+        "AC-4",
+        "AC-7"
+      ],
+      "acceptance": "Client::download reports a failure to create, write or rename the local file as an error of its own kind, and a refused, stalled, cancelled or cut-short transfer as before; the updater turns the local kind into UpdateError::Io, so after_stage_error drops the release until the next check, while every other download error is still retried after 15 minutes; the part file is removed after a local failure; all existing download and update tests pass unchanged",
+      "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p forge && cargo test -p app",
+      "notes": "forge/src/api/releases.rs io_error and its callers, forge/src/api/mod.rs ApiError, app/src/updater.rs stage_in, exhaustive matches on ApiError (hosting_status.rs, pr_logic.rs). Tests: forge, the parent of dest is a file, and on Linux a .part symlink to /dev/full; app, a pure mapping function chained with after_stage_error (stage_in accepts github.com URLs only, so no download can run in a test). No real network. See 'M3 - found work' in architecture-plan.md",
+      "status": "todo",
+      "from": "F6"
     }
   ],
   "found": [
@@ -668,7 +685,7 @@
       "milestone": "M3",
       "now": false,
       "text": "forge/src/api/releases.rs io_error maps local I/O errors (e.g. disk full) inside Client::download to ApiError::Unreachable, so since M3.S6 such a failure counts as a download error and the update file is downloaded again every 15 minutes (AC-4).",
-      "status": "open"
+      "status": "planned"
     },
     {
       "id": "F7",
@@ -676,7 +693,7 @@
       "milestone": "M3",
       "now": false,
       "text": "Dialogs leak after they are closed: ui::dialog::open_with_view (crates/ui/src/components/dialog.rs) builds the dialog once outside a draw, and GPUI keeps those elements in a thread-local arena that is not cleared, so click handlers with a strong entity keep the dialog state alive (seen in M3.S10 with the git prompt dialogs, worked around there; other dialogs likely, not checked). Memory only, no AC names it. Fix: do not build elements outside a draw, or hold weak entities in the handlers.",
-      "status": "open"
+      "status": "followup"
     }
   ]
 }
