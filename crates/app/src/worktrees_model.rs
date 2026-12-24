@@ -1116,8 +1116,7 @@ fn copy_env_files(from: &Path, to: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{git, open_workspace, TempRepo};
-    use std::process::Command;
+    use crate::test_support::{git, open_workspace, run_git as run, set_settings, TempRepo};
 
     fn git_error(stderr: &str) -> Error {
         Error::Git {
@@ -1152,19 +1151,6 @@ mod tests {
             git_message(&Error::Parse("start commit")),
             "could not parse start commit"
         );
-    }
-
-    fn run(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .expect("git is installed");
-        assert!(status.success(), "git {args:?} failed");
     }
 
     fn commit(dir: &Path, file: &str, text: &str) {
@@ -1389,21 +1375,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         let (mut cx, workspace) = open_workspace(git(), cx);
-        cx.update(|_, cx| {
-            cx.set_global(crate::AppSettings::new(
-                None,
-                crate::settings::Settings {
-                    worktrees: WorktreeSettings {
-                        base: base.display().to_string(),
-                        template: "{branch}".to_owned(),
-                        after_create: after,
-                        copy_env: false,
-                        ..WorktreeSettings::default()
-                    },
-                    ..crate::settings::Settings::default()
+        set_settings(
+            &mut cx,
+            crate::settings::Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    after_create: after,
+                    copy_env: false,
+                    ..WorktreeSettings::default()
                 },
-            ));
-        });
+                ..crate::settings::Settings::default()
+            },
+        );
         let path = repo.path().to_path_buf();
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -1558,21 +1542,19 @@ mod tests {
         commit(repo.path(), "a.txt", "one\n");
         let base = sibling(&repo, "wts");
         let (mut cx, workspace) = open_workspace(git(), cx);
-        cx.update(|_, cx| {
-            cx.set_global(crate::AppSettings::new(
-                None,
-                crate::settings::Settings {
-                    worktrees: WorktreeSettings {
-                        base: base.display().to_string(),
-                        template: "{branch}".to_owned(),
-                        after_create: AfterCreate::Stay,
-                        copy_env: false,
-                        ..WorktreeSettings::default()
-                    },
-                    ..crate::settings::Settings::default()
+        set_settings(
+            &mut cx,
+            crate::settings::Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    after_create: AfterCreate::Stay,
+                    copy_env: false,
+                    ..WorktreeSettings::default()
                 },
-            ));
-        });
+                ..crate::settings::Settings::default()
+            },
+        );
         let path = repo.path().to_path_buf();
         cx.update(|window, cx| {
             workspace.update(cx, |w, cx| w.open_repository(path, window, cx));

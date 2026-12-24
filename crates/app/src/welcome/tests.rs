@@ -75,41 +75,23 @@ fn opening_an_existing_repository_closes_the_initialize_dialog(cx: &mut gpui::Te
 /// its action, so the builder, the focus trap and Esc are exercised.
 #[gpui::test]
 fn ctrl_n_opens_and_escape_closes_the_initialize_dialog(cx: &mut gpui::TestAppContext) {
-    use gpui::{
-        point, size, AppContext, Bounds, VisualTestContext, WindowBackgroundAppearance,
-        WindowBounds, WindowDecorations, WindowOptions,
-    };
+    use gpui::{size, AppContext};
 
     cx.update(ui::init).expect("ui::init");
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(960.), px(620.)),
-                ))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    Workspace::new(
-                        None,
-                        Err(Arc::new(Error::PathNotFound {
-                            path: PathBuf::from("/nonexistent"),
-                        })),
-                        git_core::GitChoice::Auto,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        )
-        .expect("open window")
-    });
-
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    let (mut cx, _) =
+        crate::test_support::open_test_window(cx, size(px(960.), px(620.)), |window, cx| {
+            cx.new(|cx| {
+                Workspace::new(
+                    None,
+                    Err(Arc::new(Error::PathNotFound {
+                        path: PathBuf::from("/nonexistent"),
+                    })),
+                    git_core::GitChoice::Auto,
+                    window,
+                    cx,
+                )
+            })
+        });
     cx.run_until_parked();
     cx.update(|window, _| window.activate_window());
     assert!(
@@ -161,9 +143,7 @@ fn an_unavailable_recent_row_shows_a_chip_and_does_not_open(cx: &mut gpui::TestA
         ],
         ..Default::default()
     };
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(None, settings));
-    });
+    crate::test_support::set_settings(cx, settings);
     let (mut cx, workspace) = crate::test_support::open_workspace(crate::test_support::git(), cx);
     // The first render starts the checks; give them time to finish.
     cx.run_until_parked();
@@ -226,9 +206,7 @@ fn open_with_paths_in_workspace(
             .collect(),
         ..Default::default()
     };
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(None, settings));
-    });
+    crate::test_support::set_settings(cx, settings);
     crate::test_support::open_workspace(crate::test_support::git(), cx)
 }
 

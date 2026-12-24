@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::run_git as git;
 
 #[test]
 fn counters_split_the_subject_from_the_body() {
@@ -188,71 +189,22 @@ fn write(dir: &Path, file: &str, content: impl AsRef<[u8]>) {
     std::fs::write(path, content).unwrap();
 }
 
-/// Runs git in `dir` with a throw-away identity.
-fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .expect("git is installed");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// Opens the changes view as the window root and waits for its status.
 fn open_changes(
     repo: &crate::test_support::TempRepo,
     cx: &mut gpui::TestAppContext,
 ) -> (gpui::VisualTestContext, Entity<ChangesView>) {
-    use gpui::{
-        point, size, AppContext, Bounds, VisualTestContext, WindowBackgroundAppearance,
-        WindowBounds, WindowDecorations, WindowOptions,
-    };
+    use gpui::{size, AppContext};
 
     let git = crate::test_support::git();
     cx.update(ui::init).expect("ui::init");
     cx.update(|cx| bind_keys(cx, &crate::settings::Settings::default()));
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(1400.), px(900.)),
-                ))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    ChangesView::new(repo.path().to_path_buf(), Ok(git.clone()), window, cx)
-                })
-            },
-        )
-        .expect("open window")
-    });
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    let (mut cx, view) =
+        crate::test_support::open_test_window(cx, size(px(1400.), px(900.)), |window, cx| {
+            cx.new(|cx| ChangesView::new(repo.path().to_path_buf(), Ok(git.clone()), window, cx))
+        });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    let view = cx
-        .update(|window, _| window.root::<ChangesView>().flatten())
-        .expect("the changes view is the window root");
     (cx, view)
 }
 
@@ -1699,13 +1651,7 @@ fn stages_a_picked_line(cx: &mut gpui::TestAppContext) {
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.unstaged.len(), 1);
     });
-    let cached = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["diff", "--cached", "-U0"])
-        .output()
-        .unwrap();
-    let cached = String::from_utf8_lossy(&cached.stdout);
+    let cached = repo.run_git(&["diff", "--cached", "-U0"]);
     assert!(cached.contains("+line eighteen"), "{cached}");
     assert!(!cached.contains("+line two"), "{cached}");
 }

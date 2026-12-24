@@ -346,3 +346,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py ab63bd5`: `+7 ;` (the seven `mod tests;`), `-14 {` `-14 }` (seven `mod tests` bodies, and seven closure bodies rustfmt unbraced after the dedent).
 - Verified by the main session: product part of each file identical to before; each test body equal to the old one ignoring whitespace, commas and braces; string literals identical (the one mismatch my regex printed for `welcome` is a doc comment); fmt, clippy `-D warnings`, `cargo test -p app` (1131 passed, 1 ignored), `m5-tests.sh`. The implementer compared the full test names before and after: identical.
 - Not verified: Windows and macOS; the intermediate commits were not built one by one after the implementer's rebase of its own unpushed commits.
+
+### M5.S2 — Share the test fixtures
+- `test_support.rs` has `run_git`, `commit_file` (adds one file), `set_settings`, `open_test_window` (no parking, no activation). Local git, commit, settings and window helpers of the app's tests are gone; some modules import the shared ones under the old local name (`as git`, `as commit`).
+- Remain: `welcome_activity.rs` `commit` (own email, `--allow-empty`), `repo_view/tests.rs` `commit_at` (dates, emails), `worktrees_model.rs` `commit` (message differs from content; uses `run_git`), `repo_view/tests.rs` two `set_global` inside `view.update`/`assert_rebuilds` (no `TestAppContext`), `repo_watch.rs` (watcher against plain git), `main.rs` `AppSettings` literals, the `Blank` window in `welcome/tests.rs` (other options).
+- Replaced helpers now commit as "Test" without the machine's git configuration (before: some as "Test User" with it); no assertion changed. One `.trim()` added in a `palette` check because `run_git` does not trim.
+- Verified by the main session: full diff (test code only); fmt, clippy `-D warnings`, `cargo test -p app` (1131 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: Windows and macOS.

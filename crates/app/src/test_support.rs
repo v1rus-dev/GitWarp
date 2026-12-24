@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    point, px, size, AppContext, Bounds, Entity, TestAppContext, VisualTestContext,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
+    point, px, size, App, AppContext, Bounds, Entity, Pixels, Render, Size, TestAppContext,
+    VisualTestContext, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowOptions,
 };
 
 use git_core::{Git, GitChoice, Repo};
 
+use crate::settings::Settings;
 use crate::workspace::Workspace;
 
 /// The system git, for tests that need a real repository.
@@ -44,17 +46,7 @@ impl TempRepo {
             &["config", "core.autocrlf", "false"],
             &["symbolic-ref", "HEAD", "refs/heads/main"],
         ] {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&path)
-                .args(args)
-                .output()
-                .expect("git runs");
-            assert!(
-                out.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            run_git(&path, args);
         }
         Self(path)
     }
@@ -66,7 +58,7 @@ impl TempRepo {
     /// Runs git in the repository and returns what it printed; panics when it
     /// fails.
     pub(crate) fn run_git(&self, args: &[&str]) -> String {
-        run_git_in(&self.0, args)
+        run_git(&self.0, args)
     }
 
     /// Writes `file` with `message` as its content and commits it.
@@ -134,20 +126,32 @@ impl Drop for TempFolder {
 /// Installs a settings global without projects (no file, no background
 /// fetch, empty Recent). Call it before [`open_workspace`].
 pub(crate) fn seed_no_projects(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(
-            None,
-            crate::settings::Settings {
-                background_fetch: false,
-                ..crate::settings::Settings::default()
-            },
-        ));
-    });
+    set_settings(
+        cx,
+        Settings {
+            background_fetch: false,
+            ..Settings::default()
+        },
+    );
+}
+
+/// Installs a settings global holding `settings`, with no file behind it.
+pub(crate) fn set_settings(cx: &mut TestAppContext, settings: Settings) {
+    cx.update(|cx| cx.set_global(crate::AppSettings::new(None, settings)));
+}
+
+/// Writes `file` with `message` as its content, commits that file alone and
+/// returns the full hash.
+pub(crate) fn commit_file(dir: &Path, file: &str, message: &str) -> String {
+    std::fs::write(dir.join(file), message).expect("write the committed file");
+    run_git(dir, &["add", file]);
+    run_git(dir, &["commit", "-q", "-m", message]);
+    run_git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
 /// Runs git in `dir` with a fixed identity and no machine configuration;
-/// panics when it fails.
-fn run_git_in(dir: &Path, args: &[&str]) -> String {
+/// returns what it printed and panics when it fails.
+pub(crate) fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -183,7 +187,7 @@ impl BareRemote {
         ));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create the bare repository folder");
-        run_git_in(&path, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&path, &["init", "-q", "--bare", "-b", "main"]);
         Self(path)
     }
 
@@ -192,7 +196,7 @@ impl BareRemote {
     }
 
     pub(crate) fn run_git(&self, args: &[&str]) -> String {
-        run_git_in(&self.0, args)
+        run_git(&self.0, args)
     }
 
     /// Pushes a commit of `file` to `main` from somebody else's clone.
@@ -201,14 +205,14 @@ impl BareRemote {
         let _ = std::fs::remove_dir_all(&clone);
         let url = self.0.to_str().expect("utf-8");
         let parent = self.0.parent().expect("a parent folder");
-        run_git_in(
+        run_git(
             parent,
             &["clone", "-q", url, clone.to_str().expect("utf-8")],
         );
         std::fs::write(clone.join(file), content).expect("write the file");
-        run_git_in(&clone, &["add", "-A"]);
-        run_git_in(&clone, &["commit", "-q", "-m", content]);
-        run_git_in(&clone, &["push", "-q", "origin", "main"]);
+        run_git(&clone, &["add", "-A"]);
+        run_git(&clone, &["commit", "-q", "-m", content]);
+        run_git(&clone, &["push", "-q", "origin", "main"]);
         let _ = std::fs::remove_dir_all(&clone);
     }
 }
@@ -235,31 +239,37 @@ pub(crate) fn open_another_workspace(
     git: Arc<Git>,
     cx: &mut TestAppContext,
 ) -> (VisualTestContext, Entity<Workspace>) {
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(960.), px(620.)),
-                ))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| Workspace::new(None, Ok(git.clone()), GitChoice::Auto, window, cx))
-            },
-        )
-        .expect("open window")
+    let (mut cx, workspace) = open_test_window(cx, size(px(960.), px(620.)), |window, cx| {
+        cx.new(|cx| Workspace::new(None, Ok(git.clone()), GitChoice::Auto, window, cx))
     });
-
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
     cx.run_until_parked();
     cx.update(|window, _| window.activate_window());
-    let workspace = cx
-        .update(|window, _| window.root::<Workspace>().flatten())
-        .expect("the window's root view is the workspace");
     (cx, workspace)
+}
+
+/// Opens a window of `window_size` whose root view `build` returns. It neither
+/// parks nor activates: callers do that in the order they need.
+pub(crate) fn open_test_window<V: Render>(
+    cx: &mut TestAppContext,
+    window_size: Size<Pixels>,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> (VisualTestContext, Entity<V>) {
+    let (handle, root) = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                window_size,
+            ))),
+            // The app always asks for client-side decorations.
+            window_decorations: Some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let handle = cx.open_window(options, build).expect("open window");
+        let root = handle.entity(cx).expect("the window has a root view");
+        (handle, root)
+    });
+    (VisualTestContext::from_window(handle.into(), cx), root)
 }
 
 /// Stores a project over `repos` in a fresh settings global (no file, no
@@ -276,16 +286,14 @@ pub(crate) fn seed_project_in(
     folder: Option<PathBuf>,
     repos: &[PathBuf],
 ) -> String {
-    cx.update(|cx| {
-        let mut settings = crate::settings::Settings {
-            background_fetch: false,
-            ..crate::settings::Settings::default()
-        };
-        let id = crate::projects::create_project(&mut settings.projects, name, folder, repos, 0)
-            .expect("a valid project");
-        cx.set_global(crate::AppSettings::new(None, settings));
-        id
-    })
+    let mut settings = Settings {
+        background_fetch: false,
+        ..Settings::default()
+    };
+    let id = crate::projects::create_project(&mut settings.projects, name, folder, repos, 0)
+        .expect("a valid project");
+    set_settings(cx, settings);
+    id
 }
 
 /// Stores one project per `(name, repos)` in a fresh settings global (no file,
@@ -296,28 +304,26 @@ pub(crate) fn seed_projects(
     cx: &mut TestAppContext,
     projects: &[(&str, Vec<PathBuf>)],
 ) -> Vec<String> {
-    cx.update(|cx| {
-        let mut settings = crate::settings::Settings {
-            background_fetch: false,
-            ..crate::settings::Settings::default()
-        };
-        let ids = projects
-            .iter()
-            .enumerate()
-            .map(|(index, (name, repos))| {
-                crate::projects::create_project(
-                    &mut settings.projects,
-                    name,
-                    None,
-                    repos,
-                    (index as u64 + 1) * 10,
-                )
-                .expect("a valid project")
-            })
-            .collect();
-        cx.set_global(crate::AppSettings::new(None, settings));
-        ids
-    })
+    let mut settings = Settings {
+        background_fetch: false,
+        ..Settings::default()
+    };
+    let ids = projects
+        .iter()
+        .enumerate()
+        .map(|(index, (name, repos))| {
+            crate::projects::create_project(
+                &mut settings.projects,
+                name,
+                None,
+                repos,
+                (index as u64 + 1) * 10,
+            )
+            .expect("a valid project")
+        })
+        .collect();
+    set_settings(cx, settings);
+    ids
 }
 
 /// Opens the project `id` in `workspace` and waits for its first repository.

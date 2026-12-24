@@ -681,6 +681,7 @@ pub fn friendly_error(error: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_git as git;
 
     #[test]
     fn rewrites_common_network_errors() {
@@ -915,21 +916,6 @@ mod tests {
         assert_eq!(reason, "remote: nope");
     }
 
-    /// Runs git in `dir` with no user or system configuration.
-    fn git(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git is installed");
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
     #[test]
     fn tags_and_branch_deletes_go_to_every_push_url_of_a_multi_push_remote() {
         let base = std::env::temp_dir().join(format!(
@@ -975,12 +961,7 @@ mod tests {
         git(&work, &["tag", "v1"]);
         git(&work, &["branch", "topic"]);
 
-        let git_bin = std::sync::Arc::new(
-            git_core::Git::resolve(git_core::GitChoice::System)
-                .unwrap()
-                .git,
-        );
-        let repo = Repo::open(git_bin, &work).unwrap();
+        let repo = Repo::open(crate::test_support::git(), &work).unwrap();
         let context = NetworkContext::with_env([
             ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
             ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),

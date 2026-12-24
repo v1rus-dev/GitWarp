@@ -347,23 +347,6 @@ mod tests {
     use crate::test_support::{self, TempRepo};
     use gpui::{AppContext, TestAppContext};
 
-    fn commit(repo: &Path, file: &str, text: &str) {
-        std::fs::write(repo.join(file), text).expect("write");
-        for args in [&["add", "-A"][..], &["commit", "-q", "-m", text]] {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .output()
-                .expect("git runs");
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-
     fn info(status: RepoStatus) -> RepoInfo {
         match status {
             RepoStatus::Ok(info) => info,
@@ -374,7 +357,7 @@ mod tests {
     #[test]
     fn a_clean_repository_reads_as_ok_with_no_changes() {
         let repo = TempRepo::new("status-clean");
-        commit(repo.path(), "a.txt", "first");
+        repo.commit("a.txt", "first");
         let info = info(read_repo_status(&test_support::git(), repo.path()));
         assert!(info.changes.is_empty());
         assert_eq!(info.branch.as_deref(), Some("main"));
@@ -386,17 +369,11 @@ mod tests {
     #[test]
     fn modified_added_and_untracked_files_are_listed() {
         let repo = TempRepo::new("status-dirty");
-        commit(repo.path(), "a.txt", "first");
+        repo.commit("a.txt", "first");
         std::fs::write(repo.path().join("a.txt"), "changed").expect("modify");
         std::fs::write(repo.path().join("new.txt"), "new").expect("new file");
         std::fs::write(repo.path().join("staged.txt"), "staged").expect("staged file");
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(["add", "staged.txt"])
-            .output()
-            .expect("git runs");
-        assert!(out.status.success());
+        repo.run_git(&["add", "staged.txt"]);
         let info = info(read_repo_status(&test_support::git(), repo.path()));
         let letter = |path: &str| {
             info.changes
@@ -533,7 +510,7 @@ mod tests {
         let repos: Vec<TempRepo> = (0..6)
             .map(|i| {
                 let repo = TempRepo::new(&format!("status-queue-{i}"));
-                commit(repo.path(), "a.txt", "one");
+                repo.commit("a.txt", "one");
                 repo
             })
             .collect();

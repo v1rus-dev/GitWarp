@@ -6,33 +6,11 @@ use super::*;
 use crate::repo_view::ParkState;
 use crate::test_support::{self, TempRepo};
 
-/// Commits `file` in `repo`.
-fn commit(repo: &Path, file: &str, message: &str) {
-    std::fs::write(repo.join(file), message).expect("write the committed file");
-    for args in [&["add", "-A"][..], &["commit", "-q", "-m", message]] {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
 /// A repository with two commits.
 fn repo(name: &str) -> TempRepo {
     let repo = TempRepo::new(name);
-    commit(repo.path(), "a.txt", "one");
-    commit(repo.path(), "b.txt", "two");
+    repo.commit("a.txt", "one");
+    repo.commit("b.txt", "two");
     repo
 }
 
@@ -295,7 +273,7 @@ fn a_resumed_view_picks_up_a_commit_made_while_it_was_parked(cx: &mut TestAppCon
     assert_eq!(history.read_with(&win.cx, |h, _| h.commit_count()), 2);
 
     win.switch(b.path());
-    commit(a.path(), "c.txt", "three");
+    a.commit("c.txt", "three");
     win.switch(a.path());
     win.cx.run_until_parked();
     assert_eq!(
@@ -1388,7 +1366,7 @@ impl Tree {
     fn repo(&self, name: &str) -> PathBuf {
         let path = self.0.join(name);
         git_core::Repo::init(test_support::git(), &path).expect("init");
-        commit(&path, "a.txt", "one");
+        test_support::commit_file(&path, "a.txt", "one");
         path
     }
 }

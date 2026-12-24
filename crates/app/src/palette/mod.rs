@@ -562,38 +562,10 @@ impl Render for PaletteView {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::test_support::{git, open_workspace, TempRepo};
-
-    fn run_git(repo: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    /// Commits `file` with its content (and message) set to `text`.
-    fn commit(repo: &Path, file: &str, text: &str) {
-        std::fs::write(repo.join(file), text).expect("write the file");
-        run_git(repo, &["add", file]);
-        run_git(repo, &["commit", "-q", "-m", text]);
-    }
+    use crate::test_support::{commit_file as commit, git, open_workspace, run_git, TempRepo};
 
     /// The workspace window with `repo` open and its history loaded.
     fn open_repo(
@@ -681,7 +653,7 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            run_git(repo.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            run_git(repo.path(), &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
             "zzfeature"
         );
     }

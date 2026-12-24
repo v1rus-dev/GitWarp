@@ -2043,16 +2043,14 @@ mod tests {
     }
 
     fn with_accounts(cx: &mut gpui::TestAppContext, accounts: Vec<AccountRecord>) {
-        cx.update(|cx| {
-            crate::accounts::set_test_store(cx);
-            cx.set_global(crate::AppSettings::new(
-                None,
-                crate::settings::Settings {
-                    accounts,
-                    ..Default::default()
-                },
-            ));
-        });
+        cx.update(crate::accounts::set_test_store);
+        crate::test_support::set_settings(
+            cx,
+            crate::settings::Settings {
+                accounts,
+                ..Default::default()
+            },
+        );
     }
 
     /// With accounts the dialog opens on "From account"; picking a repository

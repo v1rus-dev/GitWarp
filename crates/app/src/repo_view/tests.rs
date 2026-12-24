@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{commit_file as commit, run_git, set_settings};
 use gpui::px;
 
 #[test]
@@ -26,41 +27,23 @@ fn full_message_text_is_the_raw_message() {
 /// Builds the real window (the workspace frame around the repository
 /// view) in a test window and returns the bounds of the sidebar filter.
 fn sidebar_filter_bounds(cx: &mut gpui::TestAppContext) -> gpui::Bounds<Pixels> {
-    use gpui::{
-        point, size, Bounds, VisualTestContext, WindowBackgroundAppearance, WindowBounds,
-        WindowDecorations, WindowOptions,
-    };
+    use gpui::size;
 
     cx.update(ui::init).expect("ui::init");
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(1600.), px(1000.)),
-                ))),
-                // The app always asks for client-side decorations.
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    crate::workspace::Workspace::new(
-                        Some(PathBuf::from("/nonexistent")),
-                        Err(Arc::new(Error::PathNotFound {
-                            path: PathBuf::from("/nonexistent"),
-                        })),
-                        git_core::GitChoice::Auto,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        )
-        .expect("open window")
-    });
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    let (mut cx, _) =
+        crate::test_support::open_test_window(cx, size(px(1600.), px(1000.)), |window, cx| {
+            cx.new(|cx| {
+                crate::workspace::Workspace::new(
+                    Some(PathBuf::from("/nonexistent")),
+                    Err(Arc::new(Error::PathNotFound {
+                        path: PathBuf::from("/nonexistent"),
+                    })),
+                    git_core::GitChoice::Auto,
+                    window,
+                    cx,
+                )
+            })
+        });
     cx.run_until_parked();
     cx.debug_bounds("sidebar-filter")
         .expect("the sidebar filter was not drawn")
@@ -276,80 +259,36 @@ fn details_header_keeps_its_height() {
     assert_eq!(STATUS, px(24.));
 }
 
-/// Makes one commit on the repository.
-fn commit(repo: &Path, file: &str, message: &str) {
-    std::fs::write(repo.join(file), message).expect("write the committed file");
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run(&["add", file]);
-    run(&["commit", "-q", "-m", message]);
-}
-
 /// Opens the repository view as the window root on a real repository and
 /// waits for its history to load.
 fn open_repository_view(
     repo: &crate::test_support::TempRepo,
     cx: &mut gpui::TestAppContext,
 ) -> (gpui::VisualTestContext, Entity<RepositoryView>) {
-    use gpui::{
-        point, size, AppContext, Bounds, VisualTestContext, WindowBackgroundAppearance,
-        WindowBounds, WindowDecorations, WindowOptions,
-    };
+    use gpui::{size, AppContext};
 
     let git = crate::test_support::git();
     cx.update(ui::init).expect("ui::init");
     cx.update(bind_search_keys);
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(1400.), px(900.)),
-                ))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                let workspace = cx.new(|cx| {
-                    Workspace::new(None, Ok(git.clone()), git_core::GitChoice::Auto, window, cx)
-                });
-                let weak = workspace.downgrade();
-                cx.new(|cx| {
-                    RepositoryView::new(
-                        repo.path().to_path_buf(),
-                        Ok(git.clone()),
-                        weak,
-                        true,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        )
-        .expect("open window")
-    });
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    let (mut cx, view) =
+        crate::test_support::open_test_window(cx, size(px(1400.), px(900.)), |window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(None, Ok(git.clone()), git_core::GitChoice::Auto, window, cx)
+            });
+            let weak = workspace.downgrade();
+            cx.new(|cx| {
+                RepositoryView::new(
+                    repo.path().to_path_buf(),
+                    Ok(git.clone()),
+                    weak,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+        });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    let view = cx
-        .update(|window, _| window.root::<RepositoryView>().flatten())
-        .expect("the repository view is the window root");
     (cx, view)
 }
 
@@ -635,24 +574,8 @@ fn the_file_list_selects_files_and_answers_arrow_keys(cx: &mut gpui::TestAppCont
     let repo = crate::test_support::TempRepo::new("details-files");
     std::fs::write(repo.path().join("a.txt"), "alpha\n").unwrap();
     std::fs::write(repo.path().join("b.txt"), "beta\n").unwrap();
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["add", "-A"])
-        .output()
-        .expect("git runs");
-    assert!(out.status.success());
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["commit", "-q", "-m", "two files"])
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
-        .expect("git runs");
-    assert!(out.status.success());
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-q", "-m", "two files"]);
 
     let (mut cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
@@ -701,14 +624,8 @@ fn superseded_commit_reads_are_dropped(cx: &mut gpui::TestAppContext) {
     for index in 0..21 {
         commit(repo.path(), &format!("f{index}.txt"), &format!("c{index}"));
     }
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["rev-list", "HEAD"])
-        .output()
-        .expect("git runs");
-    assert!(out.status.success());
-    let oids: Vec<Oid> = String::from_utf8_lossy(&out.stdout)
+    let oids: Vec<Oid> = repo
+        .run_git(&["rev-list", "HEAD"])
         .lines()
         .map(|line| Oid::from_hex(line).expect("an object id"))
         .collect();
@@ -759,21 +676,8 @@ fn superseded_file_diff_reads_are_dropped(cx: &mut gpui::TestAppContext) {
         let name = format!("f{index:02}.txt");
         std::fs::write(repo.path().join(name), format!("body {index:02}\n")).unwrap();
     }
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "many files"]);
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-q", "-m", "many files"]);
     let (mut cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
     let (details, diffs) = view.read_with(&cx, |view, _| reads_started(view));
@@ -806,21 +710,8 @@ fn open_with_many_files(
         let name = format!("f{index:03}.txt");
         std::fs::write(repo.path().join(name), format!("body {index:03}\n")).unwrap();
     }
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "many files"]);
+    repo.run_git(&["add", "-A"]);
+    repo.run_git(&["commit", "-q", "-m", "many files"]);
     let (cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
     view.read_with(&cx, |view, _| {
@@ -1013,16 +904,7 @@ fn a_remote_with_an_account_gets_the_pull_request_panel(cx: &mut gpui::TestAppCo
 
     let repo = crate::test_support::TempRepo::new("pr-panel");
     commit(repo.path(), "a.txt", "one\n");
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(args)
-            .output()
-            .expect("git runs");
-        assert!(out.status.success());
-    };
-    git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    repo.run_git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
     let mut settings = crate::settings::Settings::default();
     settings.accounts.push(crate::settings::AccountRecord {
         id: "a1".to_owned(),
@@ -1034,9 +916,7 @@ fn a_remote_with_an_account_gets_the_pull_request_panel(cx: &mut gpui::TestAppCo
         ssh_host: None,
         imported_from: None,
     });
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(None, settings));
-    });
+    set_settings(cx, settings);
     // A fresh list in the shared cache: the panel needs no network.
     let key = "https://github.com|o/r|a1";
     let listing = |numbers: &[u64]| crate::pr_logic::Listing {
@@ -1101,19 +981,8 @@ fn a_remote_with_an_account_gets_the_pull_request_panel(cx: &mut gpui::TestAppCo
 fn a_remote_without_an_account_has_no_pull_request_tabs(cx: &mut gpui::TestAppContext) {
     let repo = crate::test_support::TempRepo::new("pr-no-account");
     commit(repo.path(), "a.txt", "one\n");
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["remote", "add", "origin", "https://github.com/o/r.git"])
-        .output()
-        .expect("git runs");
-    assert!(out.status.success());
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(
-            None,
-            crate::settings::Settings::default(),
-        ));
-    });
+    repo.run_git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    set_settings(cx, crate::settings::Settings::default());
     let (mut cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
     assert!(cx.debug_bounds("sidebar-tabs-segment-0").is_none());
@@ -1129,12 +998,7 @@ fn a_remote_without_an_account_has_no_pull_request_tabs(cx: &mut gpui::TestAppCo
 fn the_diff_toggle_switches_to_side_by_side_and_persists(cx: &mut gpui::TestAppContext) {
     let repo = crate::test_support::TempRepo::new("details-split");
     commit(repo.path(), "main.rs", "fn main() {}\n");
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(
-            None,
-            crate::settings::Settings::default(),
-        ));
-    });
+    set_settings(cx, crate::settings::Settings::default());
     let (mut cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
     view.read_with(&cx, |view, _| {
@@ -2372,13 +2236,7 @@ fn commit_at(repo: &Path, file: &str, message: &str, date: &str, email: &str) {
 /// repository's own `user.email` is the first author.
 fn day_filter_repo(name: &str) -> (crate::test_support::TempRepo, i32) {
     let repo = crate::test_support::TempRepo::new(name);
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["config", "user.email", "a@x.io"])
-        .status()
-        .expect("git runs");
-    assert!(status.success());
+    repo.run_git(&["config", "user.email", "a@x.io"]);
     commit_at(repo.path(), "a", "c1", "2026-03-10T12:00:00Z", "a@x.io");
     commit_at(repo.path(), "b", "c2", "2026-03-10T13:00:00Z", "b@x.io");
     commit_at(repo.path(), "c", "c3", "2026-03-12T12:00:00Z", "a@x.io");
@@ -2808,23 +2666,15 @@ fn escape_after_a_keyboard_pick_clears_the_filter_and_keeps_the_focus(
 fn the_activity_strip_remembers_collapsing(cx: &mut gpui::TestAppContext) {
     let repo = crate::test_support::TempRepo::new("strip-collapse");
     // `commit` authors as test@example.com; "Me" counts that email.
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo.path())
-        .args(["config", "user.email", "test@example.com"])
-        .status()
-        .expect("git runs");
-    assert!(status.success());
+    repo.run_git(&["config", "user.email", "test@example.com"]);
     commit(repo.path(), "a.txt", "one\n");
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(
-            None,
-            crate::settings::Settings {
-                activity_collapsed: true,
-                ..crate::settings::Settings::default()
-            },
-        ));
-    });
+    set_settings(
+        cx,
+        crate::settings::Settings {
+            activity_collapsed: true,
+            ..crate::settings::Settings::default()
+        },
+    );
     let (mut cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
     let strip = view.read_with(&cx, |view, _| view.activity.clone());
@@ -3304,15 +3154,13 @@ fn fetch_is_due_after_a_minute() {
 fn activation_fetches_only_when_due_and_enabled(cx: &mut gpui::TestAppContext) {
     let repo = crate::test_support::TempRepo::new("activation-fetch");
     commit(repo.path(), "a.txt", "one\n");
-    cx.update(|cx| {
-        cx.set_global(crate::AppSettings::new(
-            None,
-            crate::settings::Settings {
-                background_fetch: false,
-                ..crate::settings::Settings::default()
-            },
-        ));
-    });
+    set_settings(
+        cx,
+        crate::settings::Settings {
+            background_fetch: false,
+            ..crate::settings::Settings::default()
+        },
+    );
     let (mut cx, view) = open_repo_view(&repo, cx);
     let activate = |cx: &mut gpui::VisualTestContext| {
         let ticked = cx.update(|_, cx| view.update(cx, |view, cx| view.fetch_on_activation(cx)));
@@ -3403,25 +3251,6 @@ fn open_repo_view(
             .expect("the repository is open")
     });
     (cx, view)
-}
-
-/// Runs `git` in `repo`, panicking on failure.
-fn run_git(repo: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
-        .expect("git runs");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 #[test]

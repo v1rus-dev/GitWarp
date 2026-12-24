@@ -1239,40 +1239,16 @@ mod tests {
     use forge::{Instance, RepoCoords, ServiceKind};
 
     use super::*;
-    use crate::test_support::{git, open_workspace, TempRepo};
-
-    fn run_git(repo: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn commit(repo: &Path, file: &str, message: &str) {
-        std::fs::write(repo.join(file), message).unwrap();
-        run_git(repo, &["add", file]);
-        run_git(repo, &["commit", "-q", "-m", message]);
-    }
+    use crate::test_support::{commit_file, git, open_workspace, run_git, TempRepo};
 
     /// `main` with one commit and `feat/x` two commits ahead of it.
     fn repo_with_feature_branch(name: &str) -> TempRepo {
         let repo = TempRepo::new(name);
         run_git(repo.path(), &["checkout", "-q", "-B", "main"]);
-        commit(repo.path(), "a.txt", "initial");
+        commit_file(repo.path(), "a.txt", "initial");
         run_git(repo.path(), &["checkout", "-q", "-b", "feat/x"]);
-        commit(repo.path(), "b.txt", "feat: first");
-        commit(repo.path(), "c.txt", "fix: second");
+        commit_file(repo.path(), "b.txt", "feat: first");
+        commit_file(repo.path(), "c.txt", "fix: second");
         repo
     }
 
@@ -1533,7 +1509,7 @@ mod tests {
         let repo = repo_with_feature_branch("pr-diverged");
         // main + one commit, unrelated to feat/x's own two.
         run_git(repo.path(), &["checkout", "-q", "-b", "other", "main"]);
-        commit(repo.path(), "d.txt", "remote only");
+        commit_file(repo.path(), "d.txt", "remote only");
         run_git(repo.path(), &["checkout", "-q", "feat/x"]);
         run_git(
             repo.path(),
@@ -1620,7 +1596,7 @@ mod tests {
     fn a_remote_that_is_ahead_is_read_from_its_own_copy() {
         let repo = repo_with_feature_branch("pr-behind");
         run_git(repo.path(), &["checkout", "-q", "-b", "tmp"]);
-        commit(repo.path(), "e.txt", "remote extra");
+        commit_file(repo.path(), "e.txt", "remote extra");
         run_git(
             repo.path(),
             &["update-ref", "refs/remotes/origin/feat/x", "tmp"],

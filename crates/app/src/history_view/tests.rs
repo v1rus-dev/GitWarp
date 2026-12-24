@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{commit_file as commit, run_git as git_in};
 use gpui::px;
 
 #[test]
@@ -970,51 +971,30 @@ impl Render for GraphMenuTestRoot {
 #[gpui::test]
 fn right_clicking_the_graph_header_opens_the_graph_menu(cx: &mut gpui::TestAppContext) {
     use git_core::GitChoice;
-    use gpui::{
-        point, size, AppContext, Bounds, Modifiers, VisualTestContext, WindowBackgroundAppearance,
-        WindowBounds, WindowDecorations, WindowOptions,
-    };
+    use gpui::{point, size, AppContext, Modifiers};
 
     let repo = crate::test_support::TempRepo::new("graph-header-menu");
     let git = crate::test_support::git();
     cx.update(ui::init).expect("ui::init");
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(960.), px(620.)),
-                ))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                // The history view is the window root so the test can read
-                // its state; the workspace only supplies the weak handle.
-                let workspace =
-                    cx.new(|cx| Workspace::new(None, Ok(git.clone()), GitChoice::Auto, window, cx));
-                let history = cx.new(|cx| {
-                    HistoryView::open(
-                        repo.path().to_path_buf(),
-                        Ok(git.clone()),
-                        workspace.downgrade(),
-                        Rc::new(|_, _, _| {}),
-                        true,
-                        cx,
-                    )
-                });
-                cx.new(|_| GraphMenuTestRoot { history })
-            },
-        )
-        .expect("open window")
-    });
-
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    let (mut cx, root) =
+        crate::test_support::open_test_window(cx, size(px(960.), px(620.)), |window, cx| {
+            // The history view is the window root so the test can read
+            // its state; the workspace only supplies the weak handle.
+            let workspace =
+                cx.new(|cx| Workspace::new(None, Ok(git.clone()), GitChoice::Auto, window, cx));
+            let history = cx.new(|cx| {
+                HistoryView::open(
+                    repo.path().to_path_buf(),
+                    Ok(git.clone()),
+                    workspace.downgrade(),
+                    Rc::new(|_, _, _| {}),
+                    true,
+                    cx,
+                )
+            });
+            cx.new(|_| GraphMenuTestRoot { history })
+        });
     cx.run_until_parked();
-    let root = cx
-        .update(|window, _| window.root::<GraphMenuTestRoot>().flatten())
-        .expect("the history test root is the window root");
     let history = root.read_with(&cx, |root, _| root.history.clone());
 
     let header = cx
@@ -1054,32 +1034,6 @@ fn right_clicking_the_graph_header_opens_the_graph_menu(cx: &mut gpui::TestAppCo
     });
 }
 
-/// Makes one commit on the repository and returns its full hash.
-fn commit(repo: &std::path::Path, file: &str, message: &str) -> String {
-    std::fs::write(repo.join(file), message).expect("write the committed file");
-    let run = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).expect("git prints UTF-8")
-    };
-    run(&["add", file]);
-    run(&["commit", "-q", "-m", message]);
-    run(&["rev-parse", "HEAD"]).trim().to_owned()
-}
-
 /// Opens the history view as the window root on `repo` and returns it with
 /// its visual test context. The view loads on its own background tasks.
 fn open_history(
@@ -1087,49 +1041,29 @@ fn open_history(
     cx: &mut gpui::TestAppContext,
 ) -> (gpui::VisualTestContext, gpui::Entity<HistoryView>) {
     use git_core::GitChoice;
-    use gpui::{
-        point, size, AppContext, Bounds, VisualTestContext, WindowBackgroundAppearance,
-        WindowBounds, WindowDecorations, WindowOptions,
-    };
+    use gpui::{size, AppContext};
 
     let git = crate::test_support::git();
     cx.update(ui::init).expect("ui::init");
     cx.update(|cx| bind_history_keys(cx, &crate::settings::Settings::default()));
-    let handle = cx.update(|cx| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(960.), px(620.)),
-                ))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |window, cx| {
-                let workspace =
-                    cx.new(|cx| Workspace::new(None, Ok(git.clone()), GitChoice::Auto, window, cx));
-                let history = cx.new(|cx| {
-                    HistoryView::open(
-                        repo.path().to_path_buf(),
-                        Ok(git.clone()),
-                        workspace.downgrade(),
-                        Rc::new(|_, _, _| {}),
-                        true,
-                        cx,
-                    )
-                });
-                cx.new(|_| GraphMenuTestRoot { history })
-            },
-        )
-        .expect("open window")
-    });
-    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    let (mut cx, root) =
+        crate::test_support::open_test_window(cx, size(px(960.), px(620.)), |window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(None, Ok(git.clone()), GitChoice::Auto, window, cx));
+            let history = cx.new(|cx| {
+                HistoryView::open(
+                    repo.path().to_path_buf(),
+                    Ok(git.clone()),
+                    workspace.downgrade(),
+                    Rc::new(|_, _, _| {}),
+                    true,
+                    cx,
+                )
+            });
+            cx.new(|_| GraphMenuTestRoot { history })
+        });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    let root = cx
-        .update(|window, _| window.root::<GraphMenuTestRoot>().flatten())
-        .expect("the history test root is the window root");
     let history = root.read_with(&cx, |root, _| root.history.clone());
     (cx, history)
 }
@@ -1524,24 +1458,7 @@ fn the_initial_selection_is_the_head_row(cx: &mut gpui::TestAppContext) {
     commit(repo.path(), "a.txt", "A");
     let b = commit(repo.path(), "b.txt", "B");
     // A newer commit on another branch puts HEAD at row 1 of `--all`.
-    let git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).expect("git prints UTF-8")
-    };
+    let git = |args: &[&str]| repo.run_git(args);
     // The initial branch name comes from the user's git configuration.
     let main_branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])
         .trim()
@@ -1771,24 +1688,6 @@ fn a_user_pick_clears_the_pending_reveal(cx: &mut gpui::TestAppContext) {
         );
     });
 }
-fn git_in(repo: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
-        .expect("git runs");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// `main`: c1, then `feat` (f1, f2) forks off, main goes on (m1), merges
 /// `feat` with a merge commit and adds m2. Returns the merge commit's hash.
 fn branch_filter_repo(name: &str) -> (crate::test_support::TempRepo, String) {
@@ -1814,17 +1713,8 @@ fn branch_filter_repo(name: &str) -> (crate::test_support::TempRepo, String) {
     );
     commit(path, "m2", "m2");
     // The merge commit is m2's parent.
-    let parent = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "HEAD~1"])
-        .output()
-        .expect("git runs");
-    assert!(parent.status.success());
-    (
-        repo,
-        String::from_utf8_lossy(&parent.stdout).trim().to_owned(),
-    )
+    let parent = repo.run_git(&["rev-parse", "HEAD~1"]).trim().to_owned();
+    (repo, parent)
 }
 
 fn summaries(history: &HistoryView) -> Vec<String> {

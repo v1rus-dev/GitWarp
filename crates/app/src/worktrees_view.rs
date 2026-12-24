@@ -1058,7 +1058,7 @@ fn key_hints(colors: ThemeColors) -> AnyElement {
 mod tests {
     use super::*;
     use crate::settings::{Settings, WorktreeSettings};
-    use crate::test_support::{git, open_workspace, TempRepo};
+    use crate::test_support::{git, open_workspace, set_settings, TempRepo};
 
     #[gpui::test]
     fn the_shown_path_skips_a_folder_found_on_disk(cx: &mut gpui::TestAppContext) {
@@ -1072,19 +1072,17 @@ mod tests {
         std::fs::create_dir_all(base.join("feat-new")).unwrap();
 
         let (mut cx, workspace) = open_workspace(git(), cx);
-        cx.update(|_, cx| {
-            cx.set_global(crate::AppSettings::new(
-                None,
-                Settings {
-                    worktrees: WorktreeSettings {
-                        base: base.display().to_string(),
-                        template: "{branch}".to_owned(),
-                        ..WorktreeSettings::default()
-                    },
-                    ..Settings::default()
+        set_settings(
+            &mut cx,
+            Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    ..WorktreeSettings::default()
                 },
-            ));
-        });
+                ..Settings::default()
+            },
+        );
         let path = repo.path().to_path_buf();
         cx.update(|window, cx| {
             workspace.update(cx, |w, cx| w.open_repository(path, window, cx));
