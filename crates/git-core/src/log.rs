@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::child::drain_stderr;
+use crate::refs::has_head;
 use crate::{Error, Oid, Repo, Result};
 
 pub(crate) const FIELD: u8 = 0x1f;
@@ -202,15 +203,6 @@ impl LogStream {
             Err(e) => Some(Error::Io(e)),
         }
     }
-}
-
-fn has_head(repo: &Repo) -> Result<bool> {
-    let out = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .output()
-        .map_err(Error::Spawn)?;
-    Ok(out.status.success())
 }
 
 impl Iterator for LogStream {

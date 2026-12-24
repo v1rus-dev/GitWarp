@@ -370,7 +370,8 @@
       "acceptance": "status() starts 4 git processes (counted by a unix wrapper) and equals the old result for renames, copies, binaries, type changes, conflicts, untracked files and an unborn branch; untracked files are matched through a set; head_commit() is None on an unborn branch and an error when HEAD resolves but its commit cannot be read",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #14 and 'head_commit' under Below the cut; status.rs side, run_diff, status, head_commit; diff.rs parsers. Merge the duplicated 'HEAD exists' checks into one helper. See 'M2 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M2.S8",

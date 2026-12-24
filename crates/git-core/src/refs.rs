@@ -33,6 +33,16 @@ pub enum Head {
     Detached(Oid),
 }
 
+/// Whether HEAD resolves; `false` while the branch is unborn.
+pub(crate) fn has_head(repo: &Repo) -> Result<bool> {
+    let out = repo
+        .command()
+        .args(["rev-parse", "-q", "--verify", "HEAD"])
+        .output()
+        .map_err(Error::Spawn)?;
+    Ok(out.status.success())
+}
+
 pub(crate) fn list(repo: &Repo) -> Result<Vec<Ref>> {
     let out = repo
         .command()

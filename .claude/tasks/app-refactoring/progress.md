@@ -131,3 +131,10 @@
 - Tests: 7 in `tests/many_paths.rs`, 1 unit test for the splitting. On the old code the 2 tests with 12,000 paths failed ("Argument list too long") and so did the 2 nested-repository ones (`Ok` returned); the other 3 (literal names, empty lists, dangling link) passed there and guard existing behaviour.
 - Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, tests of `git-core` (421), `app` (1001 passed, 1 ignored), `ui`, `forge`, `git-graph`, git 2.56.1.
 - Not verified: Windows and macOS, so the Windows command-line limit is only covered by the size of the runs; a real git 2.31; the app was not run (the only visible change is the new error text).
+
+### M2.S7 — Read the working status with fewer processes
+- `status.rs`: each side is one `git diff --raw --numstat -z`, so `status()` starts 4 processes (3 on an unborn branch, where `log` is skipped). Untracked paths are matched through a set. `head_commit` returns `None` only when `HEAD` does not resolve, otherwise git's error.
+- `diff.rs`: new `parse_raw_numstat` (for M2.S8 too). The "HEAD exists" check is one helper, `refs::has_head`.
+- Tests: `tests/working_status.rs` (10), 2 parser tests, 1 porcelain test. Per the implementer, 3 failed on the old code (the two process counts and the unreadable `HEAD` commit); the content tests passed before and after.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core` (434), `-p ui`, `-p app` (1001), git 2.56.1.
+- Not verified: Windows and macOS; the app was not run (no visible change in a readable repository).

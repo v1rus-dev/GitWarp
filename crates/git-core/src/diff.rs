@@ -483,6 +483,56 @@ pub(crate) fn parse_numstat(raw: &[u8]) -> Result<std::collections::HashMap<Stri
     Ok(stats)
 }
 
+/// Parses `--raw --numstat -z` output, keeping the order of the raw records.
+///
+/// Git prints all raw records first (`:<modes> <oids> <status>`, then one path,
+/// or two for a rename or copy) and then all numstat records.
+pub(crate) fn parse_raw_numstat(raw: &[u8]) -> Result<Vec<ChangedFile>> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
+        let end = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(Error::Parse("raw diff record"))?;
+        let (field, tail) = rest.split_at(end);
+        *rest = tail.get(1..).unwrap_or_default();
+        Ok(field)
+    }
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let mut rest = raw;
+    let mut files = Vec::new();
+    while rest.starts_with(b":") {
+        let header = field(&mut rest)?;
+        let letter = header
+            .rsplit(|&b| b == b' ')
+            .next()
+            .and_then(|status| status.first())
+            .ok_or(Error::Parse("raw diff status"))?;
+        let kind = ChangeKind::from_letter(char::from(*letter));
+        let old_path = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+            Some(text(field(&mut rest)?))
+        } else {
+            None
+        };
+        files.push(ChangedFile {
+            kind,
+            old_path,
+            path: text(field(&mut rest)?),
+            added: 0,
+            deleted: 0,
+            binary: false,
+        });
+    }
+    let stats = parse_numstat(rest)?;
+    for file in &mut files {
+        let stat = stats.get(&file.path).copied().unwrap_or_default();
+        file.added = stat.added;
+        file.deleted = stat.deleted;
+        file.binary = stat.binary;
+    }
+    Ok(files)
+}
+
 /// Parses `--name-status -z` output, keeping git's order.
 pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<NamedFile>> {
     let mut files = Vec::new();
@@ -781,6 +831,36 @@ mod tests {
             })
         );
         assert!(!stats.contains_key("old.txt"));
+    }
+
+    #[test]
+    fn parses_raw_records_with_the_counts_that_follow_them() {
+        let raw = b":100644 100644 1111111 2222222 M\0src/a.rs\0\
+:100644 100644 3333333 4444444 R087\0old.txt\0new.txt\0\
+:000000 100644 0000000 5555555 A\0img.png\0\
+9\t3\tsrc/a.rs\x002\t1\t\0old.txt\0new.txt\0-\t-\timg.png\0";
+        let file = |kind, old_path: Option<&str>, path: &str, added, deleted, binary| ChangedFile {
+            kind,
+            old_path: old_path.map(str::to_owned),
+            path: path.to_owned(),
+            added,
+            deleted,
+            binary,
+        };
+        assert_eq!(
+            parse_raw_numstat(raw).unwrap(),
+            [
+                file(ChangeKind::Modified, None, "src/a.rs", 9, 3, false),
+                file(ChangeKind::Renamed, Some("old.txt"), "new.txt", 2, 1, false),
+                file(ChangeKind::Added, None, "img.png", 0, 0, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_output_without_changes_or_cut_short_is_handled() {
+        assert_eq!(parse_raw_numstat(b"").unwrap(), []);
+        assert!(parse_raw_numstat(b":100644 100644 1111111 2222222 R100\0old.txt\0").is_err());
     }
 
     #[test]

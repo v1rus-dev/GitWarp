@@ -4,12 +4,14 @@
 //! Everything runs through the `git` CLI. The parsers are free functions so
 //! the machine-readable output can be tested without a repository.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::child::run_with_stdin;
 use crate::conflict::IndexStage;
-use crate::diff::{parse_name_status, parse_numstat};
+use crate::diff::parse_raw_numstat;
+use crate::refs::has_head;
 use crate::{check_output, ChangeKind, Error, FileDiff, Oid, Repo, Result};
 
 /// Largest untracked file whose lines are counted for the `+N` column.
@@ -208,16 +210,17 @@ pub(crate) fn status(repo: &Repo) -> Result<WorkingStatus> {
 
     // An unmerged path shows up in both diffs too (`U` unstaged, `U`/`M`
     // staged); the porcelain's `u` records are the only source for conflicts.
-    let conflicted_set: std::collections::HashSet<&str> =
-        porcelain.conflicted.iter().map(String::as_str).collect();
+    let conflicted_set: HashSet<&str> = porcelain.conflicted.iter().map(String::as_str).collect();
     staged.retain(|file| !conflicted_set.contains(file.path.as_str()));
     unstaged.retain(|file| !conflicted_set.contains(file.path.as_str()));
-    for path in porcelain.untracked {
-        if unstaged.iter().any(|file| file.path == path) {
-            continue;
-        }
-        unstaged.push(untracked_file(repo, path));
-    }
+    let listed: HashSet<&str> = unstaged.iter().map(|file| file.path.as_str()).collect();
+    let untracked: Vec<WorkingFile> = porcelain
+        .untracked
+        .into_iter()
+        .filter(|path| !listed.contains(path.as_str()))
+        .map(|path| untracked_file(repo, path))
+        .collect();
+    unstaged.extend(untracked);
     let mut conflicted: Vec<WorkingFile> = porcelain
         .conflicted
         .into_iter()
@@ -235,25 +238,33 @@ pub(crate) fn status(repo: &Repo) -> Result<WorkingStatus> {
     sort_files(&mut unstaged);
     sort_files(&mut conflicted);
 
+    let head = if porcelain.unborn {
+        None
+    } else {
+        head_commit(repo)?
+    };
+
     Ok(WorkingStatus {
         branch: porcelain.branch,
-        head: head_commit(repo)?,
+        head,
         staged,
         unstaged,
         conflicted,
     })
 }
 
-/// HEAD's commit, or `None` while the branch is unborn.
+/// HEAD's commit, or `None` while the branch is unborn. A commit that HEAD
+/// names but git cannot read is an error.
 pub(crate) fn head_commit(repo: &Repo) -> Result<Option<HeadCommit>> {
     let out = repo
         .command()
         .args(["log", "-1", "--format=%H%x1f%h%x1f%s%x1f%B"])
         .output()
         .map_err(Error::Spawn)?;
-    if !out.status.success() {
+    if !out.status.success() && !has_head(repo)? {
         return Ok(None);
     }
+    let out = check_output(out, "log -1")?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut fields = text.trim_end_matches('\n').splitn(4, '\x1f');
     let id = fields
@@ -533,14 +544,7 @@ pub(crate) fn unstage(repo: &Repo, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let has_head = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .output()
-        .map_err(Error::Spawn)?
-        .status
-        .success();
-    if has_head {
+    if has_head(repo)? {
         run_with_paths(repo, &["restore", "--staged"], paths, "restore --staged")
     } else {
         // `git restore --staged` needs a HEAD to restore from; in an unborn
@@ -557,14 +561,7 @@ pub(crate) fn unstage(repo: &Repo, paths: &[String]) -> Result<()> {
 /// Throws away every local change: the index, tracked edits and untracked
 /// files. Used when a checkout is told to start from a clean work tree.
 pub(crate) fn discard_all(repo: &Repo) -> Result<()> {
-    let has_head = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .output()
-        .map_err(Error::Spawn)?
-        .status
-        .success();
-    if has_head {
+    if has_head(repo)? {
         let out = repo
             .command()
             .args(["reset", "--hard", "HEAD"])
@@ -961,40 +958,29 @@ fn file_patch(
     Ok(diff)
 }
 
-/// One side's changed files, from `git diff`'s name-status and numstat.
+/// One side's changed files, from a single `git diff`.
 fn side(repo: &Repo, cached: bool) -> Result<Vec<WorkingFile>> {
     let scratch = if cached {
         None
     } else {
         ScratchIndex::copy_of(repo)
     };
-    let numstat = run_diff(repo, scratch.as_ref(), cached, "--numstat")?;
-    let name_status = run_diff(repo, scratch.as_ref(), cached, "--name-status")?;
-    let stats = parse_numstat(&numstat)?;
-    let files = parse_name_status(&name_status)?;
-    Ok(files
+    let raw = run_diff(repo, scratch.as_ref(), cached)?;
+    Ok(parse_raw_numstat(&raw)?
         .into_iter()
-        .map(|file| {
-            let stat = stats.get(&file.path).copied().unwrap_or_default();
-            WorkingFile {
-                kind: file.kind,
-                old_path: file.old_path,
-                path: file.path,
-                added: stat.added,
-                deleted: stat.deleted,
-                binary: stat.binary,
-                untracked: false,
-            }
+        .map(|file| WorkingFile {
+            kind: file.kind,
+            old_path: file.old_path,
+            path: file.path,
+            added: file.added,
+            deleted: file.deleted,
+            binary: file.binary,
+            untracked: false,
         })
         .collect())
 }
 
-fn run_diff(
-    repo: &Repo,
-    scratch: Option<&ScratchIndex>,
-    cached: bool,
-    mode: &'static str,
-) -> Result<Vec<u8>> {
+fn run_diff(repo: &Repo, scratch: Option<&ScratchIndex>, cached: bool) -> Result<Vec<u8>> {
     let mut command = repo.read_command();
     if let Some(scratch) = scratch {
         scratch.apply(&mut command);
@@ -1003,7 +989,13 @@ fn run_diff(
     if cached {
         command.arg("--cached");
     }
-    command.args([mode, "-z", "--find-renames", "--no-ext-diff"]);
+    command.args([
+        "--raw",
+        "--numstat",
+        "-z",
+        "--find-renames",
+        "--no-ext-diff",
+    ]);
     let out = command.output().map_err(Error::Spawn)?;
     Ok(check_output(out, "diff")?.stdout)
 }
@@ -1050,12 +1042,15 @@ fn count_lines(bytes: &[u8]) -> usize {
 #[derive(Debug, Default)]
 struct Porcelain {
     branch: Option<String>,
+    /// The branch has no commit yet.
+    unborn: bool,
     untracked: Vec<String>,
     conflicted: Vec<String>,
 }
 
 /// Parses `git status --porcelain=v2 -z --branch` for the facts the two
-/// diffs do not carry: the branch, untracked paths and conflicts.
+/// diffs do not carry: the branch and whether it is unborn, untracked paths and
+/// conflicts.
 fn parse_porcelain(raw: &[u8]) -> Result<Porcelain> {
     let mut out = Porcelain::default();
     let mut fields = raw.split(|&byte| byte == 0);
@@ -1069,6 +1064,8 @@ fn parse_porcelain(raw: &[u8]) -> Result<Porcelain> {
             if head != "(detached)" {
                 out.branch = Some(head.to_string());
             }
+        } else if text == "# branch.oid (initial)" {
+            out.unborn = true;
         } else if let Some(path) = text.strip_prefix("? ") {
             out.untracked.push(path.to_string());
         } else if let Some(rest) = text.strip_prefix("u ") {
@@ -1469,6 +1466,13 @@ mod tests {
         assert_eq!(parsed.branch.as_deref(), Some("main"));
         assert_eq!(parsed.untracked, ["new file.txt"]);
         assert_eq!(parsed.conflicted, ["src/conflict.rs"]);
+        assert!(!parsed.unborn);
+    }
+
+    #[test]
+    fn an_initial_branch_oid_means_the_branch_is_unborn() {
+        let parsed = parse_porcelain(b"# branch.oid (initial)\0# branch.head main\0").unwrap();
+        assert!(parsed.unborn);
     }
 
     #[test]
