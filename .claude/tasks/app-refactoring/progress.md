@@ -138,3 +138,9 @@
 - Tests: `tests/working_status.rs` (10), 2 parser tests, 1 porcelain test. Per the implementer, 3 failed on the old code (the two process counts and the unreadable `HEAD` commit); the content tests passed before and after.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core` (434), `-p ui`, `-p app` (1001), git 2.56.1.
 - Not verified: Windows and macOS; the app was not run (no visible change in a readable repository).
+
+### M2.S8 — Read a commit's files and diffs in one process
+- `diff.rs`: `commit_changes` and `file_diff_with` each run one `diff-tree --root --diff-merges=first-parent`; the dead `diff_tree`, `parse_name_status` and `NamedFile` are removed.
+- Tests: `tests/commit_diffs.rs` (8). Per the implementer, only the 2 process-count tests failed on the old code (3 and 2 processes); the content tests passed before and after.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core` (441), `-p ui`, `-p app` (1001 passed, 1 ignored), git 2.56.1.
+- Not verified: Windows and macOS, git 2.31; the app was not run (no visible change).

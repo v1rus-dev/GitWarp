@@ -231,27 +231,24 @@ pub(crate) fn details(repo: &Repo, oid: Oid) -> Result<CommitDetails> {
 /// Lists the files a commit changed, diffed against its first parent (or the
 /// empty tree for a root commit).
 pub(crate) fn changes(repo: &Repo, oid: Oid) -> Result<Vec<ChangedFile>> {
-    let parents = parents(repo, oid)?;
-    let parent = parents.first().map(Oid::to_string);
-
-    let numstat = diff_tree(repo, parent.as_deref(), oid, "--numstat")?;
-    let name_status = diff_tree(repo, parent.as_deref(), oid, "--name-status")?;
-    let stats = parse_numstat(&numstat)?;
-    let files = parse_name_status(&name_status)?;
-    Ok(files
-        .into_iter()
-        .map(|file| {
-            let stat = stats.get(&file.path).copied().unwrap_or_default();
-            ChangedFile {
-                kind: file.kind,
-                old_path: file.old_path,
-                path: file.path,
-                added: stat.added,
-                deleted: stat.deleted,
-                binary: stat.binary,
-            }
-        })
-        .collect())
+    let out = repo
+        .command()
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--numstat",
+            "--find-renames",
+            "--root",
+            "--diff-merges=first-parent",
+            "--no-commit-id",
+        ])
+        .arg(oid.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    let out = check_output(out, "diff-tree")?;
+    parse_raw_numstat(&out.stdout)
 }
 
 /// Reads the unified diff of one file against the commit's first parent.
@@ -272,9 +269,6 @@ pub(crate) fn file_diff_with(
     old_path: Option<&str>,
     options: DiffOptions,
 ) -> Result<FileDiff> {
-    let parents = parents(repo, oid)?;
-    let parent = parents.first().map(Oid::to_string);
-
     let mut command = repo.command();
     command.args([
         "diff-tree",
@@ -284,16 +278,10 @@ pub(crate) fn file_diff_with(
         "--no-color",
         "--no-ext-diff",
         "--no-commit-id",
+        "--root",
+        "--diff-merges=first-parent",
     ]);
     command.args(options.args());
-    match &parent {
-        Some(parent) => {
-            command.arg(parent);
-        }
-        None => {
-            command.arg("--root");
-        }
-    }
     command.arg(oid.to_string()).arg("--").arg(path);
     // Both sides of a rename must match the pathspec, or git reports the new
     // name as an addition instead of following the rename.
@@ -352,40 +340,12 @@ fn parents(repo: &Repo, oid: Oid) -> Result<Vec<Oid>> {
         .collect()
 }
 
-/// Runs `diff-tree` with one output mode for the two sides.
-fn diff_tree(repo: &Repo, parent: Option<&str>, oid: Oid, mode: &'static str) -> Result<Vec<u8>> {
-    let mut command = repo.command();
-    command.args(["diff-tree", "-r", "-z", "--find-renames", "--no-commit-id"]);
-    match parent {
-        Some(parent) => {
-            command.arg(parent);
-        }
-        None => {
-            command.arg("--root");
-        }
-    }
-    let out = command
-        .arg(mode)
-        .arg(oid.to_string())
-        .output()
-        .map_err(Error::Spawn)?;
-    Ok(check_output(out, "diff-tree")?.stdout)
-}
-
 /// One file's line counts, from `--numstat -z`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stat {
     pub(crate) added: usize,
     pub(crate) deleted: usize,
     pub(crate) binary: bool,
-}
-
-/// One file's status, from `--name-status -z`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NamedFile {
-    pub(crate) kind: ChangeKind,
-    pub(crate) old_path: Option<String>,
-    pub(crate) path: String,
 }
 
 fn parse_details(raw: &[u8]) -> Result<CommitDetails> {
@@ -529,40 +489,6 @@ pub(crate) fn parse_raw_numstat(raw: &[u8]) -> Result<Vec<ChangedFile>> {
         file.added = stat.added;
         file.deleted = stat.deleted;
         file.binary = stat.binary;
-    }
-    Ok(files)
-}
-
-/// Parses `--name-status -z` output, keeping git's order.
-pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<NamedFile>> {
-    let mut files = Vec::new();
-    let mut fields = raw.split(|&b| b == 0);
-    while let Some(record) = fields.next() {
-        if record.is_empty() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(record);
-        let letter = text.chars().next().ok_or(Error::Parse("name-status"))?;
-        let kind = ChangeKind::from_letter(letter);
-        let (old_path, path) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
-            let old = fields.next().ok_or(Error::Parse("name-status old path"))?;
-            let new = fields.next().ok_or(Error::Parse("name-status new path"))?;
-            (
-                Some(String::from_utf8_lossy(old).into_owned()),
-                String::from_utf8_lossy(new).into_owned(),
-            )
-        } else {
-            (
-                None,
-                String::from_utf8_lossy(fields.next().ok_or(Error::Parse("name-status path"))?)
-                    .into_owned(),
-            )
-        };
-        files.push(NamedFile {
-            kind,
-            old_path,
-            path,
-        });
     }
     Ok(files)
 }
@@ -861,19 +787,6 @@ mod tests {
     fn raw_output_without_changes_or_cut_short_is_handled() {
         assert_eq!(parse_raw_numstat(b"").unwrap(), []);
         assert!(parse_raw_numstat(b":100644 100644 1111111 2222222 R100\0old.txt\0").is_err());
-    }
-
-    #[test]
-    fn parses_name_status_renames_and_plain_files() {
-        let raw = b"M\0src/a.rs\0R050\0old.txt\0new.txt\0A\0fresh.rs\0";
-        let files = parse_name_status(raw).unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0].kind, ChangeKind::Modified);
-        assert_eq!(files[0].path, "src/a.rs");
-        assert_eq!(files[1].kind, ChangeKind::Renamed);
-        assert_eq!(files[1].old_path.as_deref(), Some("old.txt"));
-        assert_eq!(files[1].path, "new.txt");
-        assert_eq!(files[2].kind, ChangeKind::Added);
     }
 
     #[test]

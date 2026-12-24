@@ -387,7 +387,8 @@
       "acceptance": "commit changes and the diff of one file start 1 git process each (counted by a unix wrapper) and equal fixed expected results for a root commit, a merge commit against its first parent, a rename, a copy, a binary file and a type change",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #14; diff.rs changes, file_diff_with; reuse the combined parser of M2.S7. Write the comparison tests first and see them pass on the old code, apart from the count. See 'M2 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M2.S9",
