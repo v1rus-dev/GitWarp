@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use git_core::Oid;
+use git_core::{Oid, Operation};
 use ui::TreeNodeTrailing;
 
+use super::menu::sidebar_menu;
 use super::*;
+use crate::web_links;
 
 fn reference(kind: RefKind, name: &str) -> Ref {
     Ref {
