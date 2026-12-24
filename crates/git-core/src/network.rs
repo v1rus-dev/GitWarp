@@ -20,7 +20,8 @@ use crate::process_tree::{self, Reach};
 use crate::{check_output, refs, Error, Git, Head, Repo, Result};
 
 /// Extra environment (askpass, SSH settings) and whether git may interactively
-/// prompt. `NetworkContext::default()` is non-interactive.
+/// prompt. `NetworkContext::default()` is non-interactive: no askpass program
+/// from the user's environment or config is run, only one the context names.
 #[derive(Debug, Clone, Default)]
 pub struct NetworkContext {
     /// Variables laid over git's own ones, e.g. `GIT_ASKPASS` or
@@ -1181,6 +1182,19 @@ fn run_streaming_inner(
             Stdio::null()
         })
         .stderr(Stdio::piped());
+    let interactive = context
+        .env
+        .iter()
+        .any(|(key, value)| key == "GIT_TERMINAL_PROMPT" && value == "1");
+    if !interactive {
+        // Set but empty, `GIT_ASKPASS` makes git skip `core.askPass` and
+        // `SSH_ASKPASS`; forcing an empty askpass makes ssh fail at once on a
+        // locked key instead of waiting on a terminal.
+        cmd.env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "force");
+    }
+    // After the defaults above, so the context's own helper wins.
     for (key, value) in &context.env {
         cmd.env(key, value);
     }

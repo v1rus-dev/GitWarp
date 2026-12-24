@@ -70,6 +70,7 @@ use crate::sidebar::{
     SidebarAction, SidebarActionHandler, SidebarExtras, SidebarMenuEntry, WorktreeAction,
     WorktreePanel,
 };
+use crate::stall;
 use crate::syntax::{self, HighlightSpan, Highlighted, Token};
 use crate::web_links::{self, HostLink};
 use crate::workspace::{
@@ -586,6 +587,8 @@ pub struct RepositoryView {
     background_fetch_task: Option<Task<()>>,
     /// A background fetch is in flight; the next tick skips while it runs.
     background_fetch_running: bool,
+    /// How long a background fetch may stay silent; tests shorten it.
+    background_fetch_stall_limit: Duration,
     /// The project's bulk Fetch / Pull / Push works on this repository: the
     /// watcher holds its flushes, like for the view's own network job.
     bulk_running: bool,
@@ -751,6 +754,11 @@ struct NetworkRun<'a> {
 /// The first background fetch waits a little (for the history to load), so a
 /// repository opened after a while away shows remote changes soon.
 const BACKGROUND_FETCH_FIRST: Duration = Duration::from_secs(3);
+/// A background fetch that prints nothing for this long is cancelled. It is
+/// this long because with two or more remotes git passes `--progress` on to
+/// none of them and prints nothing for a remote until it is done: a shorter
+/// limit would cut healthy downloads on every try.
+const BACKGROUND_FETCH_STALL_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a view that is shown again waits for its first background fetch:
 /// the time left of the interval since its last fetch, but never less than
 /// [`BACKGROUND_FETCH_FIRST`]. A view that never fetched waits just that.
@@ -1284,6 +1292,7 @@ impl RepositoryView {
             last_fetch: None,
             background_fetch_task: None,
             background_fetch_running: false,
+            background_fetch_stall_limit: BACKGROUND_FETCH_STALL_LIMIT,
             bulk_running: false,
             fingerprint: None,
             fingerprint_generation: 0,
@@ -3952,6 +3961,7 @@ impl RepositoryView {
         };
         self.background_fetch_running = true;
         self.last_fetch = Some(Instant::now());
+        let stall_limit = self.background_fetch_stall_limit;
         cx.spawn(async move |this, cx| {
             let changed = cx
                 .background_executor()
@@ -3965,6 +3975,8 @@ impl RepositoryView {
                         }
                     };
                     let before = ref_snapshot(&repo);
+                    let cancel = git_core::network::CancelToken::new();
+                    let output = stall::watch(stall_limit, cancel.clone());
                     let outcome = git_core::network::fetch(
                         &repo,
                         &FetchOptions {
@@ -3973,8 +3985,11 @@ impl RepositoryView {
                             prune: true,
                         },
                         &context,
-                        &git_core::network::CancelToken::new(),
-                        |_| {},
+                        &cancel,
+                        move |_| {
+                            // Fails only once the watchdog has given up.
+                            let _ = output.send(());
+                        },
                     );
                     match outcome {
                         Ok(_) => before != ref_snapshot(&repo),
@@ -11332,6 +11347,120 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |view, cx| view.resume(window, cx)));
         cx.run_until_parked();
         assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    /// Makes the view run a `sh` script for git, cut off from the developer's
+    /// git and SSH settings, that runs `on_fetch` before a fetch.
+    #[cfg(unix)]
+    fn use_scripted_git(
+        repo: &Path,
+        view: &Entity<RepositoryView>,
+        cx: &mut gpui::VisualTestContext,
+        on_fetch: &str,
+    ) {
+        let script = repo.join(".git/scripted-git");
+        write_script(
+            &script,
+            &format!(
+                "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n\
+                 unset GIT_SSH GIT_SSH_COMMAND\n\
+                 for a; do\n\
+                 if [ \"$a\" = fetch ]; then\n{on_fetch}\nbreak\nfi\n\
+                 done\n\
+                 exec git \"$@\""
+            ),
+        );
+        let git = git_core::Git::resolve(git_core::GitChoice::Custom(script))
+            .expect("the script answers --version")
+            .git;
+        view.update(cx, |view, _| view.git = Ok(Arc::new(git)));
+    }
+
+    /// Writes an executable `sh` script. A shell writes it: a write handle in
+    /// this process could leak into a child of a parallel test and make running
+    /// it fail with ETXTBSY.
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+            .arg(path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .output()
+            .expect("sh runs");
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// A fetch whose ssh never answers is cancelled once it has been silent for
+    /// the limit, and the watcher signal held meanwhile is applied.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_silent_background_fetch_is_cancelled(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("fetch-stall");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        use_scripted_git(repo.path(), &view, &mut cx, "");
+        let ssh = repo.path().join(".git/ssh");
+        let started = repo.path().join(".git/ssh-started");
+        write_script(&ssh, &format!(": > '{}'\nexec sleep 30", started.display()));
+        run_git(
+            repo.path(),
+            &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
+        );
+        run_git(
+            repo.path(),
+            &["remote", "add", "origin", "ssh://host.invalid/repo.git"],
+        );
+        outside_commit(repo.path());
+
+        let before = Instant::now();
+        view.update(&mut cx, |view, cx| {
+            view.background_fetch_stall_limit = Duration::from_secs(5);
+            view.background_fetch_tick(cx);
+            assert!(view.background_fetch_running);
+            view.watch_pending |= Kinds::HEAD | Kinds::REFS;
+            view.flush_watch(cx);
+            assert!(!view.watch_pending.is_empty(), "not held during the fetch");
+        });
+        cx.run_until_parked();
+
+        assert!(started.exists(), "ssh was not run");
+        assert!(
+            before.elapsed() < Duration::from_secs(25),
+            "the fetch ran until ssh ended by itself"
+        );
+        assert!(!view.read_with(&cx, |view, _| view.background_fetch_running));
+        cx.executor().advance_clock(WATCH_FLUSH * 2);
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.watch_pending.is_empty()));
+        assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    /// The limit is on silence, not on the length of the whole fetch.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_background_fetch_that_keeps_printing_is_not_cancelled(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("fetch-printing");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let finished = repo.path().join(".git/fetch-finished");
+        // 7 s of output, a line every 0.5 s, against a limit of 5 s.
+        let on_fetch = format!(
+            "i=0\n\
+             while [ $i -lt 14 ]; do echo \"line $i\" >&2; sleep 0.5; i=$((i+1)); done\n\
+             : > '{}'\n\
+             exit 0",
+            finished.display()
+        );
+        use_scripted_git(repo.path(), &view, &mut cx, &on_fetch);
+
+        view.update(&mut cx, |view, cx| {
+            view.background_fetch_stall_limit = Duration::from_secs(5);
+            view.background_fetch_tick(cx);
+        });
+        cx.run_until_parked();
+
+        assert!(finished.exists(), "the fetch was cut");
+        assert!(!view.read_with(&cx, |view, _| view.background_fetch_running));
     }
 
     #[gpui::test]

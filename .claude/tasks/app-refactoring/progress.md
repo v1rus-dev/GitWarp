@@ -198,3 +198,11 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 5 new; with the reads made eager again the resume, repeated-check and activation ones fail (checked by the main session). The job and re-baseline ones pin behaviour.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1020 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M3.S5 — Let the background fetch recover and never ask
+- New `app/src/stall.rs`: a thread cancels the background fetch after 10 minutes without output; the limit is a view field so tests shorten it.
+- `git-core/src/network.rs`: a context without `GIT_TERMINAL_PROMPT=1` gets an empty `GIT_ASKPASS` and `SSH_ASKPASS` with `SSH_ASKPASS_REQUIRE=force`, under the context's own variables.
+- Tests: 6 in `git-core/tests/network_no_prompt.rs`, 2 in `repo_view.rs`; the implementer saw each fail without the fix or under a matching mutation.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p git-core` (all passed), `cargo test -p app` (1022 passed, 1 ignored).
+- The implementer saw `git::tests::hung_executable_times_out` (git-core, untouched) fail once under high load; it passed on the next run and on the main session's.
+- Not verified: Windows and macOS; a real locked SSH key; the app was not run (no visible change).

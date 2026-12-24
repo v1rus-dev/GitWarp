@@ -519,7 +519,8 @@
       "acceptance": "With a fake git or ssh that hangs and a short injected limit, the background fetch ends by cancel, background_fetch_running is cleared and a held watcher signal is applied; one that prints regularly for longer than the limit is not cut; the production limit is 10 minutes without output. A non-interactive network call runs neither core.askPass nor an inherited SSH_ASKPASS (marker file; variables set on a child process, never std::env::set_var), while a job with accounts keeps our helper in GIT_ASKPASS and interactive calls are unchanged; both existing job_context environment tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/services.md #4; repo_view.rs background_fetch_tick; git-core/src/network.rs run_streaming_inner. The measured facts behind the limit and SSH_ASKPASS_REQUIRE=force are in the design section. Sleeping helpers must end by themselves; throwaway keys only. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S6",

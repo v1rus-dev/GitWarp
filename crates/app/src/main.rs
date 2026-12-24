@@ -58,6 +58,7 @@ mod rescan;
 mod settings;
 mod settings_ui;
 mod sidebar;
+mod stall;
 mod syntax;
 mod telemetry;
 #[cfg(test)]
