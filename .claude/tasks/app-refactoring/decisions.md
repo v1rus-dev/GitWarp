@@ -43,3 +43,5 @@
 - ASSUMPTION: after a cancel the pipes are closed, so a process git left behind dies on its next write; this also holds for a token cancelled later, as in a bulk operation — the user asked to stop — return from the readers only on EOF.
 - ASSUMPTION: long network output keeps 100 first and 100 last lines, with an English `[... N lines omitted ...]` mark among git's own lines — same total as the old 200 limit — change `KEPT_LINES` in `network.rs`.
 - ASSUMPTION: the download stall limit is 30 s without any data — long enough for a slow link, ends a dead one — change `DOWNLOAD_STALL_LIMIT` in `forge/src/api/releases.rs`.
+- DECISION: M2.S6 adds the public variant `Error::NotRemoved { path, others }` — alternative: reuse `Error::Git`, which would present the text as git's own message — remove it together with the check at the end of `clean` in `status.rs`.
+- ASSUMPTION: one `git clean` gets at most 24,000 bytes of paths on every platform — fits the 32,767 characters of Windows with room for the options, and the same code is tested on Linux; a very large discard costs more processes — change `CLEAN_ARGS_LEN` in `status.rs`.

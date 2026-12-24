@@ -62,6 +62,13 @@ pub enum Error {
     WhitespaceIgnored {
         path: String,
     },
+    /// Untracked paths that git left in place, though it reported success: it
+    /// never deletes a nested repository. `path` is the first one, `others`
+    /// how many more there are.
+    NotRemoved {
+        path: String,
+        others: usize,
+    },
     /// The user stopped a long-running operation (a clone).
     Cancelled {
         command: &'static str,
@@ -194,6 +201,16 @@ impl fmt::Display for Error {
                 "cannot stage or unstage single lines of {path} while whitespace changes are \
                  ignored; use the whole hunk or show whitespace changes"
             ),
+            Error::NotRemoved { path, others } => {
+                write!(f, "git did not remove {path}")?;
+                if *others > 0 {
+                    write!(f, " and {others} more")?;
+                }
+                write!(
+                    f,
+                    "; a nested repository keeps its own history, so delete its folder yourself"
+                )
+            }
             Error::TooLarge { what } => write!(f, "the {what} is too large to show"),
             Error::Cancelled { command } => write!(f, "git {command} was cancelled"),
         }

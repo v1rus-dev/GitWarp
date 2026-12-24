@@ -448,11 +448,7 @@ pub(crate) fn stage(repo: &Repo, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut command = literal_command(repo);
-    command.args(["add", "-A", "--"]);
-    command.args(paths);
-    let out = command.output().map_err(Error::Spawn)?;
-    check_output(out, "add").map(drop)
+    run_with_paths(repo, &["add", "-A"], paths, "add")
 }
 
 /// Which side of a merge wins when a conflicted file is resolved wholesale.
@@ -544,22 +540,18 @@ pub(crate) fn unstage(repo: &Repo, paths: &[String]) -> Result<()> {
         .map_err(Error::Spawn)?
         .status
         .success();
-    let mut command = literal_command(repo);
     if has_head {
-        command.args(["restore", "--staged", "--"]);
+        run_with_paths(repo, &["restore", "--staged"], paths, "restore --staged")
     } else {
         // `git restore --staged` needs a HEAD to restore from; in an unborn
         // branch the index entry is simply removed.
-        command.args(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"]);
+        run_with_paths(
+            repo,
+            &["rm", "--cached", "-r", "-q", "--ignore-unmatch"],
+            paths,
+            "rm --cached",
+        )
     }
-    command.args(paths);
-    let out = command.output().map_err(Error::Spawn)?;
-    let name = if has_head {
-        "restore --staged"
-    } else {
-        "rm --cached"
-    };
-    check_output(out, name).map(drop)
 }
 
 /// Throws away every local change: the index, tracked edits and untracked
@@ -589,22 +581,95 @@ pub(crate) fn discard_all(repo: &Repo) -> Result<()> {
 }
 
 /// Restores tracked files from the index and removes untracked ones.
+///
+/// An untracked path that git leaves in place is [`Error::NotRemoved`]; the
+/// other paths are removed all the same.
 pub(crate) fn discard(repo: &Repo, tracked: &[String], untracked: &[String]) -> Result<()> {
     if !tracked.is_empty() {
-        let mut command = literal_command(repo);
-        command.args(["restore", "--worktree", "--"]);
-        command.args(tracked);
-        let out = command.output().map_err(Error::Spawn)?;
-        check_output(out, "restore --worktree")?;
+        run_with_paths(
+            repo,
+            &["restore", "--worktree"],
+            tracked,
+            "restore --worktree",
+        )?;
     }
-    if !untracked.is_empty() {
-        let mut command = literal_command(repo);
-        command.args(["clean", "-f", "-q", "--"]);
-        command.args(untracked);
-        let out = command.output().map_err(Error::Spawn)?;
-        check_output(out, "clean")?;
+    clean(repo, untracked)
+}
+
+/// Deletes the untracked `paths`; an empty list deletes nothing.
+fn clean(repo: &Repo, paths: &[String]) -> Result<()> {
+    // `git clean` cannot read its paths from a file, so they go into the
+    // arguments of as many runs as it takes. Like a single run, a failed one
+    // does not keep the other paths from being removed.
+    let mut result = Ok(());
+    for chunk in argument_chunks(paths, CLEAN_ARGS_LEN) {
+        let run = literal_command(repo)
+            .args(["clean", "-f", "-q", "--"])
+            .args(chunk)
+            .output()
+            .map_err(Error::Spawn)
+            .and_then(|out| check_output(out, "clean").map(drop));
+        result = result.and(run);
     }
+    result?;
+    // git skips a nested repository without a word and reports success. A
+    // dangling link still counts as present, so the link itself is asked for.
+    let mut left = paths
+        .iter()
+        .filter(|path| fs::symlink_metadata(repo.root().join(path)).is_ok());
+    match left.next() {
+        Some(path) => Err(Error::NotRemoved {
+            path: path.clone(),
+            others: left.count(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Runs `git <args>` on `paths`, taken literally and passed through stdin:
+/// a large change set does not fit into the arguments of a process.
+///
+/// `paths` must not be empty: without a path some commands act on everything.
+fn run_with_paths(repo: &Repo, args: &[&str], paths: &[String], name: &'static str) -> Result<()> {
+    let mut command = literal_command(repo);
+    command
+        .args(args)
+        .args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let (out, written) = run_with_stdin(&mut command, &input)?;
+    check_output(out, name)?;
+    written?;
     Ok(())
+}
+
+/// Bytes of paths in the arguments of one `git clean`. Windows allows 32,767
+/// characters for the whole command line; the rest is for git's own path, its
+/// options and the folder of the repository.
+const CLEAN_ARGS_LEN: usize = 24_000;
+
+/// Splits `paths` into runs of at most `limit` bytes, counting quotes and a
+/// space for each path. A path over the limit gets a run of its own.
+fn argument_chunks(paths: &[String], limit: usize) -> Vec<&[String]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut len = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let cost = path.len() + 3;
+        if index > start && len + cost > limit {
+            chunks.push(&paths[start..index]);
+            start = index;
+            len = 0;
+        }
+        len += cost;
+    }
+    if start < paths.len() {
+        chunks.push(&paths[start..]);
+    }
+    chunks
 }
 
 /// Stages the picked hunks/lines of one unstaged file.
@@ -1308,6 +1373,17 @@ mod tests {
             }],
             ..FileDiff::default()
         }
+    }
+
+    #[test]
+    fn argument_chunks_keep_every_path_in_order_within_the_limit() {
+        let paths = ["aaaa", "bbbb", "cc", "a path over the limit", "d"].map(str::to_owned);
+        let chunks = argument_chunks(&paths, 14);
+        assert_eq!(
+            chunks,
+            [&paths[..2], &paths[2..3], &paths[3..4], &paths[4..]]
+        );
+        assert!(argument_chunks(&[], 14).is_empty());
     }
 
     #[test]

@@ -492,6 +492,9 @@ impl Repo {
     }
 
     /// Restores `tracked` files from the index and deletes `untracked` ones.
+    ///
+    /// Git never deletes a nested repository: such a path stays as it is and
+    /// is reported as [`Error::NotRemoved`], while the others are deleted.
     pub fn discard(&self, tracked: &[String], untracked: &[String]) -> Result<()> {
         status::discard(self, tracked, untracked)
     }

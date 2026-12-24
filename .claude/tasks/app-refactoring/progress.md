@@ -125,3 +125,9 @@
 - Tests: 2 in `tests/worktree_versions.rs` (unix, wrapper reporting 2.35.0 and 2.36.0), 2 parser tests. The 2.35 test failed on the old code; the 2.36 one passed there and guards the kept `-z`. The existing parser tests only got the new separator argument.
 - Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core`, `-p app` (1001 passed, 1 ignored), `-p ui`, git 2.56.1.
 - Not verified: Windows and macOS; a real git older than 2.36 (there a worktree path holding a line break cannot be read, as git does not quote it); the app was not run (no visible change).
+
+### M2.S6 — Stage, unstage and discard any number of paths
+- `status.rs`: `add`, `restore` and `rm --cached` read their paths from stdin (`--pathspec-from-file=- --pathspec-file-nul`, still literal). `git clean` has no such option, so its paths are split into runs of at most 24,000 bytes; a failed run does not stop the next ones. A path that still exists after a successful `clean` is reported as the new `Error::NotRemoved`, which names it.
+- Tests: 7 in `tests/many_paths.rs`, 1 unit test for the splitting. On the old code the 2 tests with 12,000 paths failed ("Argument list too long") and so did the 2 nested-repository ones (`Ok` returned); the other 3 (literal names, empty lists, dangling link) passed there and guard existing behaviour.
+- Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, tests of `git-core` (421), `app` (1001 passed, 1 ignored), `ui`, `forge`, `git-graph`, git 2.56.1.
+- Not verified: Windows and macOS, so the Windows command-line limit is only covered by the size of the runs; a real git 2.31; the app was not run (the only visible change is the new error text).
