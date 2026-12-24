@@ -21,6 +21,7 @@ mod create_pr_dialog;
 mod credential_dialog;
 mod details;
 mod diff_model;
+mod diff_rows;
 mod error_dialog;
 mod format;
 mod graph_paint;
