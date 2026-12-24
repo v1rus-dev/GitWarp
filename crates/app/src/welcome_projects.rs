@@ -952,15 +952,13 @@ mod tests {
         projects: Vec<ProjectRecord>,
     ) -> gpui::VisualTestContext {
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     projects,
                     ..Default::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
         let (cx, _) = crate::test_support::open_workspace(crate::test_support::git(), cx);
         cx
@@ -996,17 +994,15 @@ mod tests {
             })
             .collect();
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     projects: vec![record("p1", "older", 100), record("p2", "newer", 900)],
                     recent,
                     show_activity: true,
                     ..Default::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
         let (mut cx, _) = crate::test_support::open_workspace(crate::test_support::git(), cx);
         cx.run_until_parked();
@@ -1087,9 +1083,9 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::VisualTestContext, Entity<Workspace>) {
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     projects: vec![record("p1", "only", 100)],
                     recent: ["a", "b"]
                         .iter()
@@ -1101,9 +1097,7 @@ mod tests {
                         .collect(),
                     ..Default::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
         let (mut cx, workspace) =
             crate::test_support::open_workspace(crate::test_support::git(), cx);

@@ -125,7 +125,8 @@ fn macos_menus() -> Vec<Menu> {
 
 /// The loaded settings and where they are saved.
 struct AppSettings {
-    path: Option<PathBuf>,
+    /// `None` keeps the settings in memory only.
+    store: Option<SettingsStore>,
     settings: Settings,
     /// A save is running on the background executor.
     save_in_flight: bool,
@@ -133,6 +134,18 @@ struct AppSettings {
     /// then saves once more), or the last save failed (the next change or the
     /// quit flush writes them).
     dirty: bool,
+}
+
+impl AppSettings {
+    /// `store` is the one `settings` were loaded from.
+    fn new(store: Option<SettingsStore>, settings: Settings) -> Self {
+        Self {
+            store,
+            settings,
+            save_in_flight: false,
+            dirty: false,
+        }
+    }
 }
 
 impl Global for AppSettings {}
@@ -153,14 +166,14 @@ fn copy_with_toast(
 /// flight makes this one just mark the state dirty, so a burst of changes
 /// costs one more write, not one write each.
 fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
-    let (path, snapshot) = {
+    let (store, snapshot) = {
         if cx.try_global::<AppSettings>().is_none() {
             return;
         }
         let state = cx.global_mut::<AppSettings>();
         f(&mut state.settings);
         telemetry::set_enabled(state.settings.telemetry);
-        let Some(path) = state.path.clone() else {
+        let Some(store) = state.store.clone() else {
             return;
         };
         if state.save_in_flight {
@@ -169,23 +182,25 @@ fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         }
         state.save_in_flight = true;
         state.dirty = false;
-        (path, state.settings.clone())
+        (store, state.settings.clone())
     };
-    save_settings(cx, path, snapshot);
+    save_settings(cx, store, snapshot);
 }
 
 /// Writes one snapshot off the UI thread, then saves again if the settings
 /// changed while it ran.
-fn save_settings(cx: &mut App, path: PathBuf, snapshot: Settings) {
+fn save_settings(cx: &mut App, store: SettingsStore, snapshot: Settings) {
     let sequence = settings::next_sequence();
     cx.spawn(async move |cx| {
-        let save_path = path.clone();
         let saved = cx
             .background_executor()
-            .spawn(async move { SettingsStore::new(save_path).save_snapshot(sequence, &snapshot) })
+            .spawn({
+                let store = store.clone();
+                async move { store.save_snapshot(sequence, &snapshot) }
+            })
             .await;
         if let Err(e) = &saved {
-            log::warn!("failed to save settings to {}: {e}", path.display());
+            log::warn!("failed to save settings to {}: {e}", store.path().display());
         }
         cx.update(|cx| finish_save(cx, saved.is_ok()));
     })
@@ -205,14 +220,14 @@ fn finish_save(cx: &mut App, saved: bool) {
             return;
         }
         state.dirty = false;
-        let Some(path) = state.path.clone() else {
+        let Some(store) = state.store.clone() else {
             return;
         };
         state.save_in_flight = true;
-        Some((path, state.settings.clone()))
+        Some((store, state.settings.clone()))
     };
-    if let Some((path, snapshot)) = next {
-        save_settings(cx, path, snapshot);
+    if let Some((store, snapshot)) = next {
+        save_settings(cx, store, snapshot);
     }
 }
 
@@ -223,20 +238,20 @@ fn flush_settings(cx: &mut App) {
     if cx.try_global::<AppSettings>().is_none() {
         return;
     }
-    let pending = {
+    let (store, settings) = {
         let state = cx.global_mut::<AppSettings>();
         if !(state.save_in_flight || state.dirty) {
             return;
         }
         state.save_in_flight = false;
         state.dirty = false;
-        let Some(path) = state.path.clone() else {
+        let Some(store) = state.store.clone() else {
             return;
         };
-        (path, state.settings.clone())
+        (store, state.settings.clone())
     };
-    if let Err(e) = SettingsStore::new(pending.0.clone()).save(&pending.1) {
-        log::warn!("failed to save settings to {}: {e}", pending.0.display());
+    if let Err(e) = store.save(&settings) {
+        log::warn!("failed to save settings to {}: {e}", store.path().display());
         cx.global_mut::<AppSettings>().dirty = true;
     }
 }
@@ -305,9 +320,9 @@ fn main() {
             }
         };
 
-    let config_path = settings::config_dir().map(|dir| dir.join("settings.json"));
-    let loaded = match &config_path {
-        Some(path) => SettingsStore::new(path.clone()).load(),
+    let store = settings::config_dir().map(|dir| SettingsStore::new(dir.join("settings.json")));
+    let loaded = match &store {
+        Some(store) => store.load(),
         None => {
             log::warn!("no configuration directory found; using default settings");
             Settings::default()
@@ -512,12 +527,7 @@ fn main() {
             // the list's own context.
             history_view::bind_history_keys(cx, &loaded);
             changes_view::bind_keys(cx, &loaded);
-            cx.set_global(AppSettings {
-                path: config_path,
-                settings: loaded,
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(AppSettings::new(store, loaded));
             accounts::init_secret_store(cx);
             cx.set_global(network_service::NetworkService::start());
             // A background save may still be in flight when the user quits;
@@ -714,7 +724,7 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_global(AppSettings {
-                path: Some(path.clone()),
+                store: Some(SettingsStore::new(&path)),
                 settings: Settings {
                     theme: ThemePref::Dark,
                     ..Default::default()
@@ -738,7 +748,7 @@ mod tests {
 
     fn set_settings(cx: &mut App, path: &Path, save_in_flight: bool, dirty: bool) {
         cx.set_global(AppSettings {
-            path: Some(path.to_owned()),
+            store: Some(SettingsStore::new(path)),
             settings: Settings::default(),
             save_in_flight,
             dirty,

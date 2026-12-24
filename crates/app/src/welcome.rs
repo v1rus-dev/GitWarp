@@ -2819,12 +2819,7 @@ mod tests {
             ..Default::default()
         };
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings,
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(crate::AppSettings::new(None, settings));
         });
         let (mut cx, workspace) =
             crate::test_support::open_workspace(crate::test_support::git(), cx);
@@ -2893,12 +2888,7 @@ mod tests {
             ..Default::default()
         };
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings,
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(crate::AppSettings::new(None, settings));
         });
         crate::test_support::open_workspace(crate::test_support::git(), cx)
     }

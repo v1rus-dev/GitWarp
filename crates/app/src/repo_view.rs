@@ -9704,12 +9704,7 @@ mod tests {
             imported_from: None,
         });
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings,
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(crate::AppSettings::new(None, settings));
         });
         // A fresh list in the shared cache: the panel needs no network.
         let key = "https://github.com|o/r|a1";
@@ -9783,12 +9778,10 @@ mod tests {
             .expect("git runs");
         assert!(out.status.success());
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings::default(),
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings::default(),
+            ));
         });
         let (mut cx, view) = open_repository_view(&repo, cx);
         cx.run_until_parked();
@@ -9806,12 +9799,10 @@ mod tests {
         let repo = crate::test_support::TempRepo::new("details-split");
         commit(repo.path(), "main.rs", "fn main() {}\n");
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings::default(),
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings::default(),
+            ));
         });
         let (mut cx, view) = open_repository_view(&repo, cx);
         cx.run_until_parked();
@@ -10665,15 +10656,13 @@ mod tests {
         assert!(status.success());
         commit(repo.path(), "a.txt", "one\n");
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     activity_collapsed: true,
                     ..crate::settings::Settings::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
         let (mut cx, view) = open_repository_view(&repo, cx);
         cx.run_until_parked();
@@ -11155,15 +11144,13 @@ mod tests {
         let repo = crate::test_support::TempRepo::new("activation-fetch");
         commit(repo.path(), "a.txt", "one\n");
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     background_fetch: false,
                     ..crate::settings::Settings::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
         let (mut cx, view) = open_repo_view(&repo, cx);
         let activate = |cx: &mut gpui::VisualTestContext| {

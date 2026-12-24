@@ -2005,15 +2005,13 @@ mod tests {
     fn with_accounts(cx: &mut gpui::TestAppContext, accounts: Vec<AccountRecord>) {
         cx.update(|cx| {
             crate::accounts::set_test_store(cx);
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     accounts,
                     ..Default::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
     }
 

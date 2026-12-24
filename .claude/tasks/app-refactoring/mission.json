@@ -566,8 +566,9 @@
       "acceptance": "Two stores on one temp path: B adds an account, a project and a recent repository, then A changes the sidebar width, and all are kept; deletions of an account, project or recent entry survive a later save of the other in both directions; an item changed in A but deleted in B stays deleted; different fields of one item changed in A and B are both kept; a migrated legacy account that was deleted does not come back; without a second writer the file is byte for byte what the old code writes; a held lock delays a save by about 2 s at most and the save still succeeds; a broken file is backed up",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #3; settings.rs SettingsStore, main.rs AppSettings. File::lock is used in accounts.rs already. The merge is a pure function over base, ours and disk with its own unit tests. AppSettings literals in tests: mechanical change to a constructor only. Never the real config folder. See 'M3 - design' in architecture-plan.md",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M3.S9",

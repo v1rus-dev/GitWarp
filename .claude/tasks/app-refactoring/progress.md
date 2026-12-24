@@ -219,3 +219,10 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 6 new. Per the implementer, 5 fail with their fix disabled; the sixth (a change during a failing save is saved once more) guards existing behaviour.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p ui`, `-p app` (1031 passed, 1 ignored).
 - Not verified: Windows and macOS; a real quit with a staged update; the app was not run (no visible change).
+
+### M3.S8 — Merge settings written by a second process
+- New `settings/merge.rs`: a pure three-way merge (loaded or last saved, about to be saved, on disk). `settings.rs`: a save takes `settings.json.lock` (2 s at most, then goes on with a warning), reads the file again and merges only when its content is not what this process last read or wrote; otherwise it writes exactly the snapshot as before.
+- `main.rs`: `AppSettings` keeps the store it was loaded from instead of a path, and has a constructor; the test fixtures changed mechanically.
+- Tests: 12 for the merge, 6 for two stores on one path. With the merge disabled the three two-process ones fail (checked). The held-lock test asserts only the lower time bound.
+- Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p app` (1049 passed, 1 ignored).
+- Not verified: Windows and macOS (file lock, rename while another process reads); two real app processes; the app was not run (no visible change).

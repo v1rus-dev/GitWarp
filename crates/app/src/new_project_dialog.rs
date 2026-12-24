@@ -1160,15 +1160,13 @@ mod tests {
         projects: Vec<ProjectRecord>,
     ) -> (gpui::VisualTestContext, Entity<NewProjectDialog>) {
         cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     projects,
                     ..Default::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
         });
         let (mut cx, workspace) =
             crate::test_support::open_workspace(crate::test_support::git(), cx);

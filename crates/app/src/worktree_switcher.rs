@@ -1090,9 +1090,9 @@ mod tests {
     ) -> (VisualTestContext, Entity<Workspace>) {
         let (mut cx, workspace) = open_workspace(git(), cx);
         cx.update(|_, cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
+            cx.set_global(crate::AppSettings::new(
+                None,
+                crate::settings::Settings {
                     worktrees: WorktreeSettings {
                         base: base.display().to_string(),
                         template: "{branch}".to_owned(),
@@ -1102,9 +1102,7 @@ mod tests {
                     },
                     ..crate::settings::Settings::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
+            ));
             bind_keys(cx);
         });
         let path = repo.path().to_path_buf();

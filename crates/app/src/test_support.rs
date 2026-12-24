@@ -135,15 +135,13 @@ impl Drop for TempFolder {
 /// fetch, empty Recent). Call it before [`open_workspace`].
 pub(crate) fn seed_no_projects(cx: &mut TestAppContext) {
     cx.update(|cx| {
-        cx.set_global(crate::AppSettings {
-            path: None,
-            settings: crate::settings::Settings {
+        cx.set_global(crate::AppSettings::new(
+            None,
+            crate::settings::Settings {
                 background_fetch: false,
                 ..crate::settings::Settings::default()
             },
-            save_in_flight: false,
-            dirty: false,
-        });
+        ));
     });
 }
 
@@ -276,12 +274,7 @@ pub(crate) fn seed_project_in(
         };
         let id = crate::projects::create_project(&mut settings.projects, name, folder, repos, 0)
             .expect("a valid project");
-        cx.set_global(crate::AppSettings {
-            path: None,
-            settings,
-            save_in_flight: false,
-            dirty: false,
-        });
+        cx.set_global(crate::AppSettings::new(None, settings));
         id
     })
 }
@@ -313,12 +306,7 @@ pub(crate) fn seed_projects(
                 .expect("a valid project")
             })
             .collect();
-        cx.set_global(crate::AppSettings {
-            path: None,
-            settings,
-            save_in_flight: false,
-            dirty: false,
-        });
+        cx.set_global(crate::AppSettings::new(None, settings));
         ids
     })
 }
