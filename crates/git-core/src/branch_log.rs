@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
+use crate::child::run_with_stdin;
 use crate::log::{parse_record, trim_record, FORMAT, RECORD};
 use crate::refs::branch_ref;
 use crate::{check_output, CommitInfo, Error, GitVersion, Oid, Repo, Result};
@@ -264,25 +265,12 @@ fn patch_id(line: &str) -> Option<&str> {
     line.split_whitespace().next()
 }
 
-/// Pipes `input` through `git patch-id --verbatim`; a writer thread avoids a
-/// pipe deadlock on large input.
+/// Pipes `input` through `git patch-id --verbatim`.
 fn patch_ids(repo: &Repo, input: Vec<u8>) -> Result<String> {
-    use std::io::Write;
-    let mut child = repo
-        .command()
-        .args(["patch-id", "--verbatim"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Spawn)?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let writer = std::thread::spawn(move || {
-        // A closed pipe just means patch-id stopped reading.
-        let _ = stdin.write_all(&input);
-    });
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
-    let _ = writer.join();
+    let mut command = repo.command();
+    command.args(["patch-id", "--verbatim"]);
+    // A failed write just means patch-id stopped reading.
+    let (out, _) = run_with_stdin(&mut command, &input)?;
     let out = check_output(out, "patch-id")?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

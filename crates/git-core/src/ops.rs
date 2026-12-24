@@ -5,9 +5,9 @@
 //! configuration and credential helpers keep working. The UI only sees plain
 //! [`Result`]s and turns git's own message into the error banner.
 
-use std::io::Write;
-use std::process::{Output, Stdio};
+use std::process::Output;
 
+use crate::child::run_with_stdin;
 use crate::{check_output, Error, GitVersion, Oid, Repo, Result};
 
 /// How much of the work tree and index `git reset` rewrites.
@@ -402,24 +402,12 @@ fn default_merge_message(repo: &Repo, branch: &str, full_ref: &str, tip: &str) -
     } else {
         "branch"
     };
-    let mut child = repo
-        .command()
-        .arg("fmt-merge-msg")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Spawn)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("fmt-merge-msg stdin"))?;
-    // One short line: it fits the pipe, so no writer thread is needed. A
-    // failed write shows up as git's own error below.
-    let _ = writeln!(stdin, "{tip}\t\t{kind} '{branch}' of .");
-    drop(stdin);
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
+    let line = format!("{tip}\t\t{kind} '{branch}' of .\n");
+    let mut command = repo.command();
+    command.arg("fmt-merge-msg");
+    let (out, written) = run_with_stdin(&mut command, line.as_bytes())?;
     let out = check_output(out, "fmt-merge-msg")?;
+    written?;
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
 }
 
@@ -671,20 +659,11 @@ pub(crate) fn merge_info(
     // `git commit -F` keeps comment lines (it does not strip them like the
     // editor flow), and git appends a `# Conflicts:` block; stripspace drops
     // them using the configured `core.commentChar`.
-    let mut child = repo
-        .command()
-        .args(["stripspace", "--strip-comments"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Spawn)?;
-    let mut stdin = child.stdin.take().ok_or(Error::Parse("stripspace stdin"))?;
-    // Feed stdin from a thread so a large message cannot deadlock on the pipe.
-    let writer = std::thread::spawn(move || stdin.write_all(&text));
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
-    let _ = writer.join();
+    let mut command = repo.command();
+    command.args(["stripspace", "--strip-comments"]);
+    let (out, written) = run_with_stdin(&mut command, &text)?;
     let out = check_output(out, "stripspace")?;
+    written?;
     let message = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
     Ok((heading, Some(message)))
 }

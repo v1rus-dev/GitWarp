@@ -5,10 +5,9 @@
 //! the machine-readable output can be tested without a repository.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
+use crate::child::run_with_stdin;
 use crate::conflict::IndexStage;
 use crate::diff::{parse_name_status, parse_numstat};
 use crate::{check_output, ChangeKind, Error, FileDiff, Oid, Repo, Result};
@@ -667,18 +666,9 @@ pub(crate) fn commit(repo: &Repo, message: &str, amend: bool) -> Result<Oid> {
     if amend {
         command.arg("--amend");
     }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(Error::Spawn)?;
-    child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("commit stdin"))?
-        .write_all(message.as_bytes())?;
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
+    let (out, written) = run_with_stdin(&mut command, message.as_bytes())?;
     check_output(out, "commit")?;
+    written?;
     let out = repo
         .command()
         .args(["rev-parse", "HEAD"])
@@ -1227,18 +1217,9 @@ fn apply_patch(repo: &Repo, patch: &str, reverse: bool, zero_context: bool) -> R
         command.arg("--unidiff-zero");
     }
     command.arg("-");
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(Error::Spawn)?;
-    child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("apply stdin"))?
-        .write_all(patch.as_bytes())?;
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
-    check_output(out, "apply").map(drop)
+    let (out, written) = run_with_stdin(&mut command, patch.as_bytes())?;
+    check_output(out, "apply")?;
+    Ok(written?)
 }
 
 #[cfg(test)]

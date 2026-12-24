@@ -9,6 +9,7 @@
 
 pub mod activity;
 mod branch_log;
+mod child;
 mod config;
 mod conflict;
 pub mod credential;

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
+use crate::child::drain_stderr;
 use crate::{decode_bytes, Error, Repo, Result};
 
 /// Commits on one local calendar day.
@@ -174,6 +175,7 @@ pub(crate) fn activity_in(
     }
     let mut child = cmd.spawn().map_err(Error::Spawn)?;
     let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().map(drain_stderr);
 
     let me_lower = me.map(str::to_lowercase);
     let mut counts: HashMap<i32, (u32, u32)> = HashMap::new();
@@ -199,12 +201,13 @@ pub(crate) fn activity_in(
         }
     }
     drop(reader);
-    let out = child.wait_with_output().map_err(Error::Io)?;
-    if !out.status.success() {
+    let status = child.wait().map_err(Error::Io)?;
+    let stderr = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() {
         return Err(Error::Git {
             command: "log",
-            code: out.status.code(),
-            stderr: decode_bytes(out.stderr),
+            code: status.code(),
+            stderr,
         });
     }
 

@@ -93,3 +93,11 @@
 - Fixed in review: push, pull, the pull request dialog and remote branch delete use full refs; a text-converted diff refuses partial staging; `diff.submodule` is overridden; Forget removes hashed and multi-name rows; SSH hosts starting with `-` are refused. Details in `finalize-M1.md`.
 - Verified: full M1 check green; the new tests failed without their fixes. The `forget_host` lock test can only pass falsely on a slow machine.
 - Not verified: Windows and macOS; the app was not run.
+
+## M2 — git-core and forge reliability and speed
+
+### M2.S1 — Run child processes without pipe deadlocks
+- New `child.rs`: `drain_stderr` and `run_with_stdin` (stdin written from a thread). Used by `activity`, `commits_on_day`, `LogStream`, `CommitCount`, `read_blobs`, `commit`, `apply_patch`, `credential`, `patch_ids`, `stripspace`, `fmt-merge-msg`, `hash-object`, `update-index --index-info`. A failed git now reports its own message; a write error counts only after success.
+- Tests: 4 in `tests/child_pipes.rs` (unix, fake git). Per the implementer, all 4 failed on the old code (3 hung, 1 returned a broken pipe).
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p git-core`, `-p app` (1001 passed, 1 ignored), `-p ui`, `cargo test`.
+- Not verified: Windows and macOS; `LogStream`, `CommitCount` and `read_blobs` have no flood test of their own; the app was not run (no visible change).
