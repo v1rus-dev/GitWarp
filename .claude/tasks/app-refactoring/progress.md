@@ -55,3 +55,11 @@
 - Tests: 5 real-watcher tests (Linux): second worktree and recreated `worktrees/`, each in Normal and Reduced mode, and a remove-and-add within one debounce delay. All 5 failed before the fix.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p app` (998 passed, 1 ignored), `cargo build -p app`.
 - Not verified: macOS and Windows (on Windows also that a watch does not block git from recreating `worktrees/`); late `modules/` and `logs/refs` have no test of their own; the app was not run (no visible change).
+
+### M1.S8 — Save exactly the approved SSH host key
+- `ssh.rs`: `HostKey.line` carries the scanned line; `trust_host_key(target, &keys)` and `replace_host_key(target, &keys)` write exactly those lines and never scan. Replace checks the keys first and swaps the finished file in, so a failure leaves the old entry. The trusted-host list prefers `ssh-ed25519` in any file order.
+- `network_ops.rs`: the session cache reads and writes by `host_argument`, so each port is checked on its own and port 2222 is no longer scanned again on every job.
+- Done beyond the plan: a missing final newline in `known_hosts` no longer glues the new key to the last entry.
+- Tests: 4 in `ssh.rs`, 1 in `network_ops.rs`, all on temporary files with a fake scanner. With the old logic put back, the ed25519, failed-replace, final-newline and port tests failed. The second scan itself could not be run on the old code (it called `ssh-keyscan` directly); the tests assert one scan and the exact file content.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (372 passed), `cargo test -p app` (999 passed, 1 ignored), `cargo build -p app`, OpenSSH 10.6.
+- Not verified: Windows and macOS; a real SSH server; the app was not run, so the host-key dialog was not checked on screen (its code is unchanged).

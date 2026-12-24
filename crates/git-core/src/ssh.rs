@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use crate::{Error, Result};
@@ -29,6 +30,9 @@ pub struct HostKey {
     pub fingerprint: String,
     /// e.g. `ED25519`; empty when `ssh-keygen` did not say.
     pub kind: String,
+    /// The scanned `known_hosts` line this key came from: what trusting the
+    /// key saves. Empty for keys that are already stored.
+    pub line: String,
 }
 
 /// What `known_hosts` says about a host.
@@ -106,13 +110,21 @@ pub fn check_host_key(target: &SshTarget) -> Result<HostKeyStatus> {
         Some(path) => path,
         None => return Ok(HostKeyStatus::Unavailable),
     };
+    check_host_key_in(target, &known_hosts, scan_host)
+}
+
+fn check_host_key_in(
+    target: &SshTarget,
+    known_hosts: &Path,
+    scan: impl FnOnce(&SshTarget) -> Result<String>,
+) -> Result<HostKeyStatus> {
     if !ssh_keygen_available() {
         return Ok(HostKeyStatus::Unavailable);
     }
     let host = host_argument(target);
-    let known = known_keys(&host, &known_hosts)?;
-    let old = known_fingerprints(&host, &known_hosts);
-    let scan = match scan_host(target) {
+    let known = known_keys(&host, known_hosts)?;
+    let old = known_fingerprints(&host, known_hosts);
+    let scan = match scan(target) {
         Ok(scan) => scan,
         Err(error) => {
             // The key is already trusted and we cannot re-scan right now (a
@@ -130,32 +142,101 @@ pub fn check_host_key(target: &SshTarget) -> Result<HostKeyStatus> {
     if known.is_empty() {
         return Ok(HostKeyStatus::Unknown { keys });
     }
-    if scan
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .any(|line| known.iter().any(|key| line.contains(key)))
-    {
+    if key_lines(&scan).any(|line| known.iter().any(|key| line.contains(key))) {
         Ok(HostKeyStatus::Known)
     } else {
         Ok(HostKeyStatus::Changed { old, new: keys })
     }
 }
 
-/// Appends the host's current keys to `known_hosts`.
-pub fn trust_host_key(target: &SshTarget) -> Result<()> {
-    let known_hosts = known_hosts_path().ok_or_else(|| Error::Git {
-        command: "ssh-keyscan",
-        code: None,
-        stderr: "no home directory for ~/.ssh/known_hosts".to_owned(),
-    })?;
-    let scan = scan_host(target)?;
-    if scan.lines().all(|line| line.trim().is_empty()) {
+/// Appends the approved `keys` to `known_hosts`, exactly as they were scanned.
+///
+/// The host is not contacted again: a second scan could bring keys the user
+/// has not seen.
+pub fn trust_host_key(target: &SshTarget, keys: &[HostKey]) -> Result<()> {
+    trust_host_key_in(target, keys, &writable_known_hosts()?)
+}
+
+fn trust_host_key_in(target: &SshTarget, keys: &[HostKey], known_hosts: &Path) -> Result<()> {
+    let lines = approved_lines(target, keys)?;
+    let _guard = lock_known_hosts();
+    append_lines(known_hosts, &lines)
+}
+
+/// Replaces the trusted keys for `target` with the approved `keys`. When this
+/// fails, the old entry stays.
+pub fn replace_host_key(target: &SshTarget, keys: &[HostKey]) -> Result<()> {
+    replace_host_key_in(target, keys, &writable_known_hosts()?)
+}
+
+fn replace_host_key_in(target: &SshTarget, keys: &[HostKey], known_hosts: &Path) -> Result<()> {
+    let lines = approved_lines(target, keys)?;
+    let _guard = lock_known_hosts();
+    // The new content is built next to the file and moved over it, so no
+    // failure can leave the host without any entry: it would then look like a
+    // new host instead of one whose key changed.
+    let draft = with_suffix(known_hosts, ".gitwarp");
+    let backup = with_suffix(&draft, ".old");
+    // A leftover of an interrupted run must not get into the new content.
+    let _ = fs::remove_file(&draft);
+    let result = write_replacement(target, &lines, known_hosts, &draft);
+    if result.is_ok() {
+        // `ssh-keygen -R` leaves the previous content in `known_hosts.old`.
+        let _ = fs::rename(&backup, with_suffix(known_hosts, ".old"));
+    }
+    let _ = fs::remove_file(&backup);
+    let _ = fs::remove_file(&draft);
+    result
+}
+
+fn write_replacement(
+    target: &SshTarget,
+    lines: &[&str],
+    known_hosts: &Path,
+    draft: &Path,
+) -> Result<()> {
+    match fs::copy(known_hosts, draft) {
+        Ok(_) => {
+            // The exit code is not checked: ssh-keygen refuses to edit a file
+            // with a malformed line, and the new key is still saved then.
+            Command::new("ssh-keygen")
+                .args(["-R", &host_argument(target), "-f"])
+                .arg(draft)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(Error::Spawn)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::Io(error)),
+    }
+    append_lines(draft, lines)?;
+    fs::rename(draft, known_hosts).map_err(Error::Io)
+}
+
+/// The `known_hosts` lines of `keys`; an error when there is nothing to save.
+fn approved_lines<'a>(target: &SshTarget, keys: &'a [HostKey]) -> Result<Vec<&'a str>> {
+    let lines: Vec<&str> = keys
+        .iter()
+        .map(|key| key.line.as_str())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
         return Err(Error::Git {
             command: "ssh-keyscan",
             code: None,
             stderr: format!("{} did not present a host key", host_argument(target)),
         });
     }
+    Ok(lines)
+}
+
+/// Keeps two jobs of this process from editing `known_hosts` at once.
+fn lock_known_hosts() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn append_lines(known_hosts: &Path, lines: &[&str]) -> Result<()> {
     if let Some(parent) = known_hosts.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -164,36 +245,46 @@ pub fn trust_host_key(target: &SshTarget) -> Result<()> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
+    // Without a final newline the first new key would extend the last entry
+    // and break both.
+    let unterminated = match fs::read(known_hosts) {
+        Ok(content) => content.last().is_some_and(|byte| *byte != b'\n'),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let mut text = String::new();
+    if unterminated {
+        text.push('\n');
+    }
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&known_hosts)?;
+        .open(known_hosts)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    for line in scan.lines().filter(|line| !line.trim().is_empty()) {
-        writeln!(file, "{line}")?;
-    }
-    file.flush()?;
+    file.write_all(text.as_bytes())?;
     Ok(())
 }
 
-/// Replaces the trusted keys for `target` with the ones it presents now.
-pub fn replace_host_key(target: &SshTarget) -> Result<()> {
-    if let Some(path) = known_hosts_path() {
-        let out = Command::new("ssh-keygen")
-            .args(["-R", &host_argument(target), "-f"])
-            .arg(&path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(Error::Spawn)?;
-        // `ssh-keygen -R` exits 0 when it removed something and 1 when the
-        // host was not in the file; both leave a usable file behind.
-        let _ = out;
-    }
-    trust_host_key(target)
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn writable_known_hosts() -> Result<PathBuf> {
+    known_hosts_path().ok_or_else(|| Error::Git {
+        command: "ssh-keyscan",
+        code: None,
+        stderr: "no home directory for ~/.ssh/known_hosts".to_owned(),
+    })
 }
 
 /// One private key in `~/.ssh`.
@@ -628,6 +719,9 @@ pub fn trusted_hosts() -> Result<Vec<TrustedHost>> {
     trusted_hosts_in(&dir.join("known_hosts"))
 }
 
+/// The Ed25519 key type as `known_hosts` spells it.
+const ED25519: &str = "ssh-ed25519";
+
 /// Parses a `known_hosts` file. Only the file itself is read; fingerprints
 /// come from `ssh-keygen` so hashed host names and key types are handled the
 /// same way OpenSSH handles them.
@@ -668,7 +762,7 @@ pub fn trusted_hosts_in(path: &Path) -> Result<Vec<TrustedHost>> {
         std::collections::BTreeMap::new();
     for host in hosts {
         match by_host.get(&host.host) {
-            Some(existing) if !existing.kind.eq_ignore_ascii_case("ed25519") => {}
+            Some(existing) if host.kind != ED25519 || existing.kind == ED25519 => {}
             _ => {
                 by_host.insert(host.host.clone(), host);
             }
@@ -679,25 +773,28 @@ pub fn trusted_hosts_in(path: &Path) -> Result<Vec<TrustedHost>> {
 
 /// Runs one `known_hosts` line through `ssh-keygen -lf -`.
 fn fingerprint_of_line(line: &str) -> String {
-    let Ok(mut child) = Command::new("ssh-keygen")
+    describe_line(line)
+        .map(|key| key.fingerprint)
+        .unwrap_or_default()
+}
+
+/// What `ssh-keygen -lf -` says about one `known_hosts` line; `None` when it
+/// cannot read the key.
+fn describe_line(line: &str) -> Option<HostKey> {
+    let mut child = Command::new("ssh-keygen")
         .args(["-l", "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return String::new();
-    };
+        .ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(format!("{line}\n").as_bytes());
     }
-    let Ok(out) = child.wait_with_output() else {
-        return String::new();
-    };
+    let out = child.wait_with_output().ok()?;
     parse_fingerprint_lines(&String::from_utf8_lossy(&out.stdout))
-        .first()
-        .map(|key| key.fingerprint.clone())
-        .unwrap_or_default()
+        .into_iter()
+        .next()
 }
 
 /// Drops every `known_hosts` line for `host`.
@@ -771,7 +868,7 @@ pub fn test_connection(host: &str, key: &Path, timeout_secs: u32) -> Result<Stri
 }
 
 /// Keys in `known_hosts` for `host`, as key blobs (`AAAA…`).
-fn known_keys(host: &str, known_hosts: &PathBuf) -> Result<Vec<String>> {
+fn known_keys(host: &str, known_hosts: &Path) -> Result<Vec<String>> {
     let out = Command::new("ssh-keygen")
         .args(["-F", host, "-f"])
         .arg(known_hosts)
@@ -803,7 +900,7 @@ fn parse_known_keys(output: &str) -> Vec<String> {
 }
 
 /// Fingerprints of the keys already trusted for `host`.
-fn known_fingerprints(host: &str, known_hosts: &PathBuf) -> Vec<HostKey> {
+fn known_fingerprints(host: &str, known_hosts: &Path) -> Vec<HostKey> {
     let Ok(out) = Command::new("ssh-keygen")
         .args(["-l", "-F", host, "-f"])
         .arg(known_hosts)
@@ -838,30 +935,30 @@ fn scan_host(target: &SshTarget) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Fingerprints for every key line in `scan`.
+/// The keys in `scan`, each with the line it came from. A line `ssh-keygen`
+/// cannot read is left out, so it is neither shown nor saved.
 fn fingerprints(scan: &str) -> Vec<HostKey> {
-    let mut child = match Command::new("ssh-keygen")
-        .args(["-l", "-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return fallback_fingerprints(scan),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(scan.as_bytes());
-    }
-    let Ok(out) = child.wait_with_output() else {
-        return fallback_fingerprints(scan);
-    };
-    let keys = parse_fingerprint_lines(&String::from_utf8_lossy(&out.stdout));
+    let keys: Vec<HostKey> = key_lines(scan)
+        .filter_map(|line| {
+            let key = describe_line(line)?;
+            Some(HostKey {
+                line: line.to_owned(),
+                ..key
+            })
+        })
+        .collect();
     if keys.is_empty() {
         fallback_fingerprints(scan)
     } else {
         keys
     }
+}
+
+/// The lines of `ssh-keyscan` output that hold a key.
+fn key_lines(scan: &str) -> impl Iterator<Item = &str> {
+    scan.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
 }
 
 /// Parses both shapes `ssh-keygen` prints fingerprints in:
@@ -888,6 +985,7 @@ fn parse_fingerprint_lines(output: &str) -> Vec<HostKey> {
             Some(HostKey {
                 fingerprint: tokens[index].to_owned(),
                 kind,
+                line: String::new(),
             })
         })
         .collect()
@@ -896,8 +994,7 @@ fn parse_fingerprint_lines(output: &str) -> Vec<HostKey> {
 /// When `ssh-keygen -l` refuses the scan output, at least show the key type
 /// and the start of the blob instead of an empty dialog.
 fn fallback_fingerprints(scan: &str) -> Vec<HostKey> {
-    scan.lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+    key_lines(scan)
         .map(|line| {
             let mut fields = line.split_whitespace();
             let _host = fields.next();
@@ -907,6 +1004,7 @@ fn fallback_fingerprints(scan: &str) -> Vec<HostKey> {
             HostKey {
                 fingerprint: format!("{short}…"),
                 kind,
+                line: line.to_owned(),
             }
         })
         .collect()
@@ -1051,5 +1149,156 @@ mod tests {
             "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
         );
         assert_eq!(kind, "ED25519");
+    }
+
+    const OLD: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMHZzbfMnen1UXQhBaZ4vVXyQ9h86UAIpdqvMmSYG0y4";
+    const NEW: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDDuIaVh7dRj34GlC+rb008wtKk6Ad9G7zKx3UuKKFMu";
+    const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEtg11V2i6MeWpfZ6JPx7PK5PsBeLt+aDMVldadIgY1Hyn/4SgWT0OreELi1TCMQjjahvTkVkLSG66LSMrc26t8=";
+
+    /// A `known_hosts` file in a directory of its own, removed on drop.
+    struct TempHosts(PathBuf);
+
+    impl TempHosts {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("gitwarp-hosts-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("known_hosts")
+        }
+
+        fn write(&self, content: &str) {
+            fs::write(self.path(), content).unwrap();
+        }
+
+        fn read(&self) -> String {
+            fs::read_to_string(self.path()).unwrap()
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempHosts {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git_example() -> SshTarget {
+        SshTarget {
+            host: "git.example".into(),
+            port: 22,
+        }
+    }
+
+    /// A scanner that presents other keys from its second call on.
+    fn changing_scanner(
+        calls: &std::cell::Cell<u32>,
+    ) -> impl Fn(&SshTarget) -> Result<String> + use<'_> {
+        move |_| {
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() == 1 {
+                format!("# git.example:22 SSH-2.0-x\ngit.example {NEW}\ngit.example {ECDSA}\n")
+            } else {
+                format!("git.example {OLD}\n")
+            })
+        }
+    }
+
+    #[test]
+    fn trusting_saves_exactly_the_approved_keys() {
+        let hosts = TempHosts::new("trust");
+        // No final newline: the new entry must not extend this one.
+        hosts.write(&format!("other.example {OLD}"));
+        let calls = std::cell::Cell::new(0);
+        let scanner = changing_scanner(&calls);
+
+        let status = check_host_key_in(&git_example(), &hosts.path(), &scanner).unwrap();
+        let HostKeyStatus::Unknown { keys } = status else {
+            panic!("expected an unknown host, got {status:?}");
+        };
+        assert_eq!(keys.len(), 2);
+        trust_host_key_in(&git_example(), &keys, &hosts.path()).unwrap();
+
+        assert_eq!(
+            hosts.read(),
+            format!("other.example {OLD}\ngit.example {NEW}\ngit.example {ECDSA}\n")
+        );
+        assert_eq!(calls.get(), 1, "saving must not scan again");
+        assert!(matches!(
+            check_host_key_in(&git_example(), &hosts.path(), &scanner).unwrap(),
+            HostKeyStatus::Changed { .. }
+        ));
+    }
+
+    #[test]
+    fn replacing_saves_exactly_the_approved_keys() {
+        let hosts = TempHosts::new("replace");
+        let before = format!("other.example {OLD}\ngit.example {OLD}\n");
+        hosts.write(&before);
+        let calls = std::cell::Cell::new(0);
+
+        let status =
+            check_host_key_in(&git_example(), &hosts.path(), changing_scanner(&calls)).unwrap();
+        let HostKeyStatus::Changed { old, new } = status else {
+            panic!("expected a changed key, got {status:?}");
+        };
+        assert_eq!(old.len(), 1);
+        replace_host_key_in(&git_example(), &new, &hosts.path()).unwrap();
+
+        assert_eq!(
+            hosts.read(),
+            format!("other.example {OLD}\ngit.example {NEW}\ngit.example {ECDSA}\n")
+        );
+        assert_eq!(calls.get(), 1, "saving must not scan again");
+        assert_eq!(hosts.files(), ["known_hosts", "known_hosts.old"]);
+        assert_eq!(
+            fs::read_to_string(hosts.0.join("known_hosts.old")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_the_old_entry() {
+        let hosts = TempHosts::new("failed-replace");
+        let before = format!("git.example {OLD}\n");
+        hosts.write(&before);
+
+        assert!(replace_host_key_in(&git_example(), &[], &hosts.path()).is_err());
+        assert_eq!(hosts.read(), before);
+
+        // The new content cannot be written: a folder is in its place.
+        fs::create_dir(hosts.0.join("known_hosts.gitwarp")).unwrap();
+        let key = HostKey {
+            fingerprint: "SHA256:x".into(),
+            kind: "ED25519".into(),
+            line: format!("git.example {NEW}"),
+        };
+        assert!(replace_host_key_in(&git_example(), &[key], &hosts.path()).is_err());
+        assert_eq!(hosts.read(), before);
+    }
+
+    #[test]
+    fn a_trusted_host_shows_its_ed25519_key_in_any_file_order() {
+        let hosts = TempHosts::new("order");
+        for (first, second) in [(ECDSA, NEW), (NEW, ECDSA)] {
+            hosts.write(&format!("git.example {first}\ngit.example {second}\n"));
+            let shown = trusted_hosts_in(&hosts.path()).unwrap();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].kind, "ssh-ed25519");
+        }
     }
 }

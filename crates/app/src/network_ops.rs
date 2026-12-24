@@ -9,7 +9,7 @@ use git_core::network::{
     self, CancelToken, CloneOptions, FetchOptions, NetworkContext, NetworkOutcome, Progress,
     PushOptions,
 };
-use git_core::ssh::{self, HostKeyStatus};
+use git_core::ssh::{self, HostKeyStatus, SshTarget};
 use git_core::{Error, Git, Repo, Result};
 use gpui::SharedString;
 
@@ -326,6 +326,17 @@ pub fn job_remote_uses(
 /// Checks every SSH remote involved in `urls` before git connects. Unknown
 /// hosts are shown to the user; a changed key must be replaced explicitly.
 pub fn preflight(urls: &[String], asker: &HostKeyAsker, cancel: &CancelToken) -> Result<()> {
+    preflight_with(urls, asker, cancel, trusted(), ssh::check_host_key)
+}
+
+/// [`preflight`] with its session cache and host-key check passed in.
+fn preflight_with(
+    urls: &[String],
+    asker: &HostKeyAsker,
+    cancel: &CancelToken,
+    trusted: &Mutex<HashSet<String>>,
+    check: impl Fn(&SshTarget) -> Result<HostKeyStatus>,
+) -> Result<()> {
     for url in urls {
         let Some(target) = ssh::ssh_target(url) else {
             continue;
@@ -333,24 +344,23 @@ pub fn preflight(urls: &[String], asker: &HostKeyAsker, cancel: &CancelToken) ->
         // `ssh-keyscan` takes a moment even for a healthy host. Once a host is
         // known in this session there is nothing left to ask; a key that
         // changes later still makes git fail safely.
-        if trusted()
-            .lock()
-            .is_ok_and(|trusted| trusted.contains(&target.host))
-        {
+        // Every port is a server of its own, so the port is part of the key.
+        let host = ssh::host_argument(&target);
+        if trusted.lock().is_ok_and(|trusted| trusted.contains(&host)) {
             continue;
         }
-        let status = ssh::check_host_key(&target)?;
-        match status {
+        let status = check(&target)?;
+        match &status {
             HostKeyStatus::Known | HostKeyStatus::Unavailable => {
-                if let Ok(mut trusted) = trusted().lock() {
-                    trusted.insert(ssh::host_argument(&target));
+                if let Ok(mut trusted) = trusted.lock() {
+                    trusted.insert(host);
                 }
             }
             HostKeyStatus::Unreachable { .. } => {
                 // The real operation will produce the authoritative error.
             }
-            HostKeyStatus::Unknown { .. } => {
-                if !asker.ask(target.clone(), status, cancel) {
+            HostKeyStatus::Unknown { keys } => {
+                if !asker.ask(target.clone(), status.clone(), cancel) {
                     if cancel.is_cancelled() {
                         return Err(Error::Cancelled { command: "ssh" });
                     }
@@ -361,13 +371,13 @@ pub fn preflight(urls: &[String], asker: &HostKeyAsker, cancel: &CancelToken) ->
                             .to_string(),
                     });
                 }
-                ssh::trust_host_key(&target)?;
-                if let Ok(mut trusted) = trusted().lock() {
-                    trusted.insert(ssh::host_argument(&target));
+                ssh::trust_host_key(&target, keys)?;
+                if let Ok(mut trusted) = trusted.lock() {
+                    trusted.insert(host);
                 }
             }
-            HostKeyStatus::Changed { .. } => {
-                if !asker.ask(target.clone(), status, cancel) {
+            HostKeyStatus::Changed { new, .. } => {
+                if !asker.ask(target.clone(), status.clone(), cancel) {
                     if cancel.is_cancelled() {
                         return Err(Error::Cancelled { command: "ssh" });
                     }
@@ -378,9 +388,9 @@ pub fn preflight(urls: &[String], asker: &HostKeyAsker, cancel: &CancelToken) ->
                             .to_string(),
                     });
                 }
-                ssh::replace_host_key(&target)?;
-                if let Ok(mut trusted) = trusted().lock() {
-                    trusted.insert(ssh::host_argument(&target));
+                ssh::replace_host_key(&target, new)?;
+                if let Ok(mut trusted) = trusted.lock() {
+                    trusted.insert(host);
                 }
             }
         }
@@ -686,6 +696,31 @@ mod tests {
             stderr: "fatal: Not possible to fast-forward, aborting.".to_owned(),
         };
         assert!(friendly_error(&error).contains("fast-forward"));
+    }
+
+    #[test]
+    fn preflight_remembers_each_port_of_a_host_on_its_own() {
+        let trusted = Mutex::new(HashSet::new());
+        let checked = std::cell::RefCell::new(Vec::new());
+        let run = |url: &str| {
+            preflight_with(
+                &[url.to_owned()],
+                &HostKeyAsker::unavailable(),
+                &CancelToken::new(),
+                &trusted,
+                |target| {
+                    checked.borrow_mut().push(target.port);
+                    Ok(HostKeyStatus::Known)
+                },
+            )
+            .unwrap();
+        };
+        run("ssh://git@git.example/team/repo.git");
+        run("ssh://git@git.example:2222/team/repo.git");
+        assert_eq!(*checked.borrow(), [22, 2222], "a port vouched for another");
+        run("ssh://git@git.example:2222/team/repo.git");
+        run("ssh://git@git.example/team/repo.git");
+        assert_eq!(*checked.borrow(), [22, 2222], "a checked port ran again");
     }
 
     fn local(name: &str, upstream: Option<&str>) -> git_core::Ref {

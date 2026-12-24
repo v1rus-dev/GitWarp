@@ -202,8 +202,9 @@
       "acceptance": "With a scanner returning other keys on the second call only the approved keys are saved; a failed replace leaves the old entry; ed25519 is shown for both file orders; ports 22 and 2222 are cached independently",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #10, audit/services.md #6; ssh.rs, network_ops.rs. Use temp known_hosts only; read audit/red-team-m1.md gaps 4, 5",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     }
   ],
   "found": [
@@ -221,6 +222,22 @@
       "milestone": "M1",
       "now": false,
       "text": "crates/app/src/repo_watch.rs ignored_among runs git check-ignore with its own Command, so an inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE (app started from a git alias or hook) still redirects it and the wrong work-tree folders may be left unwatched (AC-1, AC-3). Fix: remove the three variables there or build the command through git-core.",
+      "status": "open"
+    },
+    {
+      "id": "F3",
+      "step": "M1.S8",
+      "milestone": "M1",
+      "now": false,
+      "text": "replace_host_key in crates/git-core/src/ssh.rs: when known_hosts has any malformed line, ssh-keygen -R exits 1 and edits nothing, so the new key is saved but the old one silently stays trusted (behaviour kept from before M1.S8). AC-2 area, SSH host key. Fix: check the exit code and drop the host's lines another way, or return an error that names the malformed line.",
+      "status": "open"
+    },
+    {
+      "id": "F4",
+      "step": "M1.S8",
+      "milestone": "M1",
+      "now": false,
+      "text": "trusted_hosts_in in crates/git-core/src/ssh.rs runs one ssh-keygen per known_hosts line, 1.2 s for 300 hosts (audit G10, not in the M1.S8 acceptance). Speed of the SSH settings page only, no AC needs it. Fix: pick the shown line per host first, or fingerprint the file in one call.",
       "status": "open"
     }
   ]
