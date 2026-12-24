@@ -6,6 +6,7 @@
 //! type. Cancelling a clone kills the child process and removes the folder it
 //! created.
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1008,10 +1009,19 @@ fn read_stdout<R: Read + Send + 'static>(mut reader: R, tx: Sender<Event>, cance
     });
 }
 
+/// How many of the first and of the last non-progress lines are kept.
+const KEPT_LINES: usize = 100;
+
 /// What a running call has gathered from its events so far.
 #[derive(Default)]
 struct Collector {
-    outcome: NetworkOutcome,
+    /// The first [`KEPT_LINES`] lines.
+    head: Vec<String>,
+    /// The last [`KEPT_LINES`] of the lines after `head`: the end of long
+    /// output is where git says why it failed.
+    tail: VecDeque<String>,
+    omitted: usize,
+    changed: bool,
     last_emitted: Option<(String, Option<f32>)>,
     stdout: Vec<u8>,
 }
@@ -1026,22 +1036,44 @@ impl Collector {
             }
         };
         let progress = parse_progress(&line);
+        let is_progress = progress.percent.is_some();
         let key = (progress.text.clone(), progress.percent);
         if self.last_emitted.as_ref() != Some(&key) {
             self.last_emitted = Some(key);
             on_progress(progress);
         }
-        if !line.contains('%') {
-            let moved_ref = line.contains("->")
-                || line.contains("[new ")
-                || line.contains("[deleted]")
-                || line.contains("forced update");
-            if moved_ref {
-                self.outcome.changed = true;
-            }
-            if self.outcome.lines.len() < 200 {
-                self.outcome.lines.push(line);
-            }
+        if !is_progress {
+            self.keep(line);
+        }
+    }
+
+    fn keep(&mut self, line: String) {
+        self.changed |= line.contains("->")
+            || line.contains("[new ")
+            || line.contains("[deleted]")
+            || line.contains("forced update");
+        if self.head.len() < KEPT_LINES {
+            self.head.push(line);
+            return;
+        }
+        if self.tail.len() == KEPT_LINES {
+            self.tail.pop_front();
+            self.omitted += 1;
+        }
+        self.tail.push_back(line);
+    }
+
+    /// The outcome of the call, with a mark where lines were left out.
+    fn into_outcome(self) -> NetworkOutcome {
+        let mut lines = self.head;
+        if self.omitted > 0 {
+            lines.push(format!("[... {} lines omitted ...]", self.omitted));
+        }
+        lines.extend(self.tail);
+        NetworkOutcome {
+            lines,
+            changed: self.changed,
+            targets: Vec::new(),
         }
     }
 
@@ -1147,7 +1179,7 @@ fn run_streaming_inner(
     };
     drain(&events, &mut collector, on_progress);
     let stdout = collector.stdout_text();
-    let outcome = collector.outcome;
+    let outcome = collector.into_outcome();
     let result = match status {
         Ok(status) if status.success() => Ok(outcome),
         Ok(status) => Err(Error::Git {
@@ -1171,22 +1203,31 @@ fn parse_progress(line: &str) -> Progress {
         .split_once(':')
         .map(|(phase, _)| phase.trim().to_owned())
         .unwrap_or_default();
-    let percent = text.find('%').and_then(|index| {
-        let digits = text[..index]
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>();
-        if digits.is_empty() {
-            return None;
-        }
-        digits.chars().rev().collect::<String>().parse::<f32>().ok()
-    });
+    let percent = progress_percent(&text);
     Progress {
         phase,
         percent,
         text,
     }
+}
+
+/// The percentage of a progress line, `<text>: <n>% (<a>/<b>)…` with an
+/// optional `remote: ` in front; `None` for any other line, whatever `%` it
+/// holds (a URL, a ref name, a hook's text).
+fn progress_percent(line: &str) -> Option<f32> {
+    let line = line.strip_prefix("remote: ").unwrap_or(line);
+    line.match_indices("% (").find_map(|(index, mark)| {
+        let before = &line[..index];
+        let head = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        let title = head.trim_end().strip_suffix(':')?;
+        let (counts, _) = line[index + mark.len()..].split_once(')')?;
+        let (done, total) = counts.split_once('/')?;
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if title.is_empty() || !number(done) || !number(total) {
+            return None;
+        }
+        before[head.len()..].parse().ok()
+    })
 }
 
 #[cfg(test)]
@@ -1294,8 +1335,82 @@ mod tests {
         let mut collector = Collector::default();
         drain(&events, &mut collector, &mut |_| {});
 
-        assert!(collector.outcome.changed);
-        assert_eq!(collector.outcome.lines, [line]);
+        let outcome = collector.into_outcome();
+        assert!(outcome.changed);
+        assert_eq!(outcome.lines, [line]);
+    }
+
+    /// What a call would report after git wrote `lines` to stderr.
+    fn outcome_of(lines: &[&str]) -> NetworkOutcome {
+        let mut collector = Collector::default();
+        for line in lines {
+            collector.take(Event::Line((*line).to_owned()), &mut |_| {});
+        }
+        collector.into_outcome()
+    }
+
+    #[test]
+    fn only_progress_lines_are_left_out_of_the_text() {
+        let url = "fatal: unable to access 'http://host/repo1%20x/': refused";
+
+        let outcome = outcome_of(&[
+            "Receiving objects:  42% (420/1000), 1.2 MiB | 3.0 MiB/s",
+            "remote: Counting objects: 100% (5/5), done.",
+            "Updating files:  50% (1/2)",
+            url,
+        ]);
+
+        assert_eq!(outcome.lines, [url]);
+        assert_eq!(outcome.text(), url);
+        assert_eq!(parse_progress(url).percent, None);
+        assert_eq!(
+            parse_progress("remote: Counting objects: 100% (5/5), done.").percent,
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn a_ref_name_with_a_percent_counts_as_a_change() {
+        let outcome = outcome_of(&[" * [new branch]      50%off -> origin/50%off"]);
+
+        assert!(outcome.changed);
+    }
+
+    #[test]
+    fn long_output_keeps_its_first_and_last_lines() {
+        let hook: Vec<String> = (0..300).map(|n| format!("remote: hook line {n}")).collect();
+        let rejected = " ! [remote rejected] main -> main (pre-receive hook declined)";
+        let mut lines: Vec<&str> = hook.iter().map(String::as_str).collect();
+        lines.push(rejected);
+
+        let outcome = outcome_of(&lines);
+
+        assert_eq!(outcome.lines.len(), 201);
+        assert_eq!(outcome.lines[0], lines[0]);
+        assert_eq!(outcome.lines[99], lines[99]);
+        assert_eq!(outcome.lines[100], "[... 101 lines omitted ...]");
+        assert_eq!(outcome.lines[101], lines[201]);
+        assert_eq!(outcome.lines[200], rejected);
+        assert!(outcome.changed);
+    }
+
+    #[test]
+    fn output_within_the_limit_is_kept_whole() {
+        let lines: Vec<String> = (0..200).map(|n| format!("line {n}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+        assert_eq!(outcome_of(&lines).lines, lines);
+    }
+
+    #[test]
+    fn a_ref_line_that_is_left_out_still_counts_as_a_change() {
+        let mut lines = vec!["remote: hook line"; 300];
+        lines[150] = " * [new branch]      main -> main";
+
+        let outcome = outcome_of(&lines);
+
+        assert!(!outcome.lines.iter().any(|line| line == lines[150]));
+        assert!(outcome.changed);
     }
 
     #[test]
@@ -1307,7 +1422,7 @@ mod tests {
         thread::spawn(move || {
             let mut collector = Collector::default();
             drain(&events, &mut collector, &mut |_| {});
-            done_tx.send(collector.outcome.lines).unwrap();
+            done_tx.send(collector.into_outcome().lines).unwrap();
         });
 
         let lines = done.recv_timeout(Duration::from_secs(60)).unwrap();

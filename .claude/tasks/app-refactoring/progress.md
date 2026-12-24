@@ -107,3 +107,9 @@
 - Tests: 6 in `tests/network_prompt_return.rs` (unix, fake ssh, hooks and git), 3 unit tests. Per the implementer, 5 of the 6 fail on the old `network.rs` after about 30 s each. The sixth (a hook's background job is not killed by a closed pipe) guards the new code and failed when that rule was removed.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p git-core`, `-p app`, `-p ui`, `cargo test`. Afterwards one unit test was made independent of timing; fmt, git-core clippy and the git-core unit tests were run again.
 - Not verified: Windows and macOS; a real SSH server; the app was not run (no visible change).
+
+### M2.S3 — Keep network error messages
+- `network.rs`: one matcher (`<text>: <n>% (<a>/<b>)`, optional `remote: `) decides what is progress, for the stored text and for `percent`. Every other line is kept: the first 100 and the last 100, with a `[... N lines omitted ...]` mark between; `changed` sees every line.
+- Tests: 5 unit tests and `tests/network_messages.rs` (a real failed fetch from a URL with `a%20b`). Per the implementer, all but the "200 lines are kept whole" guard failed on the old code.
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core`, `-p ui`, `-p app` — all passed.
+- Not verified: Windows and macOS; the app was not run (the only visible change is which lines of git's own output appear).

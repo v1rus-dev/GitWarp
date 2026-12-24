@@ -304,7 +304,8 @@
       "acceptance": "A failed fetch from a URL with a%20b returns git's message; a ref line whose name contains % sets changed; with 300 lines of hook output the error holds both the first line and the final 'rejected' line, and the kept text stays bounded; progress lines, also with the 'remote: ' prefix, still never appear in the text",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #8; network.rs, unit tests plus one real failed fetch. See 'M2 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M2.S4",
