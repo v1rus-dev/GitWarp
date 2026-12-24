@@ -76,3 +76,10 @@
 - Test: `check_ignore_drops_an_inherited_repository_location` (the removal did not exist before, so it cannot pass on the old code; not run there).
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p app` (1000 passed, 1 ignored; includes the real-git ignored-folder tests).
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M1.S11 — Drop the old SSH host key from a damaged known_hosts
+- `ssh.rs`: when `ssh-keygen -R` refuses the file, `drop_stored_keys` removes the lines `ssh-keygen -F` reports for the host, except `CA` and `REVOKED` ones, and searches again. If the search fails or a line is still found, an error is returned and `known_hosts` is unchanged. The previous content goes to `known_hosts.old`. A valid file still takes the `-R` path.
+- `replace_host_key_in` takes the search as an argument, so a test can make it fail; the three existing test calls pass the real one, their assertions are unchanged.
+- Tests: 4 in `ssh.rs`, on temporary files only. With the fallback switched off 2 failed (malformed file, old key that cannot be removed); the other two (host not in a malformed file, parser) guard kept behaviour and new code.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (380 passed), `cargo test -p app` (1000 passed, 1 ignored), `cargo build -p app`, OpenSSH 10.6.
+- Not verified: Windows and macOS; an older OpenSSH; the app was not run (no visible change).

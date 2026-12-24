@@ -166,10 +166,15 @@ fn trust_host_key_in(target: &SshTarget, keys: &[HostKey], known_hosts: &Path) -
 /// Replaces the trusted keys for `target` with the approved `keys`. When this
 /// fails, the old entry stays.
 pub fn replace_host_key(target: &SshTarget, keys: &[HostKey]) -> Result<()> {
-    replace_host_key_in(target, keys, &writable_known_hosts()?)
+    replace_host_key_in(target, keys, &writable_known_hosts()?, stored_key_lines)
 }
 
-fn replace_host_key_in(target: &SshTarget, keys: &[HostKey], known_hosts: &Path) -> Result<()> {
+fn replace_host_key_in(
+    target: &SshTarget,
+    keys: &[HostKey],
+    known_hosts: &Path,
+    find: impl Fn(&str, &Path) -> Result<Vec<usize>>,
+) -> Result<()> {
     let lines = approved_lines(target, keys)?;
     let _guard = lock_known_hosts();
     // The new content is built next to the file and moved over it, so no
@@ -179,9 +184,9 @@ fn replace_host_key_in(target: &SshTarget, keys: &[HostKey], known_hosts: &Path)
     let backup = with_suffix(&draft, ".old");
     // A leftover of an interrupted run must not get into the new content.
     let _ = fs::remove_file(&draft);
-    let result = write_replacement(target, &lines, known_hosts, &draft);
+    let result = write_replacement(target, &lines, known_hosts, &draft, &backup, find);
     if result.is_ok() {
-        // `ssh-keygen -R` leaves the previous content in `known_hosts.old`.
+        // Like `ssh-keygen -R`, leave the previous content in `known_hosts.old`.
         let _ = fs::rename(&backup, with_suffix(known_hosts, ".old"));
     }
     let _ = fs::remove_file(&backup);
@@ -194,23 +199,116 @@ fn write_replacement(
     lines: &[&str],
     known_hosts: &Path,
     draft: &Path,
+    backup: &Path,
+    find: impl Fn(&str, &Path) -> Result<Vec<usize>>,
 ) -> Result<()> {
     match fs::copy(known_hosts, draft) {
         Ok(_) => {
-            // The exit code is not checked: ssh-keygen refuses to edit a file
-            // with a malformed line, and the new key is still saved then.
-            Command::new("ssh-keygen")
-                .args(["-R", &host_argument(target), "-f"])
+            let host = host_argument(target);
+            let out = Command::new("ssh-keygen")
+                .args(["-R", &host, "-f"])
                 .arg(draft)
                 .stdin(Stdio::null())
                 .output()
                 .map_err(Error::Spawn)?;
+            // ssh-keygen refuses to edit a file with a malformed line.
+            if !out.status.success() {
+                fs::copy(draft, backup)?;
+                drop_stored_keys(&host, draft, find)?;
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::Io(error)),
     }
     append_lines(draft, lines)?;
     fs::rename(draft, known_hosts).map_err(Error::Io)
+}
+
+/// Removes the lines `find` reports for `host` from `file` and keeps every
+/// other byte. An error when one of them is still found afterwards: the old
+/// key would silently stay trusted.
+fn drop_stored_keys(
+    host: &str,
+    file: &Path,
+    find: impl Fn(&str, &Path) -> Result<Vec<usize>>,
+) -> Result<()> {
+    let stored = find(host, file)?;
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let content = fs::read(file)?;
+    let kept: Vec<u8> = content
+        .split_inclusive(|byte| *byte == b'\n')
+        .zip(1..)
+        .filter(|(_, number)| !stored.contains(number))
+        .flat_map(|(line, _)| line)
+        .copied()
+        .collect();
+    fs::write(file, kept)?;
+    if find(host, file)?.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Git {
+            command: "ssh-keygen",
+            code: None,
+            stderr: format!("could not remove the old host key of {host} from known_hosts"),
+        })
+    }
+}
+
+/// The numbers, from 1, of the lines `ssh-keygen -R` would remove for `host`.
+/// Unlike `-R`, `-F` also reads a file with malformed lines.
+fn stored_key_lines(host: &str, known_hosts: &Path) -> Result<Vec<usize>> {
+    let out = Command::new("ssh-keygen")
+        .args(["-F", host, "-f"])
+        .arg(known_hosts)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(Error::Spawn)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let found: Option<Vec<FoundLine>> = stdout
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .map(parse_found_line)
+        .collect();
+    match found {
+        Some(found) if out.status.success() && !found.is_empty() => Ok(found
+            .into_iter()
+            .filter(|line| !line.marked)
+            .map(|line| line.number)
+            .collect()),
+        // Exit code 1 without a message: the host has no entry.
+        _ if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() => {
+            Ok(Vec::new())
+        }
+        _ => Err(Error::Git {
+            command: "ssh-keygen",
+            code: out.status.code(),
+            stderr: match String::from_utf8_lossy(&out.stderr).trim() {
+                "" => format!("could not find the old host key of {host} in known_hosts"),
+                message => message.to_owned(),
+            },
+        }),
+    }
+}
+
+/// One match of `ssh-keygen -F`.
+#[derive(Debug, PartialEq, Eq)]
+struct FoundLine {
+    number: usize,
+    /// A `@cert-authority` or `@revoked` line, which `ssh-keygen -R` keeps.
+    marked: bool,
+}
+
+/// Parses `# Host git.example found: line 4`, with `CA` or `REVOKED` at the end
+/// for a marked line.
+fn parse_found_line(line: &str) -> Option<FoundLine> {
+    let (_, position) = line.rsplit_once(" found: line ")?;
+    let mut fields = position.split_whitespace();
+    Some(FoundLine {
+        number: fields.next()?.parse().ok()?,
+        marked: fields.next().is_some(),
+    })
 }
 
 /// The `known_hosts` lines of `keys`; an error when there is nothing to save.
@@ -1257,7 +1355,7 @@ mod tests {
             panic!("expected a changed key, got {status:?}");
         };
         assert_eq!(old.len(), 1);
-        replace_host_key_in(&git_example(), &new, &hosts.path()).unwrap();
+        replace_host_key_in(&git_example(), &new, &hosts.path(), stored_key_lines).unwrap();
 
         assert_eq!(
             hosts.read(),
@@ -1277,7 +1375,7 @@ mod tests {
         let before = format!("git.example {OLD}\n");
         hosts.write(&before);
 
-        assert!(replace_host_key_in(&git_example(), &[], &hosts.path()).is_err());
+        assert!(replace_host_key_in(&git_example(), &[], &hosts.path(), stored_key_lines).is_err());
         assert_eq!(hosts.read(), before);
 
         // The new content cannot be written: a folder is in its place.
@@ -1287,8 +1385,126 @@ mod tests {
             kind: "ED25519".into(),
             line: format!("git.example {NEW}"),
         };
-        assert!(replace_host_key_in(&git_example(), &[key], &hosts.path()).is_err());
+        assert!(
+            replace_host_key_in(&git_example(), &[key], &hosts.path(), stored_key_lines).is_err()
+        );
         assert_eq!(hosts.read(), before);
+    }
+
+    fn approved(line: String) -> HostKey {
+        HostKey {
+            fingerprint: "SHA256:x".into(),
+            kind: "ED25519".into(),
+            line,
+        }
+    }
+
+    /// `line` with its host name hashed by `ssh-keygen -H`.
+    fn hashed(line: &str) -> String {
+        let hosts = TempHosts::new("hashed");
+        hosts.write(&format!("{line}\n"));
+        let out = Command::new("ssh-keygen")
+            .args(["-H", "-f"])
+            .arg(hosts.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let content = hosts.read();
+        assert!(content.starts_with("|1|"));
+        content.trim_end().to_owned()
+    }
+
+    #[test]
+    fn replacing_drops_the_old_keys_when_a_line_is_malformed() {
+        let hosts = TempHosts::new("malformed");
+        let hash = hashed(&format!("git.example {OLD}"));
+        // Kept byte for byte: a comment, CRLF, bytes that are not UTF-8.
+        let head = b"# my hosts\r\n\nbroken \xff line\r\n".as_slice();
+        let marked = format!("@cert-authority git.example {OLD}\n@revoked git.example {ECDSA}\n");
+        let other = format!("[git.example]:2222 {OLD}\r\nother.example {OLD}");
+        let before = [
+            head,
+            format!("git.example,alias.example {OLD}\n").as_bytes(),
+            marked.as_bytes(),
+            format!("{hash}\ngit.example {ECDSA}\n").as_bytes(),
+            other.as_bytes(),
+        ]
+        .concat();
+        fs::write(hosts.path(), &before).unwrap();
+
+        let key = approved(format!("git.example {NEW}"));
+        replace_host_key_in(&git_example(), &[key], &hosts.path(), stored_key_lines).unwrap();
+
+        let after = [
+            head,
+            marked.as_bytes(),
+            other.as_bytes(),
+            format!("\ngit.example {NEW}\n").as_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            String::from_utf8_lossy(&fs::read(hosts.path()).unwrap()),
+            String::from_utf8_lossy(&after)
+        );
+        assert_eq!(fs::read(hosts.path()).unwrap(), after);
+        assert_eq!(hosts.files(), ["known_hosts", "known_hosts.old"]);
+        assert_eq!(fs::read(hosts.0.join("known_hosts.old")).unwrap(), before);
+    }
+
+    #[test]
+    fn a_malformed_file_without_the_host_still_gets_the_new_key() {
+        let hosts = TempHosts::new("malformed-new");
+        hosts.write("broken line here\n");
+        let key = approved(format!("git.example {NEW}"));
+        replace_host_key_in(&git_example(), &[key], &hosts.path(), stored_key_lines).unwrap();
+        assert_eq!(
+            hosts.read(),
+            format!("broken line here\ngit.example {NEW}\n")
+        );
+    }
+
+    #[test]
+    fn a_replace_that_cannot_remove_the_old_key_changes_nothing() {
+        let hosts = TempHosts::new("stuck");
+        let before = format!("broken line here\ngit.example {OLD}\n");
+        hosts.write(&before);
+        let key = approved(format!("git.example {NEW}"));
+
+        let failing = |_: &str, _: &Path| Err(Error::Spawn(std::io::Error::other("no ssh-keygen")));
+        let wrong_line = |_: &str, _: &Path| Ok(vec![1]);
+        for result in [
+            replace_host_key_in(
+                &git_example(),
+                std::slice::from_ref(&key),
+                &hosts.path(),
+                failing,
+            ),
+            replace_host_key_in(&git_example(), &[key], &hosts.path(), wrong_line),
+        ] {
+            assert!(result.is_err());
+        }
+        assert_eq!(hosts.read(), before);
+        assert_eq!(hosts.files(), ["known_hosts"]);
+        // A failed search is not mistaken for "no entry".
+        assert!(stored_key_lines("git.example", &hosts.0.join("missing")).is_err());
+    }
+
+    #[test]
+    fn parses_found_lines() {
+        let found = |number, marked| Some(FoundLine { number, marked });
+        assert_eq!(
+            parse_found_line("# Host git.example found: line 4 "),
+            found(4, false)
+        );
+        assert_eq!(
+            parse_found_line("# Host [git.example]:2222 found: line 12 CA"),
+            found(12, true)
+        );
+        assert_eq!(
+            parse_found_line("# Host git.example found: line 7 REVOKED"),
+            found(7, true)
+        );
+        assert_eq!(parse_found_line("# something else"), None);
     }
 
     #[test]

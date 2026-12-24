@@ -26,3 +26,5 @@
 - PLAN: replan M1 — F4 is a follow-up — it concerns only the speed of one settings page, which no AC covers.
 - DECISION: M1.S9 adds the public field `FileDiff.deleted_file_mode` — alternative: read the mode from the index or HEAD with another git call when staging — remove the field and restore the fixed mode in `build_patch`.
 - ASSUMPTION: done in M1.S9: unstaging some lines of a staged new file writes a modification — it always failed, in the same function and for the same reason as the deleted file — drop the `old_lines` condition in `build_patch`.
+- DECISION: M1.S11 removes the old lines itself, by the line numbers of `ssh-keygen -F`, only when `ssh-keygen -R` fails — alternative: return an error naming the malformed line, which leaves the user to repair the file by hand — replace the `drop_stored_keys` call in `write_replacement` with that error.
+- ASSUMPTION: a wildcard entry such as `*.example` that matches the host is removed too — `ssh-keygen -R` does the same in a valid file — skip lines with a pattern in `stored_key_lines`.

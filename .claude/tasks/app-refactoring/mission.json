@@ -253,8 +253,9 @@
       "acceptance": "Replacing the key of a host in a known_hosts with a malformed line removes every plain and hashed entry ssh-keygen finds for that host except @cert-authority and @revoked lines, keeps all other lines byte for byte including the malformed one, saves exactly the approved keys and leaves the previous content in known_hosts.old; if the old entries cannot be removed, an error is returned and the file is unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "crates/git-core/src/ssh.rs write_replacement, replace_host_key_in; temp known_hosts only. Keep the ssh-keygen -R path for a valid file. See 'M1 - found work' in architecture-plan.md",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     }
   ],
   "found": [
