@@ -824,6 +824,27 @@ fn ignored_top_level_dirs(git_exe: &Path, root: &Path) -> Vec<OsString> {
     ignored_among(git_exe, root, &dirs)
 }
 
+/// `git check-ignore` for `root`, reading NUL-separated names from stdin.
+fn check_ignore_command(git_exe: &Path, root: &Path) -> Command {
+    let mut cmd = Command::new(git_exe);
+    cmd.arg("-C")
+        .arg(root)
+        .args(["check-ignore", "--stdin", "-z"])
+        // Inherited from a git alias or hook, they would make git ask another repository.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// The folders of `dirs` (names directly under `root`) that git ignores.
 fn ignored_among(git_exe: &Path, root: &Path, dirs: &[OsString]) -> Vec<OsString> {
     if dirs.is_empty() {
@@ -837,19 +858,7 @@ fn ignored_among(git_exe: &Path, root: &Path, dirs: &[OsString]) -> Vec<OsString
         input.extend_from_slice(name.as_bytes());
         input.extend_from_slice(b"/\0");
     }
-    let mut cmd = Command::new(git_exe);
-    cmd.arg("-C")
-        .arg(root)
-        .args(["check-ignore", "--stdin", "-z"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(mut child) = check_ignore_command(git_exe, root).spawn() else {
         log::warn!("git check-ignore could not be started; watching every top-level folder");
         return Vec::new();
     };
@@ -898,6 +907,17 @@ mod tests {
 
     fn c(l: &GitLayout, p: &str) -> Kinds {
         classify(l, Path::new(p))
+    }
+
+    #[test]
+    fn check_ignore_drops_an_inherited_repository_location() {
+        let cmd = check_ignore_command(Path::new("git"), Path::new("/r"));
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == name && v.is_none()),
+                "{name} is not removed"
+            );
+        }
     }
 
     #[test]

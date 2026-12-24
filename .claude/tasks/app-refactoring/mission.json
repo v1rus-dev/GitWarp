@@ -237,7 +237,8 @@
       "acceptance": "The command that ignored_among runs removes GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE (checked with Command::get_envs or a re-executed child, never std::env::set_var); ignored folders are still recognised",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "crates/app/src/repo_watch.rs ignored_among. It has only the git path, and Git::command is pub(crate): remove the three variables in place, do not widen the git-core API. Example test: commands_drop_an_inherited_repository_location in git-core/src/git.rs",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M1.S11",

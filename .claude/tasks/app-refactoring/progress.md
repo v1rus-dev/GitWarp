@@ -70,3 +70,9 @@
 - Tests: 4 in `tests/partial_staging.rs`; the symlink and executable round trip is unix only. On the old sources 3 failed; the fourth (every line removes the entry) passes there and guards the kept behaviour.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (376 passed), `cargo test -p app` (999 passed, 1 ignored), `cargo build -p app`, git 2.56.1.
 - Not verified: Windows and macOS; a git older than 2.56; the app was not run, so the action was not tried on screen.
+
+### M1.S10 — Isolate the watcher's check-ignore call
+- `repo_watch.rs`: `ignored_among` builds its command through `check_ignore_command`, which removes `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`.
+- Test: `check_ignore_drops_an_inherited_repository_location` (the removal did not exist before, so it cannot pass on the old code; not run there).
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p app` (1000 passed, 1 ignored; includes the real-git ignored-folder tests).
+- Not verified: Windows and macOS; the app was not run (no visible change).
