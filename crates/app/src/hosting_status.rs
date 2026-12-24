@@ -348,7 +348,8 @@ pub fn classify(error: &ApiError) -> ErrorEffect {
         | ApiError::Status(_)
         | ApiError::Decode(_)
         | ApiError::AlreadyExists { .. }
-        | ApiError::Rejected(_) => ErrorEffect::Other,
+        | ApiError::Rejected(_)
+        | ApiError::LocalFile(_) => ErrorEffect::Other,
     }
 }
 

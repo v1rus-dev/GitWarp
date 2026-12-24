@@ -246,3 +246,9 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 4 new (2 for the batch, 2 for the drain). Per the implementer the two drain tests fail when the loop is a timer poll. The cross-thread one needs `allow_parking`: the test scheduler rejects a wake from a foreign thread.
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p app` (1074 passed, 1 ignored).
 - Not verified: Windows and macOS; the real watcher feeding the drain (it is never started in tests and the app was not run).
+
+### M3.S12 — Do not repeat a download that failed on the local disk
+- `forge`: new `ApiError::LocalFile` for creating, writing and renaming the downloaded file. `updater.rs`: `stage_download_error` maps it to `UpdateError::Io`, so the release is dropped until the next check; other download errors are retried as before.
+- Tests: 4 new (3 in forge: parent is a file, rename fails, full disk via `/dev/full`; 1 in app for the mapping and `after_stage_error`). No mutation run.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p ui`, `-p forge` (152 passed, 1 ignored), `-p app` (1075 passed, 1 ignored).
+- Not verified: Windows and macOS; a real update download onto a full disk; the app was not run (no visible change).

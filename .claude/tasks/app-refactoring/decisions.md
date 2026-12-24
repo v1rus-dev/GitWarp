@@ -76,3 +76,4 @@
 - ASSUMPTION: questions still queued in a closed window open in another workspace window — nobody has seen them, and before this step another window took them too — drop the queues in `Workspace::release_prompts`.
 - PLAN: replan M3 — added S12 (F6): a download that fails on the local disk is not repeated every 15 minutes — a full disk is reported as a network error, so the retry of M3.S6 downloads the whole update again each time (AC-4).
 - PLAN: replan M3 — F7 (closed dialogs stay in memory) is a follow-up — read in code: the loops of the clone and sign-in dialogs end by themselves and the prompt dialogs were handled in M3.S10, so no AC needs it; the fix changes how every dialog opens and takes focus.
+- DECISION: M3.S12 adds the public variant `ApiError::LocalFile` to `forge` — a flag on `Unreachable` or matching its text, both fragile; `forge` is used only inside this workspace — remove the variant and map the local errors back through `io_error`.

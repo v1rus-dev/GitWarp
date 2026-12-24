@@ -1034,6 +1034,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_download_is_retried_unless_the_local_disk_failed() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let cases = [
+            (ApiError::LocalFile("no space left".to_string()), false),
+            (ApiError::Unreachable("offline".to_string()), true),
+            (ApiError::Decode("cut short".to_string()), true),
+        ];
+        for (api_error, kept) in cases {
+            let error = updater::stage_download_error(api_error);
+            assert_eq!(
+                after_stage_error(pending(None), &error, t0).is_some(),
+                kept,
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn other_stage_errors_drop_the_release() {
         use updater::{UpdateError, VerifyError};
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);

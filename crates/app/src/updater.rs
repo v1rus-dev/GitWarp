@@ -355,6 +355,15 @@ fn io_error(e: std::io::Error) -> UpdateError {
     UpdateError::Io(e.to_string())
 }
 
+/// A failure of the local file is `Io`, so that it is not retried like a
+/// network failure.
+pub(crate) fn stage_download_error(e: ApiError) -> UpdateError {
+    match e {
+        ApiError::LocalFile(why) => UpdateError::Io(why),
+        other => UpdateError::Download(other),
+    }
+}
+
 /// Where staged updates live: `<config dir>/updates`.
 fn cache_root() -> Option<PathBuf> {
     crate::settings::config_dir().map(|dir| dir.join("updates"))
@@ -425,7 +434,7 @@ fn stage_in(
         let _ = fs::remove_file(&dest);
         client
             .download(url, &dest, on_progress, cancel)
-            .map_err(UpdateError::Download)?;
+            .map_err(stage_download_error)?;
         Ok::<PathBuf, UpdateError>(dest)
     };
     let sums_path = fetch(&sums.browser_download_url, SUMS_NAME, &mut |_, _| {})?;

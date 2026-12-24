@@ -74,6 +74,9 @@ pub enum ApiError {
     },
     /// The service refused the request (HTTP 400 / 422) and said why.
     Rejected(String),
+    /// A download could not be written to the local disk (full, read-only,
+    /// no permission). Only `Client::download` returns it.
+    LocalFile(String),
 }
 
 impl fmt::Display for ApiError {
@@ -102,6 +105,7 @@ impl fmt::Display for ApiError {
                 )
             }
             ApiError::Rejected(why) => write!(f, "The service rejected the request: {why}"),
+            ApiError::LocalFile(why) => write!(f, "Cannot save the file: {why}"),
         }
     }
 }

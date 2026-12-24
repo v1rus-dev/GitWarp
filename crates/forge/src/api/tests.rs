@@ -981,6 +981,62 @@ fn download_honours_cancel_and_leaves_nothing_behind() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Downloads a small file from a stub to `dest` and returns the error.
+fn download_failing_at(dest: &std::path::Path) -> ApiError {
+    let stub = Stub::start(vec![("/file.bin", ok("hello world"))]);
+    Client::for_tests()
+        .download_inner(
+            &format!("{}/file.bin", stub.base),
+            dest,
+            |_, _| {},
+            &AtomicBool::new(false),
+            true,
+        )
+        .unwrap_err()
+}
+
+#[test]
+fn download_into_a_folder_that_cannot_be_created_is_a_local_error() {
+    let dir = temp_dir("dl-parent-file");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sub"), "a file").unwrap();
+    let err = download_failing_at(&dir.join("sub").join("file.bin"));
+    assert!(matches!(err, ApiError::LocalFile(_)), "{err:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_that_cannot_be_renamed_is_a_local_error_and_leaves_no_part_file() {
+    let dir = temp_dir("dl-rename");
+    let dest = dir.join("file.bin");
+    std::fs::create_dir_all(dest.join("inside")).unwrap();
+    let err = download_failing_at(&dest);
+    assert!(matches!(err, ApiError::LocalFile(_)), "{err:?}");
+    assert!(!dir.join("file.bin.part").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_onto_a_full_disk_is_a_local_error_and_leaves_nothing_behind() {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = temp_dir("dl-full");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("file.bin");
+    let part = dir.join("file.bin.part");
+    std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+    let err = download_failing_at(&dest);
+    assert!(
+        matches!(&err, ApiError::LocalFile(why) if why.to_lowercase().contains("no space left")),
+        "{err:?}"
+    );
+    assert!(part.symlink_metadata().is_err());
+    assert!(!dest.exists());
+    let full = std::fs::metadata("/dev/full").unwrap();
+    assert!(full.file_type().is_char_device());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn download_follows_redirects_and_rejects_a_redirect_to_plain_http() {
     let stub = Stub::start(vec![

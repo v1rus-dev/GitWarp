@@ -634,8 +634,9 @@
       "acceptance": "Client::download reports a failure to create, write or rename the local file as an error of its own kind, and a refused, stalled, cancelled or cut-short transfer as before; the updater turns the local kind into UpdateError::Io, so after_stage_error drops the release until the next check, while every other download error is still retried after 15 minutes; the part file is removed after a local failure; all existing download and update tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p forge && cargo test -p app",
       "notes": "forge/src/api/releases.rs io_error and its callers, forge/src/api/mod.rs ApiError, app/src/updater.rs stage_in, exhaustive matches on ApiError (hosting_status.rs, pr_logic.rs). Tests: forge, the parent of dest is a file, and on Linux a .part symlink to /dev/full; app, a pure mapping function chained with after_stage_error (stage_in accepts github.com URLs only, so no download can run in a test). No real network. See 'M3 - found work' in architecture-plan.md",
-      "status": "todo",
-      "from": "F6"
+      "status": "done",
+      "from": "F6",
+      "attempts": 1
     }
   ],
   "found": [

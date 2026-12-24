@@ -84,7 +84,8 @@ impl Client {
     /// after every chunk, `total` from Content-Length when sent. Redirects are
     /// followed by hand, https only, and no credentials are sent. When
     /// `cancel` becomes true the download stops with
-    /// `ApiError::Unreachable("download cancelled")`.
+    /// `ApiError::Unreachable("download cancelled")`. A failure to create,
+    /// write or rename the local file is `ApiError::LocalFile`.
     pub fn download(
         &self,
         url: &str,
@@ -143,19 +144,19 @@ impl Client {
         };
 
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(io_error)?;
+            std::fs::create_dir_all(parent).map_err(local_error)?;
         }
         let mut part_name: OsString = dest.as_os_str().to_owned();
         part_name.push(".part");
         let part = Path::new(&part_name);
         let result = (|| {
-            let mut file = File::create(part).map_err(io_error)?;
+            let mut file = File::create(part).map_err(local_error)?;
             let mut done = 0u64;
             on_progress(0, total);
             loop {
                 match next(&incoming, cancel)? {
                     Incoming::Chunk(chunk) => {
-                        file.write_all(&chunk).map_err(io_error)?;
+                        file.write_all(&chunk).map_err(local_error)?;
                         done += chunk.len() as u64;
                         on_progress(done, total);
                     }
@@ -167,9 +168,9 @@ impl Client {
             if total.is_some_and(|t| t != done) {
                 return Err(ApiError::Decode("the download was cut short".to_string()));
             }
-            file.flush().map_err(io_error)?;
+            file.flush().map_err(local_error)?;
             drop(file);
-            std::fs::rename(part, dest).map_err(io_error)
+            std::fs::rename(part, dest).map_err(local_error)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(part);
@@ -254,4 +255,8 @@ fn fetch(
 
 fn io_error(error: std::io::Error) -> ApiError {
     ApiError::Unreachable(error.to_string())
+}
+
+fn local_error(error: std::io::Error) -> ApiError {
+    ApiError::LocalFile(error.to_string())
 }
