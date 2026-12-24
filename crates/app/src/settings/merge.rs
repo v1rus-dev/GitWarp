@@ -144,6 +144,18 @@ fn keep_reopened(merged: &mut Settings, base: &Settings, ours: &Settings, disk: 
             merged.recent.push(mine.clone());
         }
     }
+    // The same the other way round: pushed out here, opened again there.
+    if ours.recent.len() >= RECENT_LIMIT {
+        for theirs in &disk.recent {
+            let reopened = base
+                .recent
+                .iter()
+                .any(|repo| repo.path == theirs.path && repo.last_opened < theirs.last_opened);
+            if reopened && !ours.recent.iter().any(|repo| repo.path == theirs.path) {
+                merged.recent.push(theirs.clone());
+            }
+        }
+    }
     for (path, opened) in &ours.worktree_recency {
         if base
             .worktree_recency
@@ -598,6 +610,23 @@ mod tests {
         assert_eq!(merged.recent.len(), RECENT_LIMIT);
         assert_eq!(merged.worktree_recency.get("/w/mine"), Some(&1_000));
         assert_eq!(merged.worktree_recency.len(), WORKTREE_RECENCY_LIMIT);
+    }
+
+    #[test]
+    fn a_repository_the_other_process_reopened_survives_the_limit_here() {
+        let mut base = Settings::default();
+        for n in 0..RECENT_LIMIT as u64 {
+            base.touch_recent(PathBuf::from(format!("/{n}")), 10 + n);
+        }
+        let mut ours = base.clone();
+        ours.touch_recent(PathBuf::from("/new"), 500);
+        let mut disk = base.clone();
+        disk.touch_recent(PathBuf::from("/0"), 1_000);
+
+        let merged = merge(&base, &ours, &disk);
+
+        assert_eq!(recent_paths(&merged)[..2], ["/0", "/new"]);
+        assert_eq!(merged.recent.len(), RECENT_LIMIT);
     }
 
     #[test]

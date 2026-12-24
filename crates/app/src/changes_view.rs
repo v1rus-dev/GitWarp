@@ -435,6 +435,15 @@ impl ChangesView {
         self.start_status(cx);
     }
 
+    /// [`Self::refresh_quiet`] for a change found outside the app. Like
+    /// [`Self::refresh`] it drops a half-answered abort confirm.
+    pub fn refresh_outside(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.confirming_abort) {
+            cx.notify();
+        }
+        self.refresh_quiet(cx);
+    }
+
     fn file(&self, selection: Selection) -> Option<&WorkingFile> {
         files_of(self.status()?, selection.side).get(selection.index)
     }

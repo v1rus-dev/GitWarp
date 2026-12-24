@@ -3729,7 +3729,10 @@ impl RepositoryView {
             RefChange::History => self.reload_history(cx),
         }
         if refresh_changes {
-            self.changes.update(cx, |changes, cx| changes.refresh(cx));
+            self.changes.update(cx, |changes, cx| match cause {
+                Cause::App => changes.refresh(cx),
+                Cause::Outside => changes.refresh_outside(cx),
+            });
         }
         match cause {
             Cause::App => {
@@ -11897,6 +11900,8 @@ mod tests {
                 &["worktree", "add", "-q", "-b", "side", linked_arg],
             );
             let before = read_counts(&view, &cx);
+            let status_reads = |view: &RepositoryView, cx: &App| view.changes.read(cx).reads();
+            let status_before = view.read_with(&cx, status_reads);
 
             view.update(&mut cx, |view, cx| {
                 for _ in 0..5 {
@@ -11912,8 +11917,10 @@ mod tests {
 
             let after = read_counts(&view, &cx);
             let (worktrees, sidebar) = (after.0 - before.0, after.1 - before.1);
+            let status = view.read_with(&cx, status_reads) - status_before;
             assert!(worktrees <= 2, "{name}: {worktrees} worktree reads");
             assert!(sidebar <= 2, "{name}: {sidebar} sidebar reads");
+            assert!(status <= 2, "{name}: {status} status reads");
             view.read_with(&cx, |view, cx| {
                 assert_eq!(view.worktrees_model.read(cx).entries().len(), 2);
                 let extras = view.sidebar_extras.as_ref().unwrap();
