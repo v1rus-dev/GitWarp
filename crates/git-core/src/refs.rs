@@ -142,11 +142,27 @@ pub(crate) fn main_line(repo: &Repo) -> Result<Option<String>> {
     })
 }
 
+/// The full ref of the branch the app shows as `name`: `refs/heads/<name>`,
+/// else `refs/remotes/<name>`; `None` when there is neither. Git itself would
+/// prefer a tag of the same name, so never pass it the short name.
+pub(crate) fn branch_ref(repo: &Repo, name: &str) -> Result<Option<String>> {
+    for prefix in ["refs/heads/", "refs/remotes/"] {
+        let full = format!("{prefix}{name}");
+        if ref_exists(repo, &full)? {
+            return Ok(Some(full));
+        }
+    }
+    Ok(None)
+}
+
 fn local_branch_exists(repo: &Repo, name: &str) -> Result<bool> {
+    ref_exists(repo, &format!("refs/heads/{name}"))
+}
+
+fn ref_exists(repo: &Repo, full_name: &str) -> Result<bool> {
     let out = repo
         .command()
-        .args(["rev-parse", "-q", "--verify"])
-        .arg(format!("refs/heads/{name}"))
+        .args(["rev-parse", "-q", "--verify", full_name])
         .output()
         .map_err(Error::Spawn)?;
     Ok(out.status.success())

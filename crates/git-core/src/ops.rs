@@ -370,7 +370,63 @@ pub(crate) const MERGE_TREE_MIN: GitVersion = GitVersion {
     patch: 0,
 };
 
+/// The full ref to merge for the branch shown as `branch`. An unknown branch
+/// gives the local ref it would have, so resolving it reports git's own error.
+fn merge_ref(repo: &Repo, branch: &str) -> Result<String> {
+    Ok(crate::refs::branch_ref(repo, branch)?.unwrap_or_else(|| format!("refs/heads/{branch}")))
+}
+
+/// Whether git reads the short name `branch` as `full_ref` and nothing else.
+fn names_only(repo: &Repo, branch: &str, full_ref: &str) -> Result<bool> {
+    let out = repo
+        .command()
+        .args([
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--symbolic-full-name",
+            "--end-of-options",
+            branch,
+        ])
+        .output()
+        .map_err(Error::Spawn)?;
+    // An ambiguous name prints nothing on stdout.
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == full_ref)
+}
+
+/// The message git would write for merging the branch `branch` (at `tip`) into
+/// HEAD if its short name were unambiguous.
+fn default_merge_message(repo: &Repo, branch: &str, full_ref: &str, tip: &str) -> Result<String> {
+    let kind = if full_ref.starts_with("refs/remotes/") {
+        "remote-tracking branch"
+    } else {
+        "branch"
+    };
+    let mut child = repo
+        .command()
+        .arg("fmt-merge-msg")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(Error::Spawn)?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or(Error::Parse("fmt-merge-msg stdin"))?;
+    // One short line: it fits the pipe, so no writer thread is needed. A
+    // failed write shows up as git's own error below.
+    let _ = writeln!(stdin, "{tip}\t\t{kind} '{branch}' of .");
+    drop(stdin);
+    let out = child.wait_with_output().map_err(Error::Spawn)?;
+    let out = check_output(out, "fmt-merge-msg")?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
 /// Merges `branch` into HEAD with `git merge --no-edit`.
+///
+/// `branch` is always the branch, also when a tag has the same name; the merge
+/// message names it the way git does by default.
 ///
 /// A merge this call left stopped is [`MergeOutcome::Stopped`]: a failure with
 /// `MERGE_HEAD` (or, for `--squash`, unmerged paths) behind it, or a success
@@ -381,7 +437,8 @@ pub(crate) const MERGE_TREE_MIN: GitVersion = GitVersion {
 /// `LC_ALL=C`, but the text is still not a contract).
 pub(crate) fn merge(repo: &Repo, branch: &str, ty: MergeType) -> Result<MergeOutcome> {
     let before = resolve_commit(repo, "HEAD")?;
-    let tip = resolve_commit(repo, branch)?;
+    let full_ref = merge_ref(repo, branch)?;
+    let tip = resolve_commit(repo, &full_ref)?;
     // Every multi-step stop leaves a marker file or dir, so they decide this.
     let was_stopped = operation(repo)? != Operation::None;
     let squash = ty == MergeType::Squash;
@@ -392,11 +449,20 @@ pub(crate) fn merge(repo: &Repo, branch: &str, ty: MergeType) -> Result<MergeOut
     } else {
         Vec::new()
     };
-    let out = repo
-        .command()
-        .args(["merge", "--no-edit", ty.flag(), "--end-of-options", branch])
-        .output()
-        .map_err(Error::Spawn)?;
+    let mut cmd = repo.command();
+    cmd.args(["merge", "--no-edit", ty.flag()]);
+    if names_only(repo, branch, &full_ref)? {
+        cmd.args(["--end-of-options", branch]);
+    } else {
+        // Git would write the full ref into the message; a squash has none.
+        // The message already has the shortlog `merge.log` asks for.
+        if !squash {
+            let message = default_merge_message(repo, branch, &full_ref, &tip)?;
+            cmd.args(["--no-log", "-m", &message]);
+        }
+        cmd.args(["--end-of-options", &full_ref]);
+    }
+    let out = cmd.output().map_err(Error::Spawn)?;
     let merge_head = repo.git_dir().join("MERGE_HEAD").exists();
     if !was_stopped && (merge_head || squash) {
         let conflicts = crate::status::conflicted_paths(repo)?;
@@ -409,7 +475,7 @@ pub(crate) fn merge(repo: &Repo, branch: &str, ty: MergeType) -> Result<MergeOut
     }
     if squash {
         // A squash never moves HEAD, so "up to date" cannot be read from it.
-        return Ok(if is_ancestor(repo, branch, "HEAD")? {
+        return Ok(if is_ancestor(repo, &tip, "HEAD")? {
             MergeOutcome::UpToDate
         } else {
             MergeOutcome::Squashed
@@ -446,7 +512,7 @@ fn resolve_commit(repo: &Repo, rev: &str) -> Result<String> {
 /// resolved to a commit id first, so a bad ref is an error rather than a
 /// guess, and a name that looks like an option cannot be misread.
 pub(crate) fn merge_preview(repo: &Repo, branch: &str) -> Result<MergePreview> {
-    let target = resolve_commit(repo, branch)?;
+    let target = resolve_commit(repo, &merge_ref(repo, branch)?)?;
 
     // `ahead` is what only the branch has, `behind` what only HEAD has.
     let (commits, head_only) = ahead_behind(repo, "HEAD", &target)?;

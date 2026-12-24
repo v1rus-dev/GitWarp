@@ -292,6 +292,103 @@ fn merge_up_to_date() {
     );
 }
 
+fn subject(dir: &Path) -> String {
+    git_out(dir, &["log", "-1", "--format=%s"])
+}
+
+/// Points a tag with the short name of a branch at HEAD, so merging the tag
+/// would do nothing.
+fn shadow_with_tag(dir: &Path, name: &str) {
+    git(dir, &["tag", name, "HEAD"]);
+}
+
+#[test]
+fn preview_uses_the_branch_when_a_tag_has_the_same_name() {
+    let (tmp, repo) = base();
+    git(tmp.path(), &["switch", "-q", "side"]);
+    commit_file(tmp.path(), "s.txt", "s\n", "S");
+    git(tmp.path(), &["switch", "-q", "main"]);
+    shadow_with_tag(tmp.path(), "side");
+    assert_eq!(
+        repo.merge_preview("side").unwrap(),
+        MergePreview::FastForward
+    );
+}
+
+#[test]
+fn merge_uses_the_branch_when_a_tag_has_the_same_name() {
+    let (tmp, repo) = diverged();
+    let dir = tmp.path();
+    shadow_with_tag(dir, "side");
+    assert_eq!(
+        repo.merge("side", MergeType::FastForwardIfPossible)
+            .unwrap(),
+        MergeOutcome::Merged
+    );
+    assert_eq!(subject(dir), "Merge branch 'side'");
+    assert_eq!(
+        git_out(dir, &["rev-parse", "HEAD^2"]),
+        git_out(dir, &["rev-parse", "refs/heads/side"])
+    );
+}
+
+#[test]
+fn squash_uses_the_branch_when_a_tag_has_the_same_name() {
+    let (tmp, repo) = diverged();
+    shadow_with_tag(tmp.path(), "side");
+    assert_eq!(
+        repo.merge("side", MergeType::Squash).unwrap(),
+        MergeOutcome::Squashed
+    );
+    assert_eq!(
+        git_out(tmp.path(), &["diff", "--cached", "--name-only"]),
+        "side.txt"
+    );
+}
+
+/// The whole message, with and without a same-named tag, on `main` and on
+/// another branch, with `merge.log` on: always what plain `git merge` writes.
+#[test]
+fn merge_message_is_the_one_git_writes() {
+    for name in ["side", "origin/side"] {
+        for (target, shadowed) in [("main", false), ("main", true), ("topic", true)] {
+            let (tmp, repo) = diverged();
+            let dir = tmp.path();
+            git(dir, &["config", "merge.log", "true"]);
+            git(
+                dir,
+                &["update-ref", "refs/remotes/origin/side", "refs/heads/side"],
+            );
+            if target != "main" {
+                git(dir, &["switch", "-q", "-c", target]);
+            }
+            git(dir, &["merge", "-q", "--no-edit", name]);
+            let want = git_out(dir, &["log", "-1", "--format=%B"]);
+            git(dir, &["reset", "-q", "--hard", "HEAD~1"]);
+            if shadowed {
+                shadow_with_tag(dir, name);
+            }
+            repo.merge(name, MergeType::FastForwardIfPossible).unwrap();
+            assert_eq!(
+                git_out(dir, &["log", "-1", "--format=%B"]),
+                want,
+                "{name} into {target}, shadowed: {shadowed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_heading_names_the_branch_when_a_tag_has_the_same_name() {
+    let (tmp, repo) = conflicting();
+    shadow_with_tag(tmp.path(), "side");
+    let outcome = repo
+        .merge("side", MergeType::FastForwardIfPossible)
+        .unwrap();
+    assert!(matches!(outcome, MergeOutcome::Stopped { .. }));
+    assert_eq!(repo.merge_heading().unwrap().as_deref(), Some("side"));
+}
+
 #[test]
 fn merge_dirty_overwrite_is_an_error() {
     let (tmp, repo) = base();

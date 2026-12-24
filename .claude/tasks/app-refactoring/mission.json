@@ -104,8 +104,9 @@
       "acceptance": "branch_merged is false for an unmerged branch with a same-named tag, and for a whitespace-only difference with a one-commit and a two-commit branch; false for squash and rebase merges when git reports 2.38 (unix wrapper as GitChoice::Custom); merge and preview use the branch, not the tag; merge subjects are unchanged for local and remote branches",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #1; branch_log.rs, merge code, worktree_dialog.rs; read audit/red-team-m1.md gaps 2, 7",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M1.S3",

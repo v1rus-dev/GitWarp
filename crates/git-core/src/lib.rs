@@ -447,8 +447,9 @@ impl Repo {
 
     /// Whether the local branch `branch` is merged into the main line `main`
     /// (a local branch name). Looks at the local main and its remote-tracking
-    /// copies, and accepts squash and rebase merges. A branch is never merged
-    /// into itself. Read-only.
+    /// copies, and accepts squash and rebase merges when git is 2.39 or newer
+    /// and the patches match exactly. A branch is never merged into itself.
+    /// Read-only.
     pub fn branch_merged(&self, branch: &str, main: &str) -> Result<bool> {
         branch_log::branch_merged(self, branch, main)
     }
