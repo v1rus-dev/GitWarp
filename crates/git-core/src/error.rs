@@ -57,6 +57,11 @@ pub enum Error {
     InexactDiff {
         path: String,
     },
+    /// Lines of `path` cannot be staged or unstaged, because the diff leaves
+    /// out whitespace changes (see [`crate::FileDiff::whitespace`]).
+    WhitespaceIgnored {
+        path: String,
+    },
     /// The user stopped a long-running operation (a clone).
     Cancelled {
         command: &'static str,
@@ -183,6 +188,11 @@ impl fmt::Display for Error {
                 f,
                 "cannot stage or unstage part of {path}: its content is not valid UTF-8 or git \
                  could not convert it; use the whole file instead"
+            ),
+            Error::WhitespaceIgnored { path } => write!(
+                f,
+                "cannot stage or unstage single lines of {path} while whitespace changes are \
+                 ignored; use the whole hunk or show whitespace changes"
             ),
             Error::TooLarge { what } => write!(f, "the {what} is too large to show"),
             Error::Cancelled { command } => write!(f, "git {command} was cancelled"),

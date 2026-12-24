@@ -615,9 +615,7 @@ pub(crate) fn stage_selection(
     diff: &FileDiff,
     picks: &[HunkPick],
 ) -> Result<()> {
-    ensure_exact(file, diff)?;
-    let patch = build_patch(file, diff, picks).ok_or(Error::Parse("patch selection"))?;
-    apply_patch(repo, &patch, true, false)
+    apply_selection(repo, file, diff, picks, false)
 }
 
 /// Unstages the picked hunks/lines of one staged file.
@@ -627,16 +625,35 @@ pub(crate) fn unstage_selection(
     diff: &FileDiff,
     picks: &[HunkPick],
 ) -> Result<()> {
-    ensure_exact(file, diff)?;
-    let patch = build_patch(file, diff, picks).ok_or(Error::Parse("patch selection"))?;
-    apply_patch(repo, &patch, true, true)
+    apply_selection(repo, file, diff, picks, true)
+}
+
+fn apply_selection(
+    repo: &Repo,
+    file: &WorkingFile,
+    diff: &FileDiff,
+    picks: &[HunkPick],
+    reverse: bool,
+) -> Result<()> {
+    ensure_exact(file, diff, picks)?;
+    let patch = build_patch(file, diff, picks, reverse).ok_or(Error::Parse("patch selection"))?;
+    apply_patch(repo, &patch, reverse, diff.zero_context)
 }
 
 /// Refuses a diff whose text is not the exact content: a patch built from it
-/// would write other bytes into the index.
-fn ensure_exact(file: &WorkingFile, diff: &FileDiff) -> Result<()> {
+/// would write other bytes into the index. Lines are also refused when the diff
+/// leaves out whitespace changes, because the lines around them may differ from
+/// the index.
+fn ensure_exact(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Result<()> {
     if diff.lossy {
         return Err(Error::InexactDiff {
+            path: file.path.clone(),
+        });
+    }
+    if diff.whitespace != crate::DiffWhitespace::None
+        && picks.iter().any(|pick| pick.lines.is_some())
+    {
+        return Err(Error::WhitespaceIgnored {
             path: file.path.clone(),
         });
     }
@@ -878,6 +895,7 @@ fn file_patch(
     let out = check_output(out, "diff -p")?;
     let mut diff = crate::diff::parse_patch(&out.stdout)?;
     diff.whitespace = options.whitespace;
+    diff.zero_context = options.context == 0;
     Ok(diff)
 }
 
@@ -1027,53 +1045,69 @@ fn porcelain(repo: &Repo) -> Result<Porcelain> {
     parse_porcelain(&out.stdout)
 }
 
-/// Builds the unified patch for the picked hunks and lines.
+/// Builds the unified patch for the picked hunks and lines, to be applied to
+/// the index forwards (staging) or in reverse (unstaging).
 ///
-/// Unselected changed lines are dropped: an unselected addition disappears, an
-/// unselected removal turns into a context line (the old content stays). A
-/// hunk whose changes all disappeared is left out entirely.
-fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Option<String> {
+/// The side the index holds (old when staging, new when unstaging) must be
+/// complete in the patch, so its unselected changed lines turn into context.
+/// The unselected changed lines of the other side are dropped. A hunk whose
+/// changes all disappeared is left out entirely.
+fn build_patch(
+    file: &WorkingFile,
+    diff: &FileDiff,
+    picks: &[HunkPick],
+    reverse: bool,
+) -> Option<String> {
+    let index_side = if reverse {
+        crate::LineKind::Added
+    } else {
+        crate::LineKind::Removed
+    };
+    let mut picks: Vec<&HunkPick> = picks.iter().collect();
+    picks.sort_by_key(|pick| pick.hunk);
+
     let mut body = String::new();
+    // Lines the hunks already in the patch add, minus those they remove.
+    let mut net = 0i64;
     for pick in picks {
         let hunk = diff.hunks.get(pick.hunk)?;
-        let mut lines = String::new();
-        let mut old_count = 0u32;
-        let mut new_count = 0u32;
-        let mut changed = false;
+        let mut lines = Vec::new();
         for (index, line) in hunk.lines.iter().enumerate() {
-            let picked = pick.picks_line(index);
-            match line.kind {
-                crate::LineKind::Context => {
-                    push_line(&mut lines, ' ', line);
-                    old_count += 1;
-                    new_count += 1;
-                }
-                crate::LineKind::Added if picked => {
-                    push_line(&mut lines, '+', line);
-                    new_count += 1;
-                    changed = true;
-                }
-                crate::LineKind::Added => {}
-                crate::LineKind::Removed if picked => {
-                    push_line(&mut lines, '-', line);
-                    old_count += 1;
-                    changed = true;
-                }
-                crate::LineKind::Removed => {
-                    push_line(&mut lines, ' ', line);
-                    old_count += 1;
-                    new_count += 1;
-                }
-            }
+            let marker = match line.kind {
+                crate::LineKind::Context => ' ',
+                crate::LineKind::Added if pick.picks_line(index) => '+',
+                crate::LineKind::Removed if pick.picks_line(index) => '-',
+                kind if kind == index_side => ' ',
+                _ => continue,
+            };
+            lines.push((marker, line));
         }
-        if !changed {
+        if lines.iter().all(|(marker, _)| *marker == ' ') {
             continue;
         }
+        let count = |other: char| lines.iter().filter(|(marker, _)| *marker != other).count();
+        let (old_count, new_count) = (count('+') as i64, count('-') as i64);
+        let (old_start, new_start) = if file.kind == ChangeKind::Added {
+            (i64::from(hunk.old_start), i64::from(hunk.new_start))
+        } else {
+            // Only the start on the index side is known. The other one differs
+            // from it by the picked changes above, not by all the changes above
+            // that the diff's own header counts. Git looks for the hunk at the
+            // other one, so that names the exact line even when its side is
+            // empty: one line above, an equal line could be taken instead.
+            if reverse {
+                let new_first = first_line(hunk.new_start, hunk.new_count);
+                (new_first - net, new_first - i64::from(new_count == 0))
+            } else {
+                let old_first = first_line(hunk.old_start, hunk.old_count);
+                (old_first - i64::from(old_count == 0), old_first + net)
+            }
+        };
+        net += new_count - old_count;
         body.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            hunk.old_start, old_count, hunk.new_start, new_count
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
         ));
-        body.push_str(&lines);
+        push_lines(&mut body, &lines, reverse);
     }
     if body.is_empty() {
         return None;
@@ -1107,15 +1141,41 @@ fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Optio
     Some(patch)
 }
 
+/// The number of a hunk's first line on one side. A side without lines names
+/// the line before it.
+fn first_line(start: u32, count: u32) -> i64 {
+    i64::from(start) + i64::from(count == 0)
+}
+
+/// Writes the lines of one hunk. A line without a newline that is no longer the
+/// last one of the result gets a newline: git would join it with the next line.
+fn push_lines(out: &mut String, lines: &[(char, &crate::DiffLine)], reverse: bool) {
+    let (index_marker, result_marker) = if reverse { ('+', '-') } else { ('-', '+') };
+    let last = lines
+        .iter()
+        .rposition(|(marker, _)| *marker != index_marker);
+    for (index, &(marker, line)) in lines.iter().enumerate() {
+        let inner = last.is_some_and(|last| index < last);
+        if !line.no_newline || marker == index_marker || !inner {
+            push_line(out, marker, line, line.no_newline);
+            continue;
+        }
+        if marker == ' ' {
+            push_line(out, index_marker, line, true);
+        }
+        push_line(out, result_marker, line, false);
+    }
+}
+
 /// Writes one patch line with the line ending it has in the file.
-fn push_line(out: &mut String, marker: char, line: &crate::DiffLine) {
+fn push_line(out: &mut String, marker: char, line: &crate::DiffLine, no_newline: bool) {
     out.push(marker);
     out.push_str(&line.text);
     if line.cr {
         out.push('\r');
     }
     out.push('\n');
-    if line.no_newline {
+    if no_newline {
         out.push_str("\\ No newline at end of file\n");
     }
 }
@@ -1147,14 +1207,15 @@ fn quote_path(prefix: &str, path: &str) -> String {
 }
 
 /// Runs `git apply --cached` with the patch on stdin.
-fn apply_patch(repo: &Repo, patch: &str, cached: bool, reverse: bool) -> Result<()> {
+fn apply_patch(repo: &Repo, patch: &str, reverse: bool, zero_context: bool) -> Result<()> {
     let mut command = repo.command();
-    command.args(["apply", "--recount", "--whitespace=nowarn"]);
-    if cached {
-        command.arg("--cached");
-    }
+    command.args(["apply", "--cached", "--recount", "--whitespace=nowarn"]);
     if reverse {
         command.arg("--reverse");
+    }
+    if zero_context {
+        // Otherwise git takes a hunk without context to be at the file's edge.
+        command.arg("--unidiff-zero");
     }
     command.arg("-");
     command
@@ -1260,6 +1321,7 @@ mod tests {
             &file(ChangeKind::Modified, "src/a.rs"),
             &diff,
             &[HunkPick::lines(0, vec![3])],
+            false,
         )
         .unwrap();
         assert!(patch.contains("@@ -1,2 +1,3 @@\n"));
@@ -1278,7 +1340,8 @@ mod tests {
         assert!(build_patch(
             &file(ChangeKind::Modified, "src/a.rs"),
             &diff,
-            &[HunkPick::lines(0, vec![])]
+            &[HunkPick::lines(0, vec![])],
+            false,
         )
         .is_none());
     }
@@ -1290,6 +1353,7 @@ mod tests {
             &file(ChangeKind::Added, "new.txt"),
             &diff,
             &[HunkPick::whole(0)],
+            false,
         )
         .unwrap();
         assert!(patch.starts_with(
@@ -1305,6 +1369,7 @@ mod tests {
             &file(ChangeKind::Deleted, "old.txt"),
             &diff,
             &[HunkPick::whole(0)],
+            false,
         )
         .unwrap();
         assert!(patch.contains("deleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n"));

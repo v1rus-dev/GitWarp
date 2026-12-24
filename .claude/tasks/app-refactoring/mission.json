@@ -154,8 +154,9 @@
       "acceptance": "Index bytes are exact for: staging hunk 2 of repeated blocks after a skipped insertion; unstaging only hunk 2 after a still-staged insertion; 0 context lines; partial unstage with other changes in the hunk. Line picks are refused when diff.whitespace is not None, whole-hunk picks behave as before",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md #4 steps 2-5; one test per case; read audit/red-team-m1.md gaps 6, 8",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M1.S6",
@@ -201,6 +202,16 @@
       "notes": "audit/git-core.md #10, audit/services.md #6; ssh.rs, network_ops.rs. Use temp known_hosts only; read audit/red-team-m1.md gaps 4, 5",
       "status": "todo",
       "model": "session"
+    }
+  ],
+  "found": [
+    {
+      "id": "F1",
+      "step": "M1.S5",
+      "milestone": "M1",
+      "now": false,
+      "text": "Staging single lines of a deleted file (offered by can_pick in changes_view.rs) always fails: build_patch writes 'deleted file mode' although lines remain, and git apply refuses ('removal patch leaves file contents'). No data is lost, only a false error (AC-2 area, hunk and line staging). Fix: write such a patch as a modification when content remains; add a test.",
+      "status": "open"
     }
   ]
 }

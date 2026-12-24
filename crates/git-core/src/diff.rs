@@ -193,6 +193,8 @@ pub struct FileDiff {
     pub lossy: bool,
     /// The whitespace changes this diff leaves out.
     pub whitespace: DiffWhitespace,
+    /// The diff was read with no unchanged lines around its hunks.
+    pub zero_context: bool,
     /// The mode of a new file (`100644`, `100755`, `120000`).
     pub new_file_mode: Option<String>,
     pub hunks: Vec<Hunk>,

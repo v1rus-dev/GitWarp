@@ -31,3 +31,13 @@
 - Tests: 10 in `tests/partial_staging.rs`, 2 in `diff.rs`. On the old sources (with the new names stubbed) 6 of the 10 failed: tracked CRLF, line-ending-only change, untracked CRLF, non-UTF-8, binary filter, file mode. The other four (autocrlf, `text=auto`, clean git dir, 30,000-line file) passed there and guard existing behaviour. The 2 in `diff.rs` test new fields and were not run on the old code.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (355 passed), `cargo test -p app` (993 passed, 1 ignored), `cargo build -p app`, git 2.56.1.
 - Not verified: Windows and macOS; a real LFS or git-crypt filter; the app was not run, so the refusal message and the CRLF view were not checked on screen.
+
+### M1.S5 — Build correct partial patches
+- `status.rs`: `build_patch` knows the direction. When unstaging, unpicked additions stay as context and unpicked removals are dropped. The start on the index side is kept, the other one is that start plus or minus the net lines of the picked hunks above. `Added` patches keep the diff's own starts.
+- `FileDiff.zero_context` makes `git apply` run with `--unidiff-zero`. Line picks from a diff that ignores whitespace return the new `Error::WhitespaceIgnored`; whole hunks are still accepted.
+- Deviation from the plan: an empty result side is not shifted by one. Git searches for the hunk at that number, and one line too low it took an equal line above a last line without a newline (found by a random comparison, now a test).
+- Done beyond the plan: a line without a newline that is no longer last gets one; git joined it with the next line.
+- Tests: 8 in `tests/partial_staging.rs`. With the old `status.rs` 7 failed; the eighth (equal line above) passes there and fails with the plan's shift by one.
+- Also checked: a temporary test (not kept) compared up to 6,000 random selections, both directions, 0, 1 and 3 context lines, with a byte model: no difference.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (363 passed), `cargo test -p app` (993 passed, 1 ignored), `cargo build -p app`, git 2.56.1.
+- Not verified: Windows and macOS; the app was not run, so the new refusal message was not checked on screen.

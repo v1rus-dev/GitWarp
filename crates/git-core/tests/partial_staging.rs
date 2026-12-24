@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use git_core::{Error, FileDiff, Git, GitChoice, HunkPick, Repo, WorkingFile};
+use git_core::{
+    DiffOptions, DiffWhitespace, Error, FileDiff, Git, GitChoice, HunkPick, Repo, WorkingFile,
+};
 
 /// Runs git in `dir` and returns its raw stdout, failing on a non-zero exit.
 fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
@@ -284,4 +286,204 @@ fn a_partly_staged_new_file_gets_the_mode_git_add_gives_it() {
     let modes: Vec<&str> = staged.lines().map(|line| &line[..6]).collect();
     assert_eq!(modes, ["120000", "100755"]);
     assert_eq!(indexed(d, "link"), b"run.sh");
+}
+
+/// Eight equal blocks of seven lines; line `odd` reads `odd` instead.
+fn blocks(odd: Option<usize>) -> Vec<String> {
+    let mut lines: Vec<String> = (0..56).map(|n| format!("block line {}", n % 7)).collect();
+    if let Some(odd) = odd {
+        lines[odd] = "odd".to_owned();
+    }
+    lines
+}
+
+/// `lines` with seven more lines after the third one: as long as one block, so
+/// a hunk placed without regard to them fits one block away.
+fn with_insertion(mut lines: Vec<String>) -> Vec<String> {
+    lines.splice(3..3, (0..7).map(|n| format!("inserted {n}")));
+    lines
+}
+
+fn text(lines: &[String]) -> String {
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// `path` in the staged list, with its diff.
+fn staged(repo: &Repo, path: &str, options: DiffOptions) -> (WorkingFile, FileDiff) {
+    let status = repo.working_status().unwrap();
+    let file = status.staged.into_iter().find(|f| f.path == path);
+    let file = file.expect("the file has staged changes");
+    let diff = repo.staged_diff_with(path, None, options).unwrap();
+    (file, diff)
+}
+
+fn context(context: u8) -> DiffOptions {
+    DiffOptions {
+        context,
+        ..DiffOptions::default()
+    }
+}
+
+/// A repository with `base` committed as `a.txt` and `changed` in the work tree.
+fn changed_file(base: &str, changed: &str) -> (tempfile::TempDir, Repo) {
+    let (tmp, repo) = repo_with("false");
+    write(tmp.path(), "a.txt", base);
+    commit_all(tmp.path());
+    write(tmp.path(), "a.txt", changed);
+    (tmp, repo)
+}
+
+#[test]
+fn staging_a_hunk_of_repeated_blocks_ignores_a_skipped_insertion() {
+    let changed = text(&with_insertion(blocks(Some(31))));
+    let (tmp, repo) = changed_file(&text(&blocks(None)), &changed);
+
+    let (file, diff) = unstaged(&repo, "a.txt");
+    assert_eq!(diff.hunks.len(), 2);
+    repo.stage_selection(&file, &diff, &[HunkPick::whole(1)])
+        .unwrap();
+    let index = String::from_utf8(indexed(tmp.path(), "a.txt")).unwrap();
+    assert_eq!(index, text(&blocks(Some(31))));
+}
+
+#[test]
+fn staging_two_hunks_counts_the_first_one_in_any_order() {
+    let mut changed = with_insertion(blocks(Some(31)));
+    changed.push("last".to_owned());
+    let (tmp, repo) = changed_file(&text(&blocks(None)), &text(&changed));
+
+    let (file, diff) = unstaged(&repo, "a.txt");
+    assert_eq!(diff.hunks.len(), 3);
+    repo.stage_selection(&file, &diff, &[HunkPick::whole(1), HunkPick::whole(0)])
+        .unwrap();
+    let index = String::from_utf8(indexed(tmp.path(), "a.txt")).unwrap();
+    assert_eq!(index, text(&with_insertion(blocks(Some(31)))));
+}
+
+#[test]
+fn unstaging_a_hunk_of_repeated_blocks_counts_a_still_staged_insertion() {
+    let changed = text(&with_insertion(blocks(None)));
+    let (tmp, repo) = changed_file(&text(&blocks(Some(31))), &changed);
+    git(tmp.path(), &["add", "a.txt"]);
+
+    let (file, diff) = staged(&repo, "a.txt", DiffOptions::default());
+    assert_eq!(diff.hunks.len(), 2);
+    repo.unstage_selection(&file, &diff, &[HunkPick::whole(1)])
+        .unwrap();
+    let index = String::from_utf8(indexed(tmp.path(), "a.txt")).unwrap();
+    assert_eq!(index, text(&with_insertion(blocks(Some(31)))));
+}
+
+#[test]
+fn hunks_without_context_lines_are_staged_and_unstaged_in_place() {
+    let base = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+    let changed = "one\nnew\ntwo\nTHREE\nfour\nfive\nseven\n";
+    // An insertion, a modification and a removal: the content with only that
+    // change, and with all the others.
+    let cases = [
+        (
+            "one\nnew\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+            "one\ntwo\nTHREE\nfour\nfive\nseven\n",
+        ),
+        (
+            "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n",
+            "one\nnew\ntwo\nthree\nfour\nfive\nseven\n",
+        ),
+        (
+            "one\ntwo\nthree\nfour\nfive\nseven\n",
+            "one\nnew\ntwo\nTHREE\nfour\nfive\nsix\nseven\n",
+        ),
+    ];
+    for (hunk, (only, others)) in cases.into_iter().enumerate() {
+        let (tmp, repo) = changed_file(base, changed);
+        let d = tmp.path();
+        let (file, _) = unstaged(&repo, "a.txt");
+        let diff = repo.unstaged_diff_with("a.txt", None, context(0)).unwrap();
+        assert_eq!(diff.hunks.len(), 3);
+        repo.stage_selection(&file, &diff, &[HunkPick::whole(hunk)])
+            .unwrap();
+        assert_eq!(String::from_utf8(indexed(d, "a.txt")).unwrap(), only);
+
+        git(d, &["add", "a.txt"]);
+        let (file, diff) = staged(&repo, "a.txt", context(0));
+        repo.unstage_selection(&file, &diff, &[HunkPick::whole(hunk)])
+            .unwrap();
+        assert_eq!(String::from_utf8(indexed(d, "a.txt")).unwrap(), others);
+    }
+}
+
+#[test]
+fn removing_a_last_line_without_a_newline_keeps_the_equal_line_above() {
+    let (tmp, repo) = changed_file("one\ntwo\ntwo", "one\ntwo\n");
+    let (file, _) = unstaged(&repo, "a.txt");
+    let diff = repo.unstaged_diff_with("a.txt", None, context(0)).unwrap();
+    repo.stage_selection(&file, &diff, &[HunkPick::whole(0)])
+        .unwrap();
+    assert_eq!(indexed(tmp.path(), "a.txt"), b"one\ntwo\n");
+}
+
+#[test]
+fn unstaging_lines_keeps_the_other_changes_of_the_hunk() {
+    let (tmp, repo) = changed_file(
+        "one\ntwo\nthree\nfour\nfive\n",
+        "one\nTWO\nthree\nnew\nfive\n",
+    );
+    git(tmp.path(), &["add", "a.txt"]);
+
+    let (file, diff) = staged(&repo, "a.txt", DiffOptions::default());
+    assert_eq!(diff.hunks.len(), 1);
+    repo.unstage_selection(&file, &diff, &pick(&diff, &["two", "TWO"]))
+        .unwrap();
+    assert_eq!(
+        indexed(tmp.path(), "a.txt"),
+        b"one\ntwo\nthree\nnew\nfive\n"
+    );
+}
+
+#[test]
+fn a_line_without_a_newline_is_not_joined_with_the_next_one() {
+    // Staging the added line keeps the old last line, which then needs a newline.
+    let (tmp, repo) = changed_file("one\ntwo", "one\ntwo\nthree\n");
+    let (file, diff) = unstaged(&repo, "a.txt");
+    repo.stage_selection(&file, &diff, &pick(&diff, &["three"]))
+        .unwrap();
+    assert_eq!(indexed(tmp.path(), "a.txt"), b"one\ntwo\nthree\n");
+
+    // Bringing back the old last line in front of a line that stays staged.
+    let (tmp, repo) = changed_file("one\ntwo", "one\nTWO\n");
+    git(tmp.path(), &["add", "a.txt"]);
+    let (file, diff) = staged(&repo, "a.txt", DiffOptions::default());
+    repo.unstage_selection(&file, &diff, &pick(&diff, &["two"]))
+        .unwrap();
+    assert_eq!(indexed(tmp.path(), "a.txt"), b"one\ntwo\nTWO\n");
+}
+
+#[test]
+fn a_diff_that_ignores_whitespace_takes_hunks_but_not_lines() {
+    for whitespace in [DiffWhitespace::Eol, DiffWhitespace::All] {
+        let (tmp, repo) = changed_file("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+        let d = tmp.path();
+        let options = DiffOptions {
+            whitespace,
+            ..DiffOptions::default()
+        };
+        let is_refused =
+            |result| matches!(result, Err(Error::WhitespaceIgnored { path }) if path == "a.txt");
+
+        let (file, _) = unstaged(&repo, "a.txt");
+        let diff = repo.unstaged_diff_with("a.txt", None, options).unwrap();
+        let picks = pick(&diff, &["two", "TWO"]);
+        assert!(is_refused(repo.stage_selection(&file, &diff, &picks)));
+        assert_eq!(indexed(d, "a.txt"), b"one\ntwo\nthree\n");
+        repo.stage_selection(&file, &diff, &[HunkPick::whole(0)])
+            .unwrap();
+        assert_eq!(indexed(d, "a.txt"), b"one\nTWO\nthree\n");
+
+        let (file, diff) = staged(&repo, "a.txt", options);
+        assert!(is_refused(repo.unstage_selection(&file, &diff, &picks)));
+        assert_eq!(indexed(d, "a.txt"), b"one\nTWO\nthree\n");
+        repo.unstage_selection(&file, &diff, &[HunkPick::whole(0)])
+            .unwrap();
+        assert_eq!(indexed(d, "a.txt"), b"one\ntwo\nthree\n");
+    }
 }
