@@ -353,3 +353,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Replaced helpers now commit as "Test" without the machine's git configuration (before: some as "Test User" with it); no assertion changed. One `.trim()` added in a `palette` check because `run_git` does not trim.
 - Verified by the main session: full diff (test code only); fmt, clippy `-D warnings`, `cargo test -p app` (1131 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: Windows and macOS.
+
+### M5.S3 — Draw diff rows in one place
+- New `diff_rows.rs`, used by the details dock and Changes; two commits: the verbatim move out of `repo_view.rs`, then Changes switching to it. `SplitStyle` carries what differs per pane (row id, debug selector, fill of a missing half, syntax colours). `emphasized_text` is gone; `render_unified_rows` stays in `ChangesView`.
+- New test `emphasis_without_spans_gives_byte_exact_runs` (multi-byte text; ranges at start, middle, end). Adjacent emphasis ranges now give one run instead of two (same look).
+- Verified by the main session: full diff; fmt, clippy `-D warnings`, `cargo test -p app` on the move commit (1131 passed, 1 ignored) and on the result (1132 passed, 1 ignored), `m5-tests.sh`, `cargo build -p app`.
+- Not verified: the look of the two panes (step S18); Windows and macOS.

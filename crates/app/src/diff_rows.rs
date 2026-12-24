@@ -2,8 +2,8 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, AnyElement, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, Styled, StyledText, TextRun,
+    div, px, AnyElement, Background, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Pixels, SharedString, Styled, StyledText, TextRun,
 };
 use ui::metrics::{FONT_MONO, FS_SM};
 use ui::theme::ThemeColors;
@@ -12,7 +12,7 @@ use crate::diff_model::{DiffRow, RowKind, SplitCell, SplitCellKind, SplitRow};
 use crate::syntax::{self, HighlightSpan, Highlighted, Token};
 
 /// One diff row and its cells, in pixels.
-const DIFF_ROW: f32 = 22.;
+pub(crate) const DIFF_ROW: f32 = 22.;
 pub(crate) const DIFF_GUTTER: f32 = 44.;
 const DIFF_MARKER: f32 = 16.;
 
@@ -123,7 +123,7 @@ pub(crate) fn diff_row(
 
 /// One 44 px line-number gutter; an empty cell when the line is not on that
 /// side of the diff.
-fn diff_gutter(line: Option<u32>, background: Option<Hsla>, colors: ThemeColors) -> Div {
+pub(crate) fn diff_gutter(line: Option<u32>, background: Option<Hsla>, colors: ThemeColors) -> Div {
     div()
         .w(px(DIFF_GUTTER))
         .flex_none()
@@ -138,7 +138,7 @@ fn diff_gutter(line: Option<u32>, background: Option<Hsla>, colors: ThemeColors)
 }
 
 /// The 16 px `+` / `−` marker column.
-fn diff_marker(kind: RowKind, background: Option<Hsla>, colors: ThemeColors) -> Div {
+pub(crate) fn diff_marker(kind: RowKind, background: Option<Hsla>, colors: ThemeColors) -> Div {
     let (marker, color) = match kind {
         RowKind::Added => ('+', colors.success),
         RowKind::Removed => ('−', colors.error),
@@ -163,21 +163,37 @@ pub(crate) fn split_width(pane: f32) -> Pixels {
     px(pane)
 }
 
+/// How a pane draws its side-by-side rows.
+pub(crate) struct SplitStyle<'a> {
+    pub(crate) width: Pixels,
+    /// The width of each text half.
+    pub(crate) half: Pixels,
+    pub(crate) colors: ThemeColors,
+    pub(crate) show_numbers: bool,
+    /// The start of a row's element id, before its index.
+    pub(crate) id_prefix: &'static str,
+    /// Whether the id is also the row's debug selector.
+    pub(crate) debug_selector: bool,
+    /// The fill of a half that has no line.
+    pub(crate) missing: Background,
+    pub(crate) highlight: &'a Highlighted,
+}
+
 /// One side-by-side row: a hunk header, a note, or an old/new cell pair.
-pub(crate) fn split_row(
-    row: &SplitRow,
-    index: usize,
-    width: Pixels,
-    half: Pixels,
-    colors: ThemeColors,
-    highlight: &Highlighted,
-    show_numbers: bool,
-) -> AnyElement {
+pub(crate) fn split_row(row: &SplitRow, index: usize, style: &SplitStyle) -> AnyElement {
+    let SplitStyle {
+        colors,
+        highlight,
+        id_prefix,
+        ..
+    } = *style;
     let base = div()
-        .id(SharedString::from(format!("split-row-{index}")))
-        .debug_selector(move || format!("split-row-{index}"))
+        .id(SharedString::from(format!("{id_prefix}-{index}")))
+        .when(style.debug_selector, |this| {
+            this.debug_selector(move || format!("{id_prefix}-{index}"))
+        })
         .h(px(DIFF_ROW))
-        .w(width)
+        .w(style.width)
         .flex_none()
         .flex()
         .items_center()
@@ -198,16 +214,15 @@ pub(crate) fn split_row(
             .into_any_element(),
         SplitRow::Pair { old, new } => {
             let mut base = base;
-            if show_numbers {
+            if style.show_numbers {
                 base = base.child(split_gutter(old.as_ref(), colors));
             }
             base = base.child(split_content(
                 old.as_ref(),
-                half,
-                colors,
+                style,
                 highlight.spans(true, old.as_ref().map(|cell| cell.line)),
             ));
-            if show_numbers {
+            if style.show_numbers {
                 base = base.child(
                     split_gutter(new.as_ref(), colors)
                         .border_l_1()
@@ -216,8 +231,7 @@ pub(crate) fn split_row(
             }
             base.child(split_content(
                 new.as_ref(),
-                half,
-                colors,
+                style,
                 highlight.spans(false, new.as_ref().map(|cell| cell.line)),
             ))
             .into_any_element()
@@ -245,15 +259,11 @@ fn split_gutter(cell: Option<&SplitCell>, colors: ThemeColors) -> Div {
         .child(cell.map(|cell| cell.line.to_string()).unwrap_or_default())
 }
 
-/// One half of a split row. A missing side is a hatched filler.
-fn split_content(
-    cell: Option<&SplitCell>,
-    width: Pixels,
-    colors: ThemeColors,
-    spans: &[HighlightSpan],
-) -> Div {
+/// One half of a split row. A missing side is a filler without text.
+fn split_content(cell: Option<&SplitCell>, style: &SplitStyle, spans: &[HighlightSpan]) -> Div {
+    let colors = style.colors;
     let content = div()
-        .w(width)
+        .w(style.half)
         .flex_none()
         .h_full()
         .flex()
@@ -262,7 +272,7 @@ fn split_content(
         .pr(px(6.))
         .overflow_hidden();
     let Some(cell) = cell else {
-        return content.bg(gpui::pattern_slash(colors.active, 1., 5.));
+        return content.bg(style.missing);
     };
     let (background, strong) = match cell.kind {
         SplitCellKind::Added => (Some(colors.diff_add_bg), colors.diff_add_strong),
@@ -285,7 +295,7 @@ fn split_content(
 ///
 /// GPUI text runs carry the background but no corner radius, so the design's
 /// 2 px radius is dropped, like the history search's highlight.
-fn styled_diff_text(
+pub(crate) fn styled_diff_text(
     text: &str,
     emphasis: &[std::ops::Range<usize>],
     spans: &[HighlightSpan],
@@ -295,8 +305,23 @@ fn styled_diff_text(
     if emphasis.is_empty() && spans.is_empty() {
         return StyledText::new(SharedString::from(text.to_owned()));
     }
+    let runs = diff_text_runs(text, emphasis, spans, colors, background);
+    if runs.is_empty() {
+        return StyledText::new(SharedString::from(text.to_owned()));
+    }
+    StyledText::new(SharedString::from(text.to_owned())).with_runs(runs)
+}
+
+/// The runs of [`styled_diff_text`], one per stretch of the same style.
+fn diff_text_runs(
+    text: &str,
+    emphasis: &[std::ops::Range<usize>],
+    spans: &[HighlightSpan],
+    colors: ThemeColors,
+    background: Hsla,
+) -> Vec<TextRun> {
     let font = gpui::font(FONT_MONO);
-    let runs = syntax::line_segments(text, spans, emphasis)
+    syntax::line_segments(text, spans, emphasis)
         .into_iter()
         .map(|segment| {
             let color = segment
@@ -310,11 +335,7 @@ fn styled_diff_text(
                 segment.changed.then_some(background),
             )
         })
-        .collect::<Vec<_>>();
-    if runs.is_empty() {
-        return StyledText::new(SharedString::from(text.to_owned()));
-    }
-    StyledText::new(SharedString::from(text.to_owned())).with_runs(runs)
+        .collect()
 }
 
 /// The theme colour of a syntax token.
@@ -337,5 +358,48 @@ fn diff_text_run(len: usize, font: &gpui::Font, color: Hsla, background: Option<
         background_color: background,
         underline: None,
         strikethrough: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cyrillic and emoji: 4 + 6 + 6 + 11 + 4 bytes.
+    const TEXT: &str = "Ёж 🦀 шёл в лес 🌲";
+
+    /// Without syntax spans the runs are the changed words on the strong
+    /// background and plain text between them, all in the text colour.
+    #[test]
+    fn emphasis_without_spans_gives_byte_exact_runs() {
+        let colors = ui::Theme::dark().colors;
+        let strong = colors.diff_add_strong;
+        let (start, middle, end) = (0..4, 10..16, 27..31);
+        let cases = [
+            (vec![start.clone()], vec![(4, true), (27, false)]),
+            (
+                vec![middle.clone()],
+                vec![(10, false), (6, true), (15, false)],
+            ),
+            (vec![end.clone()], vec![(27, false), (4, true)]),
+            (
+                vec![start, middle, end],
+                vec![(4, true), (6, false), (6, true), (11, false), (4, true)],
+            ),
+        ];
+
+        for (emphasis, expected) in cases {
+            let runs = diff_text_runs(TEXT, &emphasis, &[], colors, strong);
+            let actual: Vec<_> = runs
+                .iter()
+                .map(|run| (run.len, run.background_color, run.color))
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(len, changed)| (len, changed.then_some(strong), colors.text))
+                .collect();
+            assert_eq!(actual, expected, "emphasis {emphasis:?}");
+            assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), TEXT.len());
+        }
     }
 }

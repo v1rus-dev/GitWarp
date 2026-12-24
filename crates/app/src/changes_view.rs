@@ -14,10 +14,10 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     actions, canvas, div, point, px, size, uniform_list, AnyElement, App, AppContext, Bounds,
-    Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledText,
-    Subscription, Task, TextRun, UniformListScrollHandle, Window,
+    Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window,
 };
 
 use git_core::{
@@ -35,16 +35,17 @@ use ui::{
 
 use crate::conflict_editor::{self, ConflictEditor, EditorEvent};
 use crate::diff_model::{
-    build_rows_with, build_split_rows, max_columns, DiffRow, RowKind, SplitCell, SplitCellKind,
-    SplitRow,
+    build_rows_with, build_split_rows, max_columns, DiffRow, RowKind, SplitRow,
+};
+use crate::diff_rows::{
+    diff_gutter, diff_marker, diff_note, diff_width, split_row, split_width, styled_diff_text,
+    SplitStyle, DIFF_GUTTER, DIFF_ROW,
 };
 use crate::settings::DiffLayout;
+use crate::syntax::Highlighted;
 
 /// The width of the two file lists.
 pub const FILES_WIDTH: f32 = 310.;
-const DIFF_ROW: f32 = 22.;
-const DIFF_GUTTER: f32 = 44.;
-const DIFF_MARKER: f32 = 16.;
 /// The subject line's soft limit, for the character guides and counter.
 pub const SUBJECT_LIMIT: usize = 50;
 /// The body's soft line-length limit.
@@ -2646,11 +2647,12 @@ impl ChangesView {
                                             this.bg(background)
                                         })
                                         .text_color(colors.text)
-                                        .child(emphasized_text(
+                                        .child(styled_diff_text(
                                             &row.text,
                                             &row.emphasis,
-                                            strong,
+                                            &[],
                                             colors,
+                                            strong,
                                         )),
                                 )
                                 .into_any_element(),
@@ -2733,10 +2735,21 @@ impl ChangesView {
             .unwrap_or(true);
         let gutters = if show_numbers { 2. * DIFF_GUTTER } else { 0. };
         let half = px(((f32::from(row_width) - gutters) / 2.).max(0.));
+        let highlight = Highlighted::default();
+        let style = SplitStyle {
+            width: row_width,
+            half,
+            colors,
+            show_numbers,
+            id_prefix: "changes-split-row",
+            debug_selector: false,
+            missing: colors.hover.into(),
+            highlight: &highlight,
+        };
         range
             .filter_map(|index| {
                 let row = data.split_rows.get(index)?;
-                Some(split_row(row, index, row_width, half, colors, show_numbers))
+                Some(split_row(row, index, &style))
             })
             .collect()
     }
@@ -3238,200 +3251,6 @@ fn message_counters(text: &str) -> (usize, usize) {
     let subject = lines.next().unwrap_or("").chars().count();
     let body = lines.map(|line| line.chars().count()).max().unwrap_or(0);
     (subject, body)
-}
-
-/// A muted, centred note for a pane with nothing to paint.
-fn diff_note(text: SharedString, colors: ThemeColors) -> Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(FS_SM)
-        .text_color(colors.muted)
-        .child(text)
-}
-
-fn diff_width(cell: Pixels, columns: usize, pane: f32) -> Pixels {
-    let text = columns as f32 * f32::from(cell) + 24.;
-    px((DIFF_GUTTER * 2. + DIFF_MARKER + text).max(pane))
-}
-
-fn split_width(pane: f32) -> Pixels {
-    // Two equal halves that fill the pane whatever the content width; each
-    // half clips its own lines (design: `.sbs { overflow: hidden }`).
-    px(pane)
-}
-
-/// One 44 px line-number gutter.
-fn diff_gutter(line: Option<u32>, background: Option<Hsla>, colors: ThemeColors) -> Div {
-    div()
-        .w(px(DIFF_GUTTER))
-        .flex_none()
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_end()
-        .pr(px(6.))
-        .when_some(background, |this, background| this.bg(background))
-        .text_color(colors.muted)
-        .child(line.map(|line| line.to_string()).unwrap_or_default())
-}
-
-/// The 16 px `+` / `−` marker column.
-fn diff_marker(kind: RowKind, background: Option<Hsla>, colors: ThemeColors) -> Div {
-    let (marker, color) = match kind {
-        RowKind::Added => ('+', colors.success),
-        RowKind::Removed => ('−', colors.error),
-        _ => (' ', colors.muted),
-    };
-    div()
-        .w(px(DIFF_MARKER))
-        .flex_none()
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when_some(background, |this, background| this.bg(background))
-        .text_color(color)
-        .child(marker.to_string())
-}
-
-/// Text with the changed words drawn on their stronger background.
-fn emphasized_text(
-    text: &str,
-    emphasis: &[std::ops::Range<usize>],
-    strong: Hsla,
-    colors: ThemeColors,
-) -> StyledText {
-    if emphasis.is_empty() {
-        return StyledText::new(SharedString::from(text.to_owned()));
-    }
-    let font = gpui::font(FONT_MONO);
-    let mut runs = Vec::new();
-    let mut position = 0;
-    let push = |runs: &mut Vec<TextRun>, len: usize, background: Option<Hsla>| {
-        if len == 0 {
-            return;
-        }
-        runs.push(TextRun {
-            len,
-            font: font.clone(),
-            color: colors.text,
-            background_color: background,
-            underline: None,
-            strikethrough: None,
-        });
-    };
-    for range in emphasis {
-        let start = range.start.min(text.len());
-        let end = range.end.min(text.len());
-        if start > position {
-            push(&mut runs, start - position, None);
-        }
-        push(&mut runs, end.saturating_sub(start), Some(strong));
-        position = end;
-    }
-    if position < text.len() {
-        push(&mut runs, text.len() - position, None);
-    }
-    if runs.is_empty() {
-        return StyledText::new(SharedString::from(text.to_owned()));
-    }
-    StyledText::new(SharedString::from(text.to_owned())).with_runs(runs)
-}
-
-/// One side-by-side row.
-fn split_row(
-    row: &SplitRow,
-    index: usize,
-    width: Pixels,
-    half: Pixels,
-    colors: ThemeColors,
-    show_numbers: bool,
-) -> AnyElement {
-    let base = div()
-        .id(SharedString::from(format!("changes-split-row-{index}")))
-        .h(px(DIFF_ROW))
-        .w(width)
-        .flex_none()
-        .flex()
-        .items_center()
-        .whitespace_nowrap();
-    match row {
-        SplitRow::Header(text) => base
-            .px(px(8.))
-            .bg(colors.diff_hunk_bg)
-            .text_size(FS_SM)
-            .text_color(colors.muted)
-            .child(text.clone())
-            .into_any_element(),
-        SplitRow::Note(text) => base
-            .px(px(8.))
-            .text_size(FS_SM)
-            .text_color(colors.muted)
-            .child(text.clone())
-            .into_any_element(),
-        SplitRow::Pair { old, new } => {
-            let mut base = base;
-            if show_numbers {
-                base = base.child(split_gutter(old.as_ref(), colors));
-            }
-            base = base.child(split_content(old.as_ref(), half, colors));
-            if show_numbers {
-                base = base.child(
-                    split_gutter(new.as_ref(), colors)
-                        .border_l_1()
-                        .border_color(colors.border),
-                );
-            }
-            base.child(split_content(new.as_ref(), half, colors))
-                .into_any_element()
-        }
-    }
-}
-
-fn split_gutter(cell: Option<&SplitCell>, colors: ThemeColors) -> Div {
-    let background = cell.and_then(|cell| match cell.kind {
-        SplitCellKind::Added => Some(colors.diff_add_bg),
-        SplitCellKind::Removed => Some(colors.diff_del_bg),
-        SplitCellKind::Context => None,
-    });
-    div()
-        .w(px(DIFF_GUTTER))
-        .flex_none()
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_end()
-        .pr(px(6.))
-        .when_some(background, |this, background| this.bg(background))
-        .text_color(colors.muted)
-        .child(cell.map(|cell| cell.line.to_string()).unwrap_or_default())
-}
-
-fn split_content(cell: Option<&SplitCell>, width: Pixels, colors: ThemeColors) -> Div {
-    let (background, strong) = match cell.map(|cell| cell.kind) {
-        Some(SplitCellKind::Added) => (Some(colors.diff_add_bg), colors.diff_add_strong),
-        Some(SplitCellKind::Removed) => (Some(colors.diff_del_bg), colors.diff_del_strong),
-        _ => (None, colors.diff_add_strong),
-    };
-    let content = div()
-        .w(width)
-        .flex_none()
-        .h_full()
-        .flex()
-        .items_center()
-        .pl(px(6.))
-        .pr(px(6.))
-        .overflow_hidden()
-        .when_some(background, |this, background| this.bg(background))
-        .text_color(colors.text);
-    match cell {
-        Some(cell) => content.child(emphasized_text(&cell.text, &cell.emphasis, strong, colors)),
-        None => content.bg(colors.hover),
-    }
 }
 
 #[cfg(test)]

@@ -886,7 +886,8 @@
       "acceptance": "diff_rows.rs holds the row renderer and neither repo_view.rs nor changes_view.rs has its own copy; row ids, debug selectors and the fill of a missing half are as before in each pane; a test shows that styled_diff_text without spans gives the runs of the old emphasized_text for multi-byte text, with ranges at the start, middle and end",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #2. First commit: move the copy of repo_view.rs. Second: let changes_view.rs use it. Keep render_unified_rows in ChangesView. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S4",

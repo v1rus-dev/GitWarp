@@ -39,7 +39,9 @@ use crate::changes_view::{ChangesEvent, ChangesView};
 use crate::create_pr_dialog::{self, CreatePrDialog, PrDialogContext, PushRun};
 use crate::details::{read_details, read_diff, DetailsState, DiffState};
 use crate::diff_model::{DiffRow, RowKind, SplitRow};
-use crate::diff_rows::{diff_note, diff_row, diff_width, split_row, split_width, DIFF_GUTTER};
+use crate::diff_rows::{
+    diff_note, diff_row, diff_width, split_row, split_width, SplitStyle, DIFF_GUTTER,
+};
 use crate::error_dialog::{self, ErrorAction, KnownError};
 use crate::format::{absolute_time, format_count, relative_time};
 use crate::history_state::LoadState;
@@ -7298,11 +7300,18 @@ impl RepositoryView {
             .unwrap_or(true);
         let gutters = if show_numbers { 2. * DIFF_GUTTER } else { 0. };
         let half = px(((f32::from(width) - gutters) / 2.).max(0.));
+        let style = SplitStyle {
+            width,
+            half,
+            colors,
+            show_numbers,
+            id_prefix: "split-row",
+            debug_selector: true,
+            missing: gpui::pattern_slash(colors.active, 1., 5.),
+            highlight,
+        };
         range
-            .filter_map(|index| {
-                rows.get(index)
-                    .map(|row| split_row(row, index, width, half, colors, highlight, show_numbers))
-            })
+            .filter_map(|index| rows.get(index).map(|row| split_row(row, index, &style)))
             .collect()
     }
 
