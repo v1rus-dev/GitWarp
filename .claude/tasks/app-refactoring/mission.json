@@ -852,7 +852,8 @@
       "acceptance": "repo_view, history_view, changes_view, project_session, sidebar, conflict_editor and welcome have '#[cfg(test)] mod tests;' and a <module>/tests.rs; full test paths are identical to before; no string literal and no assertion differs; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #1. One commit per file. Cut by script, indent with rustfmt only. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S2",

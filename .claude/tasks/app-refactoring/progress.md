@@ -338,3 +338,11 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 ### M4 close review
 - Fixed in `changes_view.rs`: a list no longer takes or keeps the row keys once it is emptied or a status read moved the selection to another group. In `repo_view.rs`: a late Create tag dialog is dropped when another layer is open. Three tests, each seen failing first. Part of the edit in `changes_view.rs` was made through the shell.
 - Verified: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (1964 passed). Receipt: `finalize-M4.md`.
+
+## M5 — Structure
+
+### M5.S1 — Move the tests of the seven largest files out
+- `repo_view`, `history_view`, `changes_view`, `project_session`, `sidebar`, `conflict_editor`, `welcome`: `mod tests;` with `<module>/tests.rs`, one commit each. Cut by script, indented by rustfmt; in `repo_view/tests.rs` seven continuation lines of one sum, which rustfmt leaves alone, were dedented (whitespace only).
+- `m5-moved.py ab63bd5`: `+7 ;` (the seven `mod tests;`), `-14 {` `-14 }` (seven `mod tests` bodies, and seven closure bodies rustfmt unbraced after the dedent).
+- Verified by the main session: product part of each file identical to before; each test body equal to the old one ignoring whitespace, commas and braces; string literals identical (the one mismatch my regex printed for `welcome` is a doc comment); fmt, clippy `-D warnings`, `cargo test -p app` (1131 passed, 1 ignored), `m5-tests.sh`. The implementer compared the full test names before and after: identical.
+- Not verified: Windows and macOS; the intermediate commits were not built one by one after the implementer's rebase of its own unpushed commits.
