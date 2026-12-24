@@ -4,6 +4,8 @@
 //! window. The tree has hundreds of rows, so it lives in an entity GPUI can
 //! embed cached: its rows are built again only when they changed or when the
 //! tree itself was touched.
+//!
+//! The rows themselves are built in `sidebar/tree.rs`.
 
 use std::rc::Rc;
 
