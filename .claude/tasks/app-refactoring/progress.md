@@ -371,3 +371,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py 2cccac3 e4d7efb`: gains are 25 `pub(super)`, `mod`/`use` lines with their names, `super::ROW`, the new module comment of `model.rs` and the reworded one of the parent; the only loss besides that wording is the `pure model` section heading.
 - Verified by the main session: diff of the `box_style` commit; line comparison of the old file with the two new ones ignoring visibility (only imports, `mod model` and module comments differ); fmt, clippy `-D warnings`, `cargo test -p app` (1132 passed, 1 ignored), `m5-tests.sh`; no `gpui`/`ui` import in `model.rs` (`ui::TextArea` only in a doc comment).
 - Not verified: Windows and macOS.
+
+### M5.S6 — Merge the small duplicates
+- One commit each: `4d52e1c` `unix_now` in `format.rs` (both copies gone); `82b42e2` `pr_logic` uses `error_dialog::raw_output`; `ac878cc` `updater::verify` and `worktrees_model` are `#[cfg(test)]`; `7c3d431` the two doc comments moved; `d31939f` `form_field.rs` `field_shell` (control now optional), with thin wrappers `field` (create PR, drops an empty help) and `required_field` (ref dialog, always the star).
+- New tests `an_empty_help_text_lays_out_like_no_help` (fails without the filter: 67px against 43.5px) and `a_field_without_a_control_is_its_label_and_error`; new test helper `test_support::measured_heights`.
+- Verified by the main session: full diff; fmt, `cargo build -p app`, `cargo build -p ui --examples`, clippy `-D warnings`, `cargo test --workspace` (app: 1134 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the look of the three dialogs (step S18); Windows and macOS.

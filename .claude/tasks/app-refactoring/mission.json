@@ -937,7 +937,8 @@
       "acceptance": "unix_now, the raw git text and the labelled field each exist once (the field of worktree_dialog.rs excepted); a pull request field still drops an empty help text and a ref dialog field still works without a control, each with a test; no allow(dead_code) is left on updater::verify and worktrees_model; the two doc comments are on the right items",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #14 without its optional part, and #12. One commit per item. Submenu in app_menu.rs keeps its allow. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S7",
