@@ -19,3 +19,9 @@
 
 ## From M2.S11
 - Windows: a cancelled pull stops only git itself, because it is not known there whether the pull is still fetching. Its `git fetch` can run on and move remote refs (`process_tree.rs`, `end_processes`).
+
+## From the M2 review
+- A pull into an unborn branch checks out inside `git pull` itself, so a cancel during the checkout kills it: partial work tree, possible stale `index.lock` (`process_tree.rs`, `stop`). Behaved the same before M2. Read in code, not reproduced. Fix: leave git running when the branch is unborn and no fetch child is found.
+- When `ps` fails on Unix, a cancelled pull leaves its `git fetch` running, as on Windows (`process_tree.rs`).
+- Windows: `taskkill /F` on a cancelled fetch or push may leave ref `.lock` files (`process_tree.rs`). Not verified.
+- With `.gitmodules` deleted but not staged and an unmapped gitlink present, the submodule list is empty instead of an error (`submodule.rs`, `mapped_gitlinks`).

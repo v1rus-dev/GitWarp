@@ -167,3 +167,7 @@
 - Tests: `tests/network_cancel.rs` (7), 5 unit tests in `process_tree.rs`. On the old code the cancelled `fetch --all`, the cancelled pull and the pull cancelled in its fast-forward failed; so did the two fake-`ps` tests, because no `ps` was asked. `tests/network_prompt_return.rs` passes unchanged.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test` for git-core, git-graph, forge, ui and app (1001 passed, 1 ignored), git 2.56.1; `cargo check -p git-core` for x86_64-pc-windows-gnu and aarch64-apple-darwin.
 - Not verified: running on Windows (`taskkill`) and macOS (`ps`, `kill`), git 2.31; the app was not run (no visible change).
+
+## 2026-12-24 — close:M2, session 29
+Milestone review: PASS (`finalize-M2.md`). Fixed: pipe of a cancelled submodule update stays open; `NotRemoved` only for nested repositories; test for the `read_blobs` stderr drain. Full M2 check green (1824 tests).
+Not verified: Windows and macOS; a real git 2.31.
