@@ -27,12 +27,12 @@ use ui::{
 };
 
 use crate::accounts::{self, CloneTab, RepoListError};
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::format::{display_path, expand_home, home_dir, relative_time};
 use crate::network_ops::{self, friendly_error};
 use crate::network_service::{
     AccountCredential, HostKey, HostKeyAsker, JobAuth, JobGuard, JobOrigin, NetworkService,
 };
-use crate::open_dialog::{pick_folder, Browse};
 use crate::settings::AccountRecord;
 use crate::settings_ui::account_dialog::{self, AccountDialog, Open as AccountOpen};
 use crate::workspace::{repo_name, Workspace};
@@ -543,7 +543,7 @@ impl CloneDialog {
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| {
@@ -576,12 +576,7 @@ impl CloneDialog {
             Browse::Picked(None) | Browse::Cancelled => {}
             Browse::Failed(message) => {
                 // No xdg portal, no picker: the field stays the way in.
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.open.picker_failed", message = message),
-                    window,
-                    cx,
-                );
+                picker_failed(message, window, cx);
             }
         }
     }

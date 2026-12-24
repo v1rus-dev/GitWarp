@@ -30,6 +30,7 @@ use ui::{overlay, WindowControls};
 
 use crate::clone_dialog::CloneDialog;
 use crate::credential_dialog::CredentialDialog;
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::host_key_dialog::HostKeyDialog;
 use crate::network_service::{CredentialPrompt, HostKeyRequest, NetworkService, Prompt};
 use crate::open_dialog::OpenRepoDialog;
@@ -382,18 +383,13 @@ impl Workspace {
     /// [`crate::open_folder_project_dialog::route_folder`]). An explicit way
     /// out of a project: a repository replaces it.
     pub fn open_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = crate::open_dialog::pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |workspace, window, cx| match outcome {
-                crate::open_dialog::Browse::Picked(Some(path)) => {
-                    workspace.route_project_folder(path, window, cx)
-                }
-                crate::open_dialog::Browse::Picked(None)
-                | crate::open_dialog::Browse::Cancelled => {}
-                crate::open_dialog::Browse::Failed(message) => {
-                    crate::new_project_dialog::picker_failed(message, window, cx)
-                }
+                Browse::Picked(Some(path)) => workspace.route_project_folder(path, window, cx),
+                Browse::Picked(None) | Browse::Cancelled => {}
+                Browse::Failed(message) => picker_failed(message, window, cx),
             })
             .ok();
         })

@@ -954,7 +954,8 @@
       "acceptance": "folder_picker.rs is the only place in app that calls prompt_for_paths, shows the picker-failed toast and shows the Locate error toasts; prompt and error text keys of each caller are unchanged, with the worktree dialog's own error key; existing Locate and picker tests pass, with a test for each failed LocateOutcome if there is none",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #8. open_dialog.rs, new_project_dialog.rs, clone_dialog.rs, add_repo_dialog.rs, workspace.rs, worktree_dialog.rs, welcome.rs, project_session.rs. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S8",

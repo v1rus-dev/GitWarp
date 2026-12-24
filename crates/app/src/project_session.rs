@@ -33,11 +33,12 @@ use ui::theme::ActiveTheme;
 use ui::{menu, toast, Button, IconName, ToastKind};
 
 use crate::add_repo_dialog::{self, AddFn, AddRepoDialog};
+use crate::folder_picker::{
+    locate_outcome, locate_root, pick_folder, picker_failed, Browse, LocateOutcome,
+};
 use crate::format::{display_path, home_dir};
 use crate::network_service::JobOrigin;
-use crate::open_dialog::{pick_folder, Browse};
 use crate::rescan::{self, AddManyFn, NewFoundDialog, Scanned};
-use crate::welcome::{locate_outcome, LocateOutcome};
 use crate::welcome_projects::{self, RenameDialog};
 
 use crate::project_bulk::{self, BulkKind, Finish, Prepared, ProjectBulk, RepoOutcome};
@@ -1834,17 +1835,15 @@ impl ProjectSession {
     /// Locate… on a missing repository: pick its new folder, which must be a
     /// repository root and not a linked worktree.
     fn locate(&mut self, old: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         let git = self.git.clone();
         cx.spawn_in(window, async move |this, cx| {
             let picked = match picked.await {
                 Browse::Picked(Some(path)) => path,
                 Browse::Picked(None) | Browse::Cancelled => return,
                 Browse::Failed(message) => {
-                    this.update_in(cx, |_, window, cx| {
-                        crate::new_project_dialog::picker_failed(message, window, cx)
-                    })
-                    .ok();
+                    this.update_in(cx, |_, window, cx| picker_failed(message, window, cx))
+                        .ok();
                     return;
                 }
             };
@@ -1884,41 +1883,8 @@ impl ProjectSession {
         cx: &mut Context<Self>,
     ) {
         let home = home_dir();
-        let root = match outcome {
-            LocateOutcome::Repository(root) => root,
-            LocateOutcome::NotRepository => {
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!(
-                        "welcome.recent.toast.locate_not_repo",
-                        path = display_path(&picked, home.as_deref())
-                    ),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            LocateOutcome::LinkedWorktree => {
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!(
-                        "welcome.recent.toast.locate_worktree",
-                        path = display_path(&picked, home.as_deref())
-                    ),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            LocateOutcome::Failed(error) => {
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.recent.toast.locate_failed", error = error),
-                    window,
-                    cx,
-                );
-                return;
-            }
+        let Some(root) = locate_root(outcome, &picked, home.as_deref(), window, cx) else {
+            return;
         };
         let id = self.record.id.clone();
         let mut relocated = None;

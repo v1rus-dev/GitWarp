@@ -15,9 +15,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     actions, div, px, transparent_black, uniform_list, App, AppContext, ClickEvent, Context,
     ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    WeakEntity, Window,
+    MouseDownEvent, ParentElement, Render, ScrollHandle, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, WeakEntity, Window,
 };
 
 use git_core::{Error, Git, Repo};
@@ -31,7 +30,10 @@ use ui::{
 };
 
 use crate::clone_dialog::CloneDialog;
-use crate::format::{display_path, expand_home, home_dir, relative_time, same_path, unix_now};
+use crate::folder_picker::{
+    locate_outcome, locate_root, pick_folder, picker_failed, Browse, LocateOutcome,
+};
+use crate::format::{display_path, expand_home, home_dir, relative_time, unix_now};
 use crate::init_flow::{banner_body, details, DialogKind, InitFlow, StatusKind};
 use crate::recent_state::{classify, OpenResult, RecentSelection, RowState};
 use crate::settings::RecentRepo;
@@ -786,32 +788,19 @@ impl WelcomeView {
     /// Locate…: a folder picker, then a background `Repo::open` on the pick;
     /// a repository replaces the entry, anything else is an error toast.
     fn locate(&mut self, old: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(ui::t!(
-                "welcome.recent.picker_prompt",
-                name = recent_name(&old)
-            )),
-        });
+        let picked = pick_folder(
+            ui::t!("welcome.recent.picker_prompt", name = recent_name(&old)),
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
-            let picked = match receiver.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                Ok(Ok(None)) => None,
-                Ok(Err(error)) => {
-                    this.update_in(cx, |_, window, cx| locate_picker_failed(&error, window, cx))
+            let picked = match picked.await {
+                Browse::Picked(Some(path)) => path,
+                Browse::Picked(None) | Browse::Cancelled => return,
+                Browse::Failed(message) => {
+                    this.update_in(cx, |_, window, cx| picker_failed(message, window, cx))
                         .ok();
                     return;
                 }
-                Err(error) => {
-                    this.update_in(cx, |_, window, cx| locate_picker_failed(&error, window, cx))
-                        .ok();
-                    return;
-                }
-            };
-            let Some(picked) = picked else {
-                return;
             };
             let git = this.read_with(cx, |view, _| view.git.clone()).ok();
             let Some(git) = git else {
@@ -848,41 +837,9 @@ impl WelcomeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let root = match outcome {
-            LocateOutcome::Repository(root) => root,
-            LocateOutcome::NotRepository => {
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!(
-                        "welcome.recent.toast.locate_not_repo",
-                        path = display_path(&picked, self.home.as_deref())
-                    ),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            LocateOutcome::LinkedWorktree => {
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!(
-                        "welcome.recent.toast.locate_worktree",
-                        path = display_path(&picked, self.home.as_deref())
-                    ),
-                    window,
-                    cx,
-                );
-                return;
-            }
-            LocateOutcome::Failed(error) => {
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.recent.toast.locate_failed", error = error),
-                    window,
-                    cx,
-                );
-                return;
-            }
+        let home = self.home.as_deref();
+        let Some(root) = locate_root(outcome, &picked, home, window, cx) else {
+            return;
         };
         let relocation = relocate_target(&old, &root, &self.recent);
         if let Relocation::Moved(new) | Relocation::Merged(new) = relocation {
@@ -1525,13 +1482,6 @@ struct InitDialog {
     _flow_observer: Subscription,
 }
 
-/// What the folder picker answered; the portal may be missing entirely.
-enum PickerOutcome {
-    Picked(Option<PathBuf>),
-    Cancelled,
-    Failed(String),
-}
-
 impl InitDialog {
     fn new(
         flow: Entity<InitFlow>,
@@ -1698,19 +1648,9 @@ impl InitDialog {
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(ui::t!("welcome.init.picker_prompt")),
-        });
+        let picked = pick_folder(ui::t!("welcome.init.picker_prompt"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let outcome = match receiver.await {
-                Ok(Ok(Some(paths))) => PickerOutcome::Picked(paths.into_iter().next()),
-                Ok(Ok(None)) => PickerOutcome::Cancelled,
-                Ok(Err(error)) => PickerOutcome::Failed(error.to_string()),
-                Err(error) => PickerOutcome::Failed(error.to_string()),
-            };
+            let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| {
                 dialog.finish_browse(outcome, home, window, cx)
             })
@@ -1721,7 +1661,7 @@ impl InitDialog {
 
     fn finish_browse(
         &mut self,
-        outcome: PickerOutcome,
+        outcome: Browse,
         home: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1732,7 +1672,7 @@ impl InitDialog {
             return;
         }
         match outcome {
-            PickerOutcome::Picked(Some(path)) => {
+            Browse::Picked(Some(path)) => {
                 let label = display_path(&path, home.as_deref());
                 self.set_folder_text(label, cx);
                 // The picker is an explicit choice: probe at once.
@@ -1740,15 +1680,9 @@ impl InitDialog {
                 self.notify_host(cx);
                 cx.notify();
             }
-            PickerOutcome::Picked(None) | PickerOutcome::Cancelled => {}
-            PickerOutcome::Failed(message) => {
-                // No xdg portal, no picker: the same toast as the Open dialog.
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.open.picker_failed", message = message),
-                    window,
-                    cx,
-                );
+            Browse::Picked(None) | Browse::Cancelled => {}
+            Browse::Failed(message) => {
+                picker_failed(message, window, cx);
             }
         }
     }
@@ -2460,36 +2394,6 @@ fn restore_recent(cx: &mut App, removed: Vec<(usize, RecentRepo)>) {
     crate::update_settings(cx, |settings| settings.restore_recent(removed));
 }
 
-/// What the background check of a Locate… pick found.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LocateOutcome {
-    /// The picked folder is itself a repository root.
-    Repository(PathBuf),
-    /// Not a repository, or only inside one (a parent dotfiles repository).
-    NotRepository,
-    /// The pick is a linked worktree; Recent lists main repositories only.
-    LinkedWorktree,
-    /// Git could not be started or failed; carries the error text.
-    Failed(String),
-}
-
-/// Classifies the result of `Repo::open(picked)`: the picked folder itself must be
-/// the repository root (the same rule as [`classify`]), because `Repo::open` searches
-/// upward and would accept an enclosing repository.
-pub(crate) fn locate_outcome(
-    picked: &Path,
-    opened: Result<PathBuf, Error>,
-    is_worktree: impl Fn(&Path) -> bool,
-) -> LocateOutcome {
-    match opened {
-        Ok(root) if !same_path(&root, picked) => LocateOutcome::NotRepository,
-        Ok(root) if is_worktree(&root) => LocateOutcome::LinkedWorktree,
-        Ok(root) => LocateOutcome::Repository(root),
-        Err(Error::NotARepository { .. }) => LocateOutcome::NotRepository,
-        Err(other) => LocateOutcome::Failed(other.to_string()),
-    }
-}
-
 /// What Locate… does with the repository the user picked.
 #[derive(Debug, PartialEq, Eq)]
 enum Relocation {
@@ -2512,16 +2416,6 @@ fn relocate_target(old: &Path, picked_root: &Path, recent: &[RecentRepo]) -> Rel
     } else {
         Relocation::Moved(picked_root.to_path_buf())
     }
-}
-
-/// No xdg portal, no picker: the same toast as the Open dialog.
-fn locate_picker_failed(error: &dyn std::fmt::Display, window: &mut Window, cx: &mut App) {
-    toast::show(
-        ToastKind::Error,
-        ui::t!("welcome.open.picker_failed", message = error.to_string()),
-        window,
-        cx,
-    );
 }
 
 /// The strip above the list while some recent entry is unavailable: how many,

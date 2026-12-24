@@ -23,10 +23,10 @@ use ui::{
     Icon, IconName, Progress, TextInput, TextInputEvent, ToastKind,
 };
 
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::form_field::field_shell;
 use crate::format::{display_path, expand_home, home_dir, unix_now};
 use crate::init_flow::PROBE_DEBOUNCE;
-use crate::open_dialog::{pick_folder, Browse};
 use crate::projects::{
     canonical_root, check_add_repo, create_project, default_project_name, project_for_folder,
     repo_branch, validate_project_name, AddRepoCheck, NameError,
@@ -423,7 +423,7 @@ impl NewProjectDialog {
     }
 
     fn browse_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| match outcome {
@@ -437,7 +437,7 @@ impl NewProjectDialog {
     }
 
     fn browse_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| match outcome {
@@ -585,16 +585,6 @@ impl NewProjectDialog {
             dialog::close(layer, window, cx);
         }
     }
-}
-
-/// No xdg portal, no picker: the same toast as the Open dialog.
-pub(crate) fn picker_failed(message: String, window: &mut Window, cx: &mut App) {
-    toast::show(
-        ToastKind::Error,
-        ui::t!("welcome.open.picker_failed", message = message),
-        window,
-        cx,
-    );
 }
 
 /// The inline error of a refused "add from another location".

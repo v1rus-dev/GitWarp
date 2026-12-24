@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, IntoElement,
-    ParentElement, PathPromptOptions, SharedString, Styled, Subscription, WeakEntity, Window,
+    ParentElement, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 
 use git_core::{Error, Git, Oid, Repo, Worktree};
@@ -23,6 +23,7 @@ use ui::{
     Icon, IconName, SegmentItem, Segmented, Select, TextInput, TextInputEvent, ToastKind,
 };
 
+use crate::folder_picker::{pick_folder, Browse};
 use crate::format::{display_path, expand_home, same_path};
 use crate::ref_ops::ref_name_error;
 use crate::workspace::Workspace;
@@ -1523,21 +1524,11 @@ fn field(
 impl WorktreeDialog {
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(ui::i18n::t("worktrees.dialog.picker_prompt")),
-        });
+        let picked = pick_folder(ui::i18n::t("worktrees.dialog.picker_prompt"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let picked = match receiver.await {
-                Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            this.update_in(cx, |dialog, window, cx| match picked {
-                Ok(Some(path)) => {
+            let outcome = picked.await;
+            this.update_in(cx, |dialog, window, cx| match outcome {
+                Browse::Picked(Some(path)) => {
                     let label = display_path(&path, home.as_deref());
                     if let Some(input) = &dialog.path {
                         input.update(cx, |input, cx| input.set_text(label, cx));
@@ -1546,8 +1537,8 @@ impl WorktreeDialog {
                     dialog.notify_host(cx);
                     cx.notify();
                 }
-                Ok(None) => {}
-                Err(message) => {
+                Browse::Picked(None) | Browse::Cancelled => {}
+                Browse::Failed(message) => {
                     toast::show(
                         ToastKind::Error,
                         ui::t!("worktrees.dialog.picker_error", message = message),

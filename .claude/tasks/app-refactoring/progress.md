@@ -377,3 +377,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - New tests `an_empty_help_text_lays_out_like_no_help` (fails without the filter: 67px against 43.5px) and `a_field_without_a_control_is_its_label_and_error`; new test helper `test_support::measured_heights`.
 - Verified by the main session: full diff; fmt, `cargo build -p app`, `cargo build -p ui --examples`, clippy `-D warnings`, `cargo test --workspace` (app: 1134 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the look of the three dialogs (step S18); Windows and macOS.
+
+### M5.S7 — One folder picker and Locate check
+- New `folder_picker.rs`: `Browse`, `pick_folder(prompt, cx)`, `picker_failed`, `LocateOutcome`, `locate_outcome`, and `locate_root`, which returns the root or shows the error toast for both Locate callers. `PickerOutcome` and `locate_picker_failed` are gone. Prompts are unchanged per caller; the worktree dialog keeps its own error toast.
+- The `locate_outcome` test moved to `folder_picker/tests.rs`; new tests for `Repository`, the three failed outcomes and the `picker_failed` text.
+- Verified by the main session: full diff; `prompt_for_paths`, the picker-failed and the Locate error texts occur only in `folder_picker.rs`; fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.

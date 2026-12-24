@@ -488,45 +488,6 @@ fn the_row_menu_matches_the_row(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
-fn locate_requires_the_picked_folder_to_be_the_root_and_not_a_worktree() {
-    let picked = Path::new("/work/proj/sub");
-    let never = |_: &Path| false;
-    assert_eq!(
-        locate_outcome(picked, Ok(picked.to_path_buf()), never),
-        LocateOutcome::Repository(picked.to_path_buf())
-    );
-    // `Repo::open` found an enclosing repository (a parent dotfiles repo).
-    assert_eq!(
-        locate_outcome(picked, Ok(PathBuf::from("/work")), never),
-        LocateOutcome::NotRepository
-    );
-    assert_eq!(
-        locate_outcome(
-            picked,
-            Err(Error::NotARepository {
-                path: picked.to_path_buf()
-            }),
-            never
-        ),
-        LocateOutcome::NotRepository
-    );
-    assert_eq!(
-        locate_outcome(picked, Ok(picked.to_path_buf()), |_| true),
-        LocateOutcome::LinkedWorktree
-    );
-    assert!(matches!(
-        locate_outcome(
-            picked,
-            Err(Error::PathNotFound {
-                path: picked.to_path_buf()
-            }),
-            never
-        ),
-        LocateOutcome::Failed(_)
-    ));
-}
-
-#[test]
 fn relocate_target_follows_the_picked_repository_root() {
     let recent = |paths: &[&str]| -> Vec<RecentRepo> {
         paths

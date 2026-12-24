@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use gpui::{
     div, px, App, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, WeakEntity, Window,
 };
 
 use git_core::{Error, FolderProbe, Git};
@@ -23,6 +23,7 @@ use ui::{
     Icon, IconName, TextInput, TextInputEvent, ToastKind,
 };
 
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::format::{display_path, expand_home, home_dir};
 use crate::init_flow::{banner_body, details, DialogKind, InitFlow, StatusKind};
 use crate::settings::RecentRepo;
@@ -54,31 +55,6 @@ pub(crate) struct OpenRepoDialog {
     primary_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _flow_observer: Subscription,
-}
-
-/// What a folder picker answer means for the dialog.
-pub(crate) enum Browse {
-    Picked(Option<PathBuf>),
-    Cancelled,
-    Failed(String),
-}
-
-/// Opens the native folder picker; shared with the Clone dialog's Browse button.
-pub(crate) fn pick_folder(cx: &mut App) -> impl std::future::Future<Output = Browse> {
-    let receiver = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(ui::t!("welcome.init.open")),
-    });
-    async move {
-        match receiver.await {
-            Ok(Ok(Some(paths))) => Browse::Picked(paths.into_iter().next()),
-            Ok(Ok(None)) => Browse::Cancelled,
-            Ok(Err(error)) => Browse::Failed(error.to_string()),
-            Err(error) => Browse::Failed(error.to_string()),
-        }
-    }
 }
 
 impl OpenRepoDialog {
@@ -270,7 +246,7 @@ impl OpenRepoDialog {
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| {
@@ -307,12 +283,7 @@ impl OpenRepoDialog {
             Browse::Picked(None) | Browse::Cancelled => {}
             Browse::Failed(message) => {
                 // No xdg portal, no picker: the field stays the way in.
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.open.picker_failed", message = message),
-                    window,
-                    cx,
-                );
+                picker_failed(message, window, cx);
             }
         }
     }
