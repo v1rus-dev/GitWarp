@@ -897,6 +897,9 @@ pub struct HistoryView {
     /// A reload is in flight and the rows still belong to the previous walk.
     /// The first page of the new walk replaces them.
     pending_rows: bool,
+    /// Grows each time `items` are replaced: while it stays the same, rows
+    /// are only appended.
+    row_generation: u64,
     /// The commit the reload should select again, once its new row arrives.
     /// Only set when the rows were already shown and the user had a selection.
     pending_selection: Option<Oid>,
@@ -1390,6 +1393,7 @@ impl HistoryView {
             root: None,
             items: Vec::new(),
             pending_rows: false,
+            row_generation: 0,
             pending_selection: None,
             max_lanes: 1,
             selected: None,
@@ -1664,6 +1668,7 @@ impl HistoryView {
         // walk arrives, so the list does not flash empty.
         if self.pending_rows {
             self.items.clear();
+            self.row_generation += 1;
             self.max_lanes = 1;
             self.idle_lanes = IdleLanes::new();
             self.pending_rows = false;
@@ -2286,17 +2291,19 @@ impl HistoryView {
         self.items.len()
     }
 
-    /// Every loaded commit reachable from `tips` (the tips themselves
-    /// included), following parents through the loaded commits only.
-    pub(crate) fn reachable_from(&self, tips: &[Oid]) -> HashSet<Oid> {
-        let index: HashMap<Oid, &CommitInfo> = self
-            .items
+    /// Which set of rows is loaded; see `row_generation`.
+    pub(crate) fn row_generation(&self) -> u64 {
+        self.row_generation
+    }
+
+    /// The loaded commits from row `start` on, in walk order, each as its id
+    /// and parents. The day and branch filter rows are not part of them.
+    pub(crate) fn commits_from(&self, start: usize) -> impl Iterator<Item = (Oid, &[Oid])> {
+        self.items
+            .get(start..)
+            .unwrap_or_default()
             .iter()
-            .map(|item| (item.commit.id, item.commit.as_ref()))
-            .collect();
-        crate::hosting_status::reachable(tips, |oid| {
-            index.get(&oid).map(|commit| commit.parents.clone())
-        })
+            .map(|item| (item.commit.id, item.commit.parents.as_slice()))
     }
 
     /// How many times HEAD and the refs have been (re)read.

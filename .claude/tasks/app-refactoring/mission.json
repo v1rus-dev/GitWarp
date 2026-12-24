@@ -794,7 +794,8 @@
       "acceptance": "For generated graphs with merges, several tips and unloaded parents the set equals that of hosting_status::reachable after every page; a new page visits only its own rows (cfg(test) counter); changed tips and replaced rows, also with an equal row count, start over; the existing hosting_status tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/ui-performance.md #9; repo_view.rs refresh_reach; history_view.rs reachable_from, append; hosting_status.rs reachable, HostingState::set_reach, reach_outdated, retarget. Only the main rows count, not the day or branch filter rows. State in a comment that --date-order (git-core/src/log.rs) makes one pass enough. See 'M4 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M4.S11",
@@ -878,6 +879,14 @@
       "now": false,
       "text": "Dialogs leak after they are closed: ui::dialog::open_with_view (crates/ui/src/components/dialog.rs) builds the dialog once outside a draw, and GPUI keeps those elements in a thread-local arena that is not cleared, so click handlers with a strong entity keep the dialog state alive (seen in M3.S10 with the git prompt dialogs, worked around there; other dialogs likely, not checked). Memory only, no AC names it. Fix: do not build elements outside a draw, or hold weak entities in the handlers.",
       "status": "followup"
+    },
+    {
+      "id": "F8",
+      "step": "M4.S10",
+      "milestone": "M4",
+      "now": false,
+      "text": "Flaky test git-core git::tests::hung_executable_times_out: failed once in a full cargo test --workspace run (assert at git.rs:554, message not captured), passed on rerun; predates the mission. It can turn the milestone and final gate red (AC-7). Unverified guess: spawning a freshly written script races with another test's fork (ETXTBSY).",
+      "status": "open"
     }
   ]
 }

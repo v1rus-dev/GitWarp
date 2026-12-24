@@ -316,3 +316,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (all passed; app 1123, 1 ignored).
 - The implementer ran `cargo fmt --all`, which rewrote `repo_view.rs` from the shell; the diff was read in full.
 - Not verified: Windows and macOS; the app was not run (the on-screen comparison is M4.S11).
+
+### M4.S10 — Extend the set of commits known to the host page by page
+- `hosting_status.rs`: `reach_start` / `extend_reach` visit only new rows (one pass, `--date-order`); start over on changed tips, another row generation or fewer rows. `reachable`, `set_reach`, `reach_outdated`, `remote_tips` are test-only now. `history_view.rs`: `row_generation`, `commits_from`; `reachable_from` removed. `repo_view.rs`: `refresh_reach` uses them.
+- Tests: four (300 generated graphs against `reachable` after every page; only new rows visited; start over; amend with an equal row count in a real repository). The implementer checked by mutation that dropping the generation bump or comparison fails them. The old code was not run against them.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace --no-fail-fast` (all passed; app 1127, 1 ignored). The first run had one failure in the untouched `git-core`, `git::tests::hung_executable_times_out`; it passed on the rerun.
+- Not verified: Windows and macOS; time at 100,000 commits not measured; the app was not run (no visible change).

@@ -7567,17 +7567,17 @@ impl RepositoryView {
 
     /// Recomputes which commits the host is known to have, from the commits
     /// the history has loaded and the primary remote's remote-tracking tips.
-    /// Pure memory work, redone only when the loaded commits changed.
+    /// Pure memory work over the rows that are new since the last time.
     fn refresh_reach(&mut self, cx: &mut Context<Self>) {
-        let loaded = self.history.read(cx).loaded_len();
-        if self.hosting.target.is_none() || !self.hosting.reach_outdated(loaded) {
+        if self.hosting.target.is_none() {
             return;
         }
-        let reach = self
-            .history
-            .read(cx)
-            .reachable_from(self.hosting.remote_tips());
-        self.hosting.set_reach(reach, loaded);
+        let history = self.history.read(cx);
+        let generation = history.row_generation();
+        if let Some(start) = self.hosting.reach_start(generation, history.loaded_len()) {
+            self.hosting
+                .extend_reach(generation, start, history.commits_from(start));
+        }
     }
 
     /// Asks for the selected commit's checks once the selection has rested for
@@ -10969,6 +10969,85 @@ mod tests {
             remote.tooltip.is_some() && remote.badge.is_some(),
             "{remote:?}"
         );
+    }
+
+    #[gpui::test]
+    fn as_many_but_other_commits_compute_the_hosts_set_again(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("reach-new-rows");
+        commit(repo.path(), "a.txt", "one\n");
+        commit(repo.path(), "a.txt", "two\n");
+        // An unknown host and no CI status: no request leaves the test.
+        run_git(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.invalid/o/r.git",
+            ],
+        );
+        let track = ["update-ref", "refs/remotes/origin/main", "HEAD"];
+        run_git(repo.path(), &track);
+        let (mut cx, view) = open_repository_view(&repo, cx);
+        cx.run_until_parked();
+
+        let mut settings = crate::settings::Settings {
+            show_ci_status: false,
+            ..Default::default()
+        };
+        settings.accounts.push(crate::settings::AccountRecord {
+            id: "a1".to_owned(),
+            kind: "gitlab".to_owned(),
+            base_url: "https://git.example.invalid".to_owned(),
+            login: "mira-k".to_owned(),
+            label: "mira-k".to_owned(),
+            method: crate::settings::AccountMethod::Token,
+            ssh_host: None,
+            imported_from: None,
+        });
+        let oids = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let rows = view.history.read(cx).commits_from(0);
+                rows.map(|(id, _)| id).collect::<Vec<_>>()
+            })
+        };
+        view.update(&mut cx, |view, cx| {
+            cx.set_global(crate::AppSettings::new(None, settings));
+            view.hosting_sync(PrTrigger::Manual, cx);
+            view.refresh_reach(cx);
+        });
+        let old = oids(&cx);
+        assert!(view.read_with(&cx, |view, _| view.hosting.on_remote(old[1])));
+
+        // A rewritten tip: the refs are known before the rows are.
+        run_git(repo.path(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+        run_git(repo.path(), &track);
+        let repo_tip = git_core::Repo::open(crate::test_support::git(), repo.path())
+            .unwrap()
+            .refs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "origin/main")
+            .expect("the tracking ref")
+            .target;
+        view.update(&mut cx, |view, cx| {
+            let target = view.hosting.target.clone();
+            assert!(target.is_some(), "the account gives a target");
+            view.hosting.retarget(target, Vec::new(), vec![repo_tip]);
+            view.refresh_reach(cx);
+            view.history.update(cx, |history, cx| history.reload(cx));
+        });
+        cx.run_until_parked();
+        view.update(&mut cx, |view, cx| view.refresh_reach(cx));
+
+        let new = oids(&cx);
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new[0], repo_tip);
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.hosting.remote_tips(), [repo_tip]);
+            assert!(view.hosting.on_remote(new[0]) && view.hosting.on_remote(new[1]));
+            assert!(!view.hosting.on_remote(old[0]));
+        });
     }
 
     fn tree_builds(cx: &gpui::VisualTestContext, view: &Entity<RepositoryView>) -> usize {
