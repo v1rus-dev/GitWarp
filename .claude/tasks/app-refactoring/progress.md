@@ -395,3 +395,10 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py HEAD~1` on the move commit: only gains — `pub(super)` (6), `mod`/`use` lines with their names and paths, the `impl` header, the module comment, braces and the punctuation of signatures rustfmt re-wrapped. No token lost.
 - Verified: line comparison of the old file with the two new ones ignoring visibility (only imports, module lines and three re-wrapped signatures differ); fmt, clippy `-D warnings`, `cargo build -p app`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S10 — Split history_view.rs
+- Three move commits, cut by script: `history_view/columns.rs` (geometry and badge constants, badge fitting, `Columns`, `ResizeColumn`), `history_view/row_menu.rs` (`push_row_action` to the end of `impl RowMenu`), `history_view/render.rs` (`render_graph_header` to `status_strip`, `render_at`, text and skeleton helpers); `history_view.rs` 4971 → 2389 lines. No file outside `history_view` changed; `history_view/tests.rs` gained imports only.
+- The re-export list keeps only what something outside uses: `badge_overflow`, `clipped_lanes` and `BadgeFit` are imported from `columns` directly.
+- `m5-moved.py HEAD~1` on each move commit: only gains — `pub(super)`, `mod`/`use` lines with their names and paths, `impl` headers, module comments, braces and punctuation. No token lost.
+- Verified: fmt, clippy `-D warnings`, `cargo test -p app` (1139 passed, 1 ignored), `m5-tests.sh` on each unit; for `render.rs` also `cargo build -p app` and a line comparison (the only lines missing from the new file are old import lines).
+- Not verified: the running app (step S18); Windows and macOS.
