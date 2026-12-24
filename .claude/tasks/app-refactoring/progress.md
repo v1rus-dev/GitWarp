@@ -185,3 +185,10 @@ Not verified: Windows and macOS; a real git 2.31.
 - Tests: 4 new; the five-reloads one was seen failing without the fix (5 reads), as reported by the implementer. `hosting_sync` is not observed, only the trigger bookkeeping.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1010 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; the app was not run (no visible change).
+
+### M3.S3 — Never lose a check for outside changes
+- `repo_view.rs`: a check skipped for a running job is recorded; new `job_finished` ends the background fetch, network jobs, ref actions and bulk runs and runs it. Fingerprint reads coalesce (one in flight, then one more).
+- Tests: 5 new; the implementer saw all of them and the existing bulk-resume one fail with the fix disabled.
+- For M3.S4: a repeat after a read in flight can run one check in a view parked meanwhile (harmless, as a re-baseline already could).
+- Verified by the main session: fmt, clippy `-D warnings`, `cargo test -p app` (1015 passed, 1 ignored), `cargo build -p app`.
+- Not verified: Windows and macOS; the app was not run (no visible change).

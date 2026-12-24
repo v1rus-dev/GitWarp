@@ -600,8 +600,17 @@ pub struct RepositoryView {
     /// Bumped by every check, so only the newest result is applied. Separate from
     /// `fingerprint_generation`: a re-baseline must not discard a check, nor the reverse.
     check_generation: u64,
-    /// A check was asked for while a re-baseline was in flight; it runs when that ends.
+    /// A check was asked for while a job ran or a re-baseline was in flight; it runs
+    /// when that ends.
     check_wanted: bool,
+    /// A check's fingerprint read is running; at most one does.
+    check_reading: bool,
+    /// A check was asked for during that read. Apart from `check_wanted`, which a
+    /// re-baseline ending during the read would consume.
+    check_again: bool,
+    /// Fingerprint reads started by checks, for tests.
+    #[cfg(test)]
+    check_reads: usize,
     /// When Changes was last re-read quietly on window activation.
     last_quiet_changes: Option<Instant>,
     /// The running file watcher; `None` until started (and in tests).
@@ -790,7 +799,7 @@ fn background_fetch_interval(cx: &App) -> Duration {
 /// What a requested external-change check does right now.
 #[derive(Debug, PartialEq, Eq)]
 enum CheckStart {
-    /// The app is itself changing refs or talking to a remote: it re-baselines when done.
+    /// The app is itself changing refs or talking to a remote: check once that job ends.
     Skip,
     /// A re-baseline is being read: wait for it and compare against its result.
     Defer,
@@ -1268,6 +1277,10 @@ impl RepositoryView {
             baseline_in_flight: false,
             check_generation: 0,
             check_wanted: false,
+            check_reading: false,
+            check_again: false,
+            #[cfg(test)]
+            check_reads: 0,
             last_quiet_changes: None,
             watcher: None,
             watch_root: None,
@@ -1452,16 +1465,7 @@ impl RepositoryView {
             return;
         }
         self.active = true;
-        if self.ref_action_running
-            || self.network.is_some()
-            || self.background_fetch_running
-            || self.bulk_running
-        {
-            // The running job re-baselines when it ends and then runs the check.
-            self.check_wanted = true;
-        } else {
-            self.check_external_changes(cx);
-        }
+        self.check_external_changes(cx);
         self.worktrees_model
             .update(cx, |worktrees, cx| worktrees.reload_quiet(cx));
         // Re-reads the sidebar lists and remotes and runs the hosting sync.
@@ -1597,17 +1601,21 @@ impl RepositoryView {
 
     /// Reads the repository's fingerprint off the UI thread and reloads the
     /// parts [`decide_reload`] names when it differs from the last known one.
-    /// Skipped while the app itself is changing refs or talking to a remote:
-    /// those paths re-baseline when they finish. While such a re-baseline is
-    /// still being read the check waits for it, so the app's own change is not
-    /// mistaken for an outside one.
+    /// While the app itself is changing refs or talking to a remote the check
+    /// waits for the job to end (see [`Self::job_finished`]). While a
+    /// re-baseline is still being read the check waits for it, so the app's own
+    /// change is not mistaken for an outside one. Only one read runs at a time:
+    /// any number of calls during it make exactly one more check after it.
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
         let app_busy = self.ref_action_running
             || self.network.is_some()
             || self.background_fetch_running
             || self.bulk_running;
         match check_start(app_busy, self.baseline_in_flight) {
-            CheckStart::Skip => return,
+            CheckStart::Skip => {
+                self.check_wanted = true;
+                return;
+            }
             CheckStart::Defer => {
                 self.check_wanted = true;
                 return;
@@ -1617,6 +1625,15 @@ impl RepositoryView {
         let Ok(git) = self.git.clone() else {
             return;
         };
+        if self.check_reading {
+            self.check_again = true;
+            return;
+        }
+        self.check_reading = true;
+        #[cfg(test)]
+        {
+            self.check_reads += 1;
+        }
         self.check_generation = self.check_generation.wrapping_add(1);
         let generation = self.check_generation;
         let baseline_generation = self.fingerprint_generation;
@@ -1626,44 +1643,60 @@ impl RepositoryView {
                 .background_executor()
                 .spawn(async move { read_fingerprint(git, &root) })
                 .await;
-            let Some(new) = new else {
-                return;
-            };
             this.update(cx, |view, cx| {
-                match check_outcome(
-                    generation,
-                    view.check_generation,
-                    baseline_generation,
-                    view.fingerprint_generation,
-                ) {
-                    CheckOutcome::Discard => return,
-                    CheckOutcome::Rerun => {
-                        // A re-baseline began while this was read: the baseline it will
-                        // record is the one to compare with, so ask again after it.
-                        view.check_wanted = true;
-                        if !view.baseline_in_flight {
-                            view.check_wanted = false;
-                            view.check_external_changes(cx);
-                        }
-                        return;
-                    }
-                    CheckOutcome::Apply => {}
-                }
-                let decision = decide_reload(view.fingerprint.as_ref(), &new);
-                view.fingerprint = Some(new);
-                if let Some(change) = decision.refs {
-                    // The Changes status is re-read quietly below, not through
-                    // the `Loading` state the in-app paths use.
-                    view.after_ref_change_with(change, false, Cause::Outside, cx);
-                }
-                if decision.changes {
-                    view.changes
-                        .update(cx, |changes, cx| changes.refresh_quiet(cx));
+                view.check_reading = false;
+                let again = std::mem::take(&mut view.check_again);
+                let asked_again = new
+                    .is_some_and(|new| view.apply_check(new, generation, baseline_generation, cx));
+                if again && !asked_again {
+                    view.check_external_changes(cx);
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Handles the fingerprint a check read, given the generations when it
+    /// started. Returns whether it has asked for another check itself.
+    fn apply_check(
+        &mut self,
+        new: Fingerprint,
+        generation: u64,
+        baseline_generation: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match check_outcome(
+            generation,
+            self.check_generation,
+            baseline_generation,
+            self.fingerprint_generation,
+        ) {
+            CheckOutcome::Discard => return false,
+            CheckOutcome::Rerun => {
+                // A re-baseline began while this was read: the baseline it will
+                // record is the one to compare with, so ask again after it.
+                self.check_wanted = true;
+                if !self.baseline_in_flight {
+                    self.check_wanted = false;
+                    self.check_external_changes(cx);
+                }
+                return true;
+            }
+            CheckOutcome::Apply => {}
+        }
+        let decision = decide_reload(self.fingerprint.as_ref(), &new);
+        self.fingerprint = Some(new);
+        if let Some(change) = decision.refs {
+            // The Changes status is re-read quietly below, not through
+            // the `Loading` state the in-app paths use.
+            self.after_ref_change_with(change, false, Cause::Outside, cx);
+        }
+        if decision.changes {
+            self.changes
+                .update(cx, |changes, cx| changes.refresh_quiet(cx));
+        }
+        false
     }
 
     /// Starts the file watcher for `root` once per root (never in tests: the
@@ -1835,17 +1868,26 @@ impl RepositoryView {
         }
         self.bulk_running = running;
         if !running {
-            self.retry_watch_flush(cx);
-            // A resume during the job asked for a check nothing else will run.
-            if self.active && std::mem::take(&mut self.check_wanted) {
-                self.check_external_changes(cx);
-            }
+            self.job_finished(cx);
         }
         cx.notify();
     }
 
+    /// Ends a job of the app: releases the held watcher signals and runs the
+    /// check asked for meanwhile, which the job itself may not do (it changed
+    /// nothing, or failed). Called after the result was handled, so a follow-up
+    /// job or a re-baseline is already visible to the check. A parked view keeps
+    /// the request for [`Self::resume`].
+    fn job_finished(&mut self, cx: &mut Context<Self>) {
+        self.retry_watch_flush(cx);
+        if self.active && std::mem::take(&mut self.check_wanted) {
+            self.check_external_changes(cx);
+        }
+    }
+
     /// Applies the pending kinds. Held (kept pending) while an operation runs:
-    /// the code paths that finish one call [`Self::retry_watch_flush`].
+    /// the code paths that finish one call [`Self::retry_watch_flush`], jobs
+    /// through [`Self::job_finished`].
     fn flush_watch(&mut self, cx: &mut Context<Self>) {
         if self.operation_running(cx) {
             return;
@@ -3716,7 +3758,6 @@ impl RepositoryView {
                 .await;
             this.update_in(cx, |view, window, cx| {
                 view.ref_action_running = false;
-                view.retry_watch_flush(cx);
                 match result {
                     Ok((kind, notice)) => {
                         toast::show(kind, notice, window, cx);
@@ -3724,6 +3765,7 @@ impl RepositoryView {
                     }
                     Err(error) => on_error(view, error, window, cx),
                 }
+                view.job_finished(cx);
             })
             .ok();
         })
@@ -3899,7 +3941,7 @@ impl RepositoryView {
                 if changed {
                     view.reload_after_network(cx);
                 }
-                view.retry_watch_flush(cx);
+                view.job_finished(cx);
             })
             .ok();
         })
@@ -4089,7 +4131,6 @@ impl RepositoryView {
         }
         if let Some(result) = finished {
             self.network = None;
-            self.retry_watch_flush(cx);
             match result {
                 Ok(outcome) if !outcome.targets.is_empty() => {
                     if outcome.targets.iter().all(|t| t.result.is_ok()) {
@@ -4124,6 +4165,7 @@ impl RepositoryView {
                     self.show_job_error(&error, meta, run.job, window, cx);
                 }
             }
+            self.job_finished(cx);
             return true;
         }
         cx.notify();
@@ -11216,6 +11258,134 @@ mod tests {
             2,
             "the commit made while parked never appeared"
         );
+    }
+
+    fn commit_count(view: &Entity<RepositoryView>, cx: &gpui::VisualTestContext) -> usize {
+        view.read_with(cx, |view, cx| view.history.read(cx).commit_count())
+    }
+
+    fn outside_commit(repo: &Path) {
+        run_git(repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    }
+
+    #[gpui::test]
+    fn a_view_resumed_during_a_background_fetch_checks_when_it_ends(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("resume-fetch-check");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+
+        view.update(&mut cx, |view, cx| {
+            view.background_fetch_tick(cx);
+            assert!(view.background_fetch_running);
+        });
+        cx.update(|window, cx| view.update(cx, |view, cx| view.park(window, cx)));
+        outside_commit(repo.path());
+        cx.update(|window, cx| view.update(cx, |view, cx| view.resume(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    #[gpui::test]
+    fn a_view_resumed_during_a_failed_network_job_checks_when_it_ends(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let repo = crate::test_support::TempRepo::new("resume-network-check");
+        commit(repo.path(), "a.txt", "one\n");
+        let missing = repo.path().with_extension("missing");
+        run_git(
+            repo.path(),
+            &["remote", "add", "origin", missing.to_str().unwrap()],
+        );
+        let (mut cx, view) = open_repo_view(&repo, cx);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.fetch_remotes(window, cx);
+                assert!(view.network.is_some());
+                view.park(window, cx);
+            })
+        });
+        outside_commit(repo.path());
+        cx.update(|window, cx| view.update(cx, |view, cx| view.resume(window, cx)));
+        cx.run_until_parked();
+        cx.executor().advance_clock(NETWORK_POLL * 2);
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.network.is_none()));
+        assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    fn run_failing_ref_action(
+        view: &mut RepositoryView,
+        window: &mut Window,
+        cx: &mut Context<RepositoryView>,
+    ) {
+        view.run_repo_action(window, cx, |_| {
+            Err(Error::PathNotFound {
+                path: "missing".into(),
+            })
+        });
+        assert!(view.ref_action_running);
+    }
+
+    #[gpui::test]
+    fn a_view_resumed_during_a_failed_ref_action_checks_when_it_ends(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let repo = crate::test_support::TempRepo::new("resume-action-check");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                run_failing_ref_action(view, window, cx);
+                view.park(window, cx);
+            })
+        });
+        outside_commit(repo.path());
+        cx.update(|window, cx| view.update(cx, |view, cx| view.resume(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    #[gpui::test]
+    fn an_activation_during_a_job_checks_when_it_ends(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("activation-job-check");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+
+        outside_commit(repo.path());
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                // No activation fetch: only the failing action is running.
+                view.note_fetched();
+                run_failing_ref_action(view, window, cx);
+                view.on_window_activated(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(commit_count(&view, &cx), 2);
+    }
+
+    #[gpui::test]
+    fn checks_in_a_row_do_not_pile_up_fingerprint_reads(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("check-coalesce");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let before = view.read_with(&cx, |view, _| view.check_reads);
+
+        outside_commit(repo.path());
+        view.update(&mut cx, |view, cx| {
+            for _ in 0..5 {
+                view.check_external_changes(cx);
+            }
+        });
+        cx.run_until_parked();
+        let reads = view.read_with(&cx, |view, _| view.check_reads) - before;
+        assert!(reads <= 2, "{reads} fingerprint reads");
+        assert_eq!(commit_count(&view, &cx), 2);
+        view.read_with(&cx, |view, _| {
+            assert!(!view.check_reading && !view.check_again && !view.check_wanted);
+        });
     }
 
     /// A file staged in a terminal is counted by Changes after activation,

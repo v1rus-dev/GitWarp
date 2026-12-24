@@ -485,7 +485,8 @@
       "acceptance": "An outside commit made while a view was parked appears after resume during each of: a background fetch that changes nothing, a failed network job, a failed ref action; a check asked for on window activation during such a job also runs after it; several checks in a row run at most two fingerprint reads and the last state wins; the existing check_start and check_outcome tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #5; repo_view.rs check_external_changes, resume, background_fetch_tick, poll_network, run_repo_action_with, set_bulk_running. One job_finished helper. Model for the tests: a_view_resumed_during_a_bulk_job_checks_when_it_ends. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M3.S4",
