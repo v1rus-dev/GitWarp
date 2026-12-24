@@ -298,6 +298,9 @@ pub struct ChangesView {
     #[cfg(test)]
     reads: usize,
     selection: Option<Selection>,
+    /// The last status read moved the selection to another group, so a row
+    /// that is gone must not leave the row keys on its old list.
+    selection_moved: bool,
     diff: DiffState,
     diff_generation: u64,
     /// The running diff or conflict read. Replacing or dropping it cancels a
@@ -393,6 +396,7 @@ impl ChangesView {
             #[cfg(test)]
             reads: 0,
             selection: None,
+            selection_moved: false,
             diff: DiffState::Empty,
             diff_generation: 0,
             diff_task: None,
@@ -446,13 +450,15 @@ impl ChangesView {
         let Some(target) = window.focus_lost_restore_target(cx) else {
             return;
         };
-        // An emptied list takes no focus: its keys would act on a selection
-        // that moved to another group.
+        // A list takes no focus once it is emptied or the selection has moved
+        // to another group: its keys would act there.
         let status = self.status();
-        if SIDES.into_iter().any(|side| {
-            self.file_list(side).focus == target
-                && status.is_some_and(|status| !files_of(status, side).is_empty())
-        }) {
+        if !self.selection_moved
+            && SIDES.into_iter().any(|side| {
+                self.file_list(side).focus == target
+                    && status.is_some_and(|status| !files_of(status, side).is_empty())
+            })
+        {
             window.focus(&target, cx);
         }
     }
@@ -725,6 +731,7 @@ impl ChangesView {
             }
         };
         let wanted = self.wanted.take();
+        let previous_side = previous.as_ref().map(|(side, _)| *side);
         let selection = wanted
             .and_then(|path| locate(&status, Side::Unstaged, &path))
             .or_else(|| previous.and_then(|(side, path)| locate(&status, side, &path)))
@@ -733,6 +740,8 @@ impl ChangesView {
                     (!files_of(&status, side).is_empty()).then_some(Selection { side, index: 0 })
                 })
             });
+        self.selection_moved =
+            previous_side.is_some_and(|side| selection.is_some_and(|new| new.side != side));
         self.selection = selection;
         self.picked.clear();
         self.pick_anchor = None;
@@ -836,6 +845,7 @@ impl ChangesView {
             return;
         }
         self.selection = Some(selection);
+        self.selection_moved = false;
         self.picked.clear();
         self.pick_anchor = None;
         self.confirming_discard = None;
@@ -1810,6 +1820,17 @@ impl ChangesView {
         let colors = cx.theme().colors;
         if self.refocus {
             self.refocus = false;
+            window.focus(&self.focus, cx);
+        }
+        // A list emptied while it holds the focus gives it up: the selection has
+        // moved to another group, and the row keys would act on it.
+        let emptied = SIDES.into_iter().any(|side| {
+            self.file_list(side).focus.is_focused(window)
+                && self
+                    .status()
+                    .is_none_or(|status| files_of(status, side).is_empty())
+        });
+        if emptied {
             window.focus(&self.focus, cx);
         }
         let pane_width = (f32::from(window.viewport_size().width) - FILES_WIDTH - 560.).max(320.);
@@ -4244,7 +4265,46 @@ mod tests {
         });
     }
 
-    /// A merge that stops with `count` conflicted files.
+    /// The list holds the focus of a row scrolled away, and is then emptied from
+    /// outside: its keys must not reach the file selected in another group.
+    #[gpui::test]
+    fn a_focused_list_emptied_outside_drops_the_row_keys(cx: &mut gpui::TestAppContext) {
+        let (repo, mut cx, view) = click_and_scroll_away("changes-emptied-outside", cx);
+        git(repo.path(), &["add", "-A"]);
+        view.update(&mut cx, |view, cx| view.refresh_quiet(cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!((view.unstaged_count(), view.staged_count()), (0, 100));
+        });
+    }
+
+    /// Staging the last row moves the selection to Staged; the list that lost
+    /// the row must not take the keys, or a second Space unstages the file.
+    #[gpui::test]
+    fn space_twice_on_the_last_row_stages_it_once(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("changes-space-last-row");
+        write(repo.path(), "base.txt", "base\n");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        write(repo.path(), "a.txt", "a\n");
+        write(repo.path(), "b.txt", "b\n");
+        let (mut cx, view) = open_changes(&repo, cx);
+        let row = cx.debug_bounds("changes-unstaged-1").expect("the row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.simulate_keystrokes("space");
+            cx.run_until_parked();
+        }
+        view.update(&mut cx, |view, _| {
+            assert_eq!((view.unstaged_count(), view.staged_count()), (1, 1));
+        });
+    }
+
     #[gpui::test]
     fn space_twice_on_the_only_file_stages_it_once(cx: &mut gpui::TestAppContext) {
         let repo = crate::test_support::TempRepo::new("changes-space-only-file");
@@ -4285,6 +4345,7 @@ mod tests {
         assert!(cx.debug_bounds("changes-unstaged-0").is_some());
     }
 
+    /// A merge that stops with `count` conflicted files.
     fn conflicted_files(name: &str, count: usize) -> crate::test_support::TempRepo {
         let repo = crate::test_support::TempRepo::new(name);
         let dir = repo.path();

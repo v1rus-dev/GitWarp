@@ -3526,7 +3526,10 @@ impl RepositoryView {
                 })
                 .await;
             this.update_in(cx, |view, window, cx| {
-                if generation == view.ref_dialog_generation {
+                // Dropped too if the user has opened something else meanwhile.
+                if generation == view.ref_dialog_generation
+                    && ui::overlay::layer_count(window, cx) == 0
+                {
                     view.show_ref_dialog(kind, remote, window, cx);
                 }
             })
@@ -12635,6 +12638,21 @@ mod tests {
         assert!(view.read_with(&cx, |view, _| view.ref_dialog.is_none()));
         cx.run_until_parked();
         assert_eq!(offered_remote(&cx, &view).as_deref(), Some("origin"));
+    }
+
+    #[gpui::test]
+    fn a_late_remote_does_not_cover_another_dialog(cx: &mut gpui::TestAppContext) {
+        let (_repo, mut cx, view) = open_tag_repo("tag-under-dialog", cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.sidebar_extras = None;
+                open_tag_dialog(view, window, cx);
+                view.open_merge_dialog("main".to_owned(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.ref_dialog.is_none()));
+        cx.update(|window, cx| assert_eq!(ui::overlay::layer_count(window, cx), 1));
     }
 
     #[gpui::test]
