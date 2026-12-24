@@ -402,7 +402,8 @@
       "acceptance": "With tag.gpgSign=true a lightweight tag is created and stays lightweight, also after rename; renaming an annotated tag keeps lines that start with # and the exact message; renaming a signed tag leaves no signature text in the message",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "audit/git-core.md 'Tags' under Below the cut; ops.rs create_tag, rename_tag; tests/ref_ops.rs. Signing tests use a throwaway SSH key and an isolated GNUPGHOME, never the developer's keys. See 'M2 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M2.S10",

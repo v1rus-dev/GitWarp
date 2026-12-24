@@ -144,3 +144,9 @@
 - Tests: `tests/commit_diffs.rs` (8). Per the implementer, only the 2 process-count tests failed on the old code (3 and 2 processes); the content tests passed before and after.
 - Verified by the main session: fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test`, `-p git-core` (441), `-p ui`, `-p app` (1001 passed, 1 ignored), git 2.56.1.
 - Not verified: Windows and macOS, git 2.31; the app was not run (no visible change).
+
+### M2.S9 — Create and rename tags correctly
+- `ops.rs`: lightweight tags use `--no-sign`; `rename_tag` passes the message as bytes through stdin with `--cleanup=verbatim`, without the old signature.
+- Tests: 3 new in `tests/ref_ops.rs` (lightweight with `tag.gpgSign=true`, exact annotated message, SSH-signed tag with a throwaway key); all 3 failed on the old code.
+- Verified: fmt, clippy `-D warnings`, `cargo test -p git-core`, `cargo test -p app` (1001 passed, 1 ignored), git 2.56.1.
+- Not verified: Windows and macOS, git 2.31, PGP-signed tags; the app was not run (no visible change).

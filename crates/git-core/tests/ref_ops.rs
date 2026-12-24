@@ -306,6 +306,97 @@ fn tags_are_created_listed_renamed_and_deleted() {
     assert!(!repo.refs().unwrap().iter().any(|r| r.name == "light"));
 }
 
+/// The object a tag ref points at: its type and, for a tag object, the message.
+fn tag_object(dir: &Path, name: &str) -> (String, String) {
+    let cat_file = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .arg("cat-file")
+            .args(args)
+            .output()
+            .expect("git is installed");
+        assert!(out.status.success(), "cat-file {args:?} failed");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let name = format!("refs/tags/{name}");
+    let kind = cat_file(&["-t", &name]).trim().to_owned();
+    if kind != "tag" {
+        return (kind, String::new());
+    }
+    let object = cat_file(&["tag", &name]);
+    let (_, message) = object.split_once("\n\n").unwrap();
+    (kind, message.to_owned())
+}
+
+#[test]
+fn a_lightweight_tag_stays_lightweight_when_tags_are_signed_by_default() {
+    let (tmp, repo) = repo_with_history();
+    let dir = tmp.path();
+    git(dir, &["config", "tag.gpgsign", "true"]);
+    // Code that still tries to sign must fail at once: no editor, no real keys.
+    git(dir, &["config", "core.editor", "false"]);
+    git(dir, &["config", "gpg.format", "openpgp"]);
+    git(dir, &["config", "gpg.program", "false"]);
+    let target = head_target(&repo);
+
+    repo.create_tag("light", target, None, false).unwrap();
+    assert_eq!(tag_object(dir, "light").0, "commit");
+
+    repo.rename_tag("light", "moved").unwrap();
+    assert_eq!(tag_object(dir, "moved").0, "commit");
+}
+
+#[test]
+fn renaming_an_annotated_tag_keeps_its_exact_message() {
+    let (tmp, repo) = repo_with_history();
+    let dir = tmp.path();
+    let message = "Release\n\n# not a comment\ntrailing spaces  \n\n\n\u{1f} end\n";
+    let file = dir.join("message.txt");
+    fs::write(&file, message).unwrap();
+    let file = file.display().to_string();
+    git(dir, &["tag", "-a", "--cleanup=verbatim", "-F", &file, "v1"]);
+
+    repo.rename_tag("v1", "v2").unwrap();
+
+    assert_eq!(
+        tag_object(dir, "v2"),
+        ("tag".to_owned(), message.to_owned())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_a_signed_tag_drops_the_signature_from_the_message() {
+    let (tmp, repo) = repo_with_history();
+    let dir = tmp.path();
+    // A throw-away SSH key, so that no real key or keyring is involved.
+    let keys = tempfile::tempdir().unwrap();
+    let key = keys.path().join("key");
+    let status = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .expect("ssh-keygen is installed");
+    assert!(status.success());
+    git(dir, &["config", "gpg.format", "ssh"]);
+    git(dir, &["config", "gpg.ssh.program", "ssh-keygen"]);
+    git(
+        dir,
+        &["config", "user.signingkey", &key.display().to_string()],
+    );
+    repo.create_tag("v1", head_target(&repo), Some("Release 1.0"), true)
+        .unwrap();
+    assert!(tag_object(dir, "v1").1.contains("SIGNATURE"));
+
+    repo.rename_tag("v1", "v2").unwrap();
+
+    assert_eq!(
+        tag_object(dir, "v2"),
+        ("tag".to_owned(), "Release 1.0\n".to_owned())
+    );
+}
+
 #[test]
 fn remotes_are_added_edited_renamed_and_removed() {
     let (_tmp, repo) = repo_with_history();

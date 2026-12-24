@@ -174,12 +174,14 @@ pub(crate) fn create_tag(
     match (message, sign) {
         (Some(message), true) => run(repo, &["tag", "-s", "-m", message, name, &target], "tag -s"),
         (Some(message), false) => run(repo, &["tag", "-a", "-m", message, name, &target], "tag -a"),
-        (None, _) => run(repo, &["tag", name, &target], "tag"),
+        // `tag.gpgSign` would turn this into a signed tag without a message.
+        (None, _) => run(repo, &["tag", "--no-sign", name, &target], "tag"),
     }
 }
 
 /// Renames a tag. A lightweight tag stays lightweight; an annotated one keeps
-/// its message but gets a new tagger (and loses a signature, if it had one).
+/// its message byte for byte but gets a new tagger. The old signature is
+/// dropped; the new tag is signed only if git's `tag.gpgSign` says so.
 pub(crate) fn rename_tag(repo: &Repo, old: &str, new: &str) -> Result<()> {
     let out = repo
         .command()
@@ -191,12 +193,13 @@ pub(crate) fn rename_tag(repo: &Repo, old: &str, new: &str) -> Result<()> {
         .output()
         .map_err(Error::Spawn)?;
     let out = check_output(out, "for-each-ref")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut fields = text.splitn(4, '\x1f');
-    let object_type = fields.next().unwrap_or("");
-    let object = fields.next().unwrap_or("");
-    let peeled = fields.next().unwrap_or("");
-    let contents = fields.next().unwrap_or("");
+    // Bytes, not text: the message has to reach the new tag unchanged.
+    let mut fields = out.stdout.splitn(4, |&byte| byte == 0x1f);
+    let mut field = || fields.next().unwrap_or_default();
+    let object_type = field();
+    let object = String::from_utf8_lossy(field());
+    let peeled = String::from_utf8_lossy(field());
+    let contents = field();
     if object.is_empty() {
         return Err(Error::Git {
             command: "for-each-ref",
@@ -204,15 +207,56 @@ pub(crate) fn rename_tag(repo: &Repo, old: &str, new: &str) -> Result<()> {
             stderr: format!("tag {old} not found"),
         });
     }
-    let target = Oid::from_hex(if peeled.is_empty() { object } else { peeled })
-        .ok_or(Error::Parse("tag target"))?;
-    if object_type == "tag" {
-        let message = contents.trim_end_matches('\n');
-        create_tag(repo, new, target, Some(message), false)?;
+    let target = if peeled.is_empty() { object } else { peeled };
+    let target = Oid::from_hex(&target).ok_or(Error::Parse("tag target"))?;
+    if object_type == b"tag" {
+        // `for-each-ref` ends the record with a line break of its own.
+        let contents = contents.strip_suffix(b"\n").unwrap_or(contents);
+        annotate_tag(repo, new, target, unsigned_message(contents))?;
     } else {
         create_tag(repo, new, target, None, false)?;
     }
     delete_tag(repo, old)
+}
+
+/// Creates an annotated tag with exactly `message`: no clean-up, so lines that
+/// start with `#` stay.
+fn annotate_tag(repo: &Repo, name: &str, target: Oid, message: &[u8]) -> Result<()> {
+    let mut input = message.to_vec();
+    // A signature is appended to the message and is only found at the start of
+    // a line.
+    if !input.is_empty() && !input.ends_with(b"\n") {
+        input.push(b'\n');
+    }
+    let target = target.to_string();
+    let (out, written) = run_with_stdin(
+        repo.command()
+            .args(["tag", "-a", "--cleanup=verbatim", "-F", "-", name, &target]),
+        &input,
+    )?;
+    check_output(out, "tag -a")?;
+    written.map_err(Error::Io)
+}
+
+/// `contents` of a tag object without its signature, which starts at the last
+/// line that opens one, as git reads it. Done here because git before 2.34 does
+/// not know SSH signatures.
+fn unsigned_message(contents: &[u8]) -> &[u8] {
+    const HEADERS: [&[u8]; 4] = [
+        b"-----BEGIN PGP SIGNATURE-----",
+        b"-----BEGIN PGP MESSAGE-----",
+        b"-----BEGIN SIGNED MESSAGE-----",
+        b"-----BEGIN SSH SIGNATURE-----",
+    ];
+    let mut end = contents.len();
+    let mut start = 0;
+    for line in contents.split_inclusive(|&byte| byte == b'\n') {
+        if HEADERS.iter().any(|header| line.starts_with(header)) {
+            end = start;
+        }
+        start += line.len();
+    }
+    &contents[..end]
 }
 
 pub(crate) fn delete_tag(repo: &Repo, name: &str) -> Result<()> {
