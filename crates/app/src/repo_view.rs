@@ -72,6 +72,7 @@ use crate::sidebar::{
 };
 use crate::stall;
 use crate::syntax::{self, HighlightSpan, Highlighted, Token};
+use crate::wake::{self, WakeReceiver};
 use crate::web_links::{self, HostLink};
 use crate::workspace::{
     git_label, git_tooltip, inline_window_controls, repo_name, title_strip, titlebar_end,
@@ -774,10 +775,6 @@ fn first_fetch_delay(last: Option<Instant>, now: Instant, interval: Duration) ->
 }
 /// Window activation fetches at most this often.
 const ACTIVATION_FETCH_MIN: Duration = Duration::from_secs(60);
-/// How often the UI drains the watcher's channel. Well under the 1 s Changes throttle, and the
-/// channel is a std `mpsc` polled from a timer (as the network job does) because no async
-/// channel dependency is approved. 250 ms keeps an idle window's wake-ups low.
-const WATCH_POLL: Duration = Duration::from_millis(250);
 /// Signals arriving within this window are merged into one reload.
 const WATCH_FLUSH: Duration = Duration::from_millis(200);
 /// Work-tree file changes re-read Changes at most this often.
@@ -1788,7 +1785,7 @@ impl RepositoryView {
         self.watcher = None;
         self.watch_generation = self.watch_generation.wrapping_add(1);
         let generation = self.watch_generation;
-        let (tx, rx) = mpsc::channel::<WatchSignal>();
+        let (tx, rx) = wake::channel::<WatchSignal>();
         let started = cx.background_executor().spawn(async move {
             let repo =
                 Repo::open(git.clone(), &root).map_err(|e| StartError::Other(e.to_string()))?;
@@ -1837,27 +1834,26 @@ impl RepositoryView {
             .ok();
         })
         .detach();
-        self.watch_task = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(WATCH_POLL).await;
-            let mut signals = Vec::new();
-            // Every sender lives in the watcher's sink: once it is gone (the start failed or
-            // the watcher was dropped) nothing can arrive any more, so the loop ends.
-            let senders_gone = loop {
-                match rx.try_recv() {
-                    Ok(signal) => signals.push(signal),
-                    Err(mpsc::TryRecvError::Empty) => break false,
-                    Err(mpsc::TryRecvError::Disconnected) => break true,
+        // Every sender lives in the start future or the watcher's sink: once they are gone
+        // (the start failed or the watcher was dropped) the drain ends.
+        self.watch_task = Some(Self::drain_watch_signals(rx, cx));
+    }
+
+    /// Hands the watcher's signals to [`Self::on_watch_signal`] as they arrive,
+    /// until every sender or the view is gone.
+    fn drain_watch_signals(mut rx: WakeReceiver<WatchSignal>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Some(signals) = rx.recv_batch().await {
+                let alive = this.update(cx, |view, cx| {
+                    for signal in signals {
+                        view.on_watch_signal(signal, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
                 }
-            };
-            let alive = this.update(cx, |view, cx| {
-                for signal in signals {
-                    view.on_watch_signal(signal, cx);
-                }
-            });
-            if alive.is_err() || senders_gone {
-                break;
             }
-        }));
+        })
     }
 
     /// Merges a watcher signal into the pending kinds and schedules the flush;
@@ -11761,6 +11757,59 @@ mod tests {
         cx.executor().advance_clock(WATCH_FLUSH * 2);
         cx.run_until_parked();
         assert_eq!(history.read_with(&cx, |h, _| h.commit_count()), 2);
+    }
+
+    /// A signal from the watcher's thread wakes the drain: no timer is involved.
+    #[gpui::test]
+    fn a_watch_signal_from_another_thread_wakes_the_view(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("watch-wake");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let history = view.read_with(&cx, |view, _| view.history());
+        let (tx, rx) = wake::channel();
+        // The test scheduler rejects a wake from a foreign thread without this.
+        cx.executor().allow_parking();
+        let _drain = view.update(&mut cx, |_, cx| RepositoryView::drain_watch_signals(rx, cx));
+        cx.run_until_parked();
+
+        run_git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+        std::thread::spawn(move || {
+            let signal = WatchSignal {
+                kinds: Kinds::HEAD | Kinds::REFS,
+                limit_hit: false,
+            };
+            assert!(tx.send(signal).is_ok());
+        })
+        .join()
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(&cx, |view, _| view.watch_flush.is_some()),
+            "the signal did not arrive without the clock moving"
+        );
+
+        cx.executor().advance_clock(WATCH_FLUSH);
+        cx.run_until_parked();
+        assert_eq!(history.read_with(&cx, |h, _| h.commit_count()), 2);
+    }
+
+    #[gpui::test]
+    fn the_watch_drain_ends_with_its_last_sender(cx: &mut gpui::TestAppContext) {
+        let repo = crate::test_support::TempRepo::new("watch-drain-end");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, view) = open_repo_view(&repo, cx);
+        let (tx, rx) = wake::channel();
+        let other = tx.clone();
+        let drain = view.update(&mut cx, |_, cx| RepositoryView::drain_watch_signals(rx, cx));
+        cx.run_until_parked();
+
+        drop(tx);
+        cx.run_until_parked();
+        assert!(!drain.is_ready(), "ended while a sender was left");
+
+        drop(other);
+        cx.run_until_parked();
+        assert!(drain.is_ready(), "still waiting with no sender left");
     }
 
     /// An INDEX signal re-reads Changes directly: the fingerprint's index stamp

@@ -1,7 +1,8 @@
 //! A small unbounded channel whose receiver waits in an async task.
 //!
 //! Any thread may send; the send wakes the task that awaits
-//! [`WakeReceiver::recv`], so nobody has to poll on a timer.
+//! [`WakeReceiver::recv`] or [`WakeReceiver::recv_batch`], so nobody has to
+//! poll on a timer.
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -89,13 +90,25 @@ impl<T> WakeReceiver<T> {
     /// The next item, waiting for one; `None` once every sender is gone and
     /// the queue is empty.
     pub(crate) async fn recv(&mut self) -> Option<T> {
+        self.wait_for(VecDeque::pop_front).await
+    }
+
+    /// Like [`Self::recv`], but takes everything that is queued by then.
+    pub(crate) async fn recv_batch(&mut self) -> Option<Vec<T>> {
+        self.wait_for(|queue| (!queue.is_empty()).then(|| std::mem::take(queue)))
+            .await
+            .map(Vec::from)
+    }
+
+    /// Waits until `take` finds something in the queue, or no sender is left.
+    async fn wait_for<R>(&mut self, take: impl Fn(&mut VecDeque<T>) -> Option<R>) -> Option<R> {
         poll_fn(|cx| {
             let waker = cx.waker().clone();
             // Dropped after the lock is released.
             let _previous;
             let mut state = self.0.lock();
-            if let Some(item) = state.queue.pop_front() {
-                return Poll::Ready(Some(item));
+            if let Some(taken) = take(&mut state.queue) {
+                return Poll::Ready(Some(taken));
             }
             if state.senders == 0 {
                 return Poll::Ready(None);
@@ -206,6 +219,27 @@ mod tests {
         let ready = || panic!("nothing to wait for");
         assert_eq!(block_on(rx.recv(), ready), Some("last"));
         assert_eq!(block_on(rx.recv(), ready), None);
+    }
+
+    #[test]
+    fn a_batch_takes_everything_queued_in_order() {
+        let (tx, mut rx) = channel();
+        let other = tx.clone();
+        tx.send(1).unwrap();
+        other.send(2).unwrap();
+        tx.send(3).unwrap();
+        let ready = || panic!("queued");
+        assert_eq!(block_on(rx.recv_batch(), ready), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn a_batch_ends_after_the_queue_is_drained() {
+        let (tx, mut rx) = channel();
+        tx.send("last").unwrap();
+        drop(tx);
+        let ready = || panic!("nothing to wait for");
+        assert_eq!(block_on(rx.recv_batch(), ready), Some(vec!["last"]));
+        assert_eq!(block_on(rx.recv_batch(), ready), None);
     }
 
     #[test]

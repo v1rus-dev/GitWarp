@@ -617,7 +617,8 @@
       "acceptance": "WATCH_POLL and its timer are gone; a signal sent from another thread reaches on_watch_signal without advancing the clock; signals sent together are handled in one wake; the loop ends when the watcher and its senders are dropped; all existing watch tests pass unchanged",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app",
       "notes": "audit/services.md #9; repo_view.rs start_watcher. Use the wake channel of M3.S10. The watcher is never started in tests, so extract the loop to test it with a plain sender. See 'M3 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     }
   ],
   "found": [

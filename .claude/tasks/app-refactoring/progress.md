@@ -240,3 +240,9 @@ Not verified: Windows and macOS; a real git 2.31.
 - Done here beyond the plan: an open prompt was not cancelled when its window closed (see `decisions.md`).
 - Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo test -p app` (1070 passed, 1 ignored), `cargo build -p app`.
 - Not verified: Windows and macOS; real credential and host-key prompts in two real windows (the app was not run: it would use the developer's real settings).
+
+### M3.S11 — Wake on watcher signals instead of polling
+- `repo_view.rs`: `WATCH_POLL` and its timer are gone; `drain_watch_signals` awaits the wake channel and handles everything queued in one update. `wake.rs`: `recv_batch`.
+- Tests: 4 new (2 for the batch, 2 for the drain). Per the implementer the two drain tests fail when the loop is a timer poll. The cross-thread one needs `allow_parking`: the test scheduler rejects a wake from a foreign thread.
+- Verified by the main session: diff read, fmt, clippy `-D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test -p app` (1074 passed, 1 ignored).
+- Not verified: Windows and macOS; the real watcher feeding the drain (it is never started in tests and the app was not run).
