@@ -822,6 +822,20 @@
       "notes": "'Look at it' in the design. Build the old commit in a git worktree outside the repository under $TMPDIR and remove it afterwards. Keep screenshots out of git. The commit of this step may contain only notes. See 'M4 - design' in architecture-plan.md",
       "status": "done",
       "attempts": 1
+    },
+    {
+      "id": "M4.S12",
+      "milestone": "M4",
+      "title": "Stop tests failing with 'Text file busy'",
+      "after": [],
+      "covers": [
+        "AC-7"
+      ],
+      "acceptance": "No test in crates/ runs, directly or as a git hook, a script that the test process itself wrote through an open file handle; hung_executable_times_out passes in 100 consecutive runs of the git and ssh unit tests of git-core (before: 18 failures in 400 runs); every assertion of the changed tests is as before and no product code changes",
+      "check": "cargo fmt --all -- --check && cargo clippy -p git-core --all-targets -- -D warnings && cargo test -p git-core && for i in $(seq 100); do cargo test -q -p git-core --lib -- git:: ssh:: >/dev/null || exit 1; done",
+      "notes": "crates/git-core/src/git.rs hung_executable_times_out; the same pattern for hooks in tests/network_ops.rs multi_push_gives_the_hooks_reason_for_a_declined_target (also runs on Windows, keep it so) and tests/merge_ops.rs rejecting_pre_merge_commit_hook_is_a_stopped_merge. Let `sh` write the script, as open_with_git_2_38 in tests/branch_calls.rs. No retry in the test or in Git::probe. See 'M4 - found work' in architecture-plan.md",
+      "status": "todo",
+      "from": "F8"
     }
   ],
   "found": [
@@ -887,7 +901,7 @@
       "milestone": "M4",
       "now": false,
       "text": "Flaky test git-core git::tests::hung_executable_times_out: failed once in a full cargo test --workspace run (assert at git.rs:554, message not captured), passed on rerun; predates the mission. It can turn the milestone and final gate red (AC-7). Unverified guess: spawning a freshly written script races with another test's fork (ETXTBSY).",
-      "status": "open"
+      "status": "planned"
     },
     {
       "id": "F9",
@@ -895,7 +909,7 @@
       "milestone": "M4",
       "now": false,
       "text": "Changes, side-by-side diff: at a 1200x800 window both panes are about 165 px wide, long lines are cut and about 320 px to the right of the diff stay empty. Same before M4 (pixel-identical on d2ae0449), seen under Xvfb only; possibly a defect in the split width. No AC names it (AC-7 keeps the look).",
-      "status": "open"
+      "status": "followup"
     }
   ]
 }

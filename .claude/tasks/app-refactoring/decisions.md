@@ -88,3 +88,5 @@
 - ASSUMPTION: only a later ref dialog drops a Create tag dialog still waiting for its remote; another modal or a repository switch in that moment does not — the wait is one `git remote` before the sidebar lists first load — bump `ref_dialog_generation` in those places too.
 - ASSUMPTION: the row buttons of Changes files that are scrolled off screen are no longer in the Tab order — accepted by the audit, the price of building only visible rows — draw all rows again in `render_group`.
 - ASSUMPTION: done in M4.S11: a test for the end of the Changes file lists — M4.S6 also fixed rows cut off under the next group header, seen only on screen; the change in scrollbar position is kept as part of that fix — remove the test to reverse.
+- PLAN: replan M4 — added S12 (F8): tests no longer run a script the test process wrote itself — reproduced, 18 failures in 400 runs with "Text file busy"; it can turn the full gate red at random (AC-7).
+- PLAN: replan M4 — F9 (the side-by-side diff in Changes does not fill its pane) is a follow-up — older than M4, no AC names it, and the fix changes the look.

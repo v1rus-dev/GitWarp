@@ -33,3 +33,6 @@
 ## From the M4 planning
 - ↑/↓ in Changes move the selection without scrolling it into view (`changes_view.rs`, `step_selection`). Older behaviour, kept: scrolling would be a visible change. Fix: `scroll_to_item` with `Nearest` after M4.S6.
 - U7: endless animations redraw at the display rate. A cap (`with_max_fps`) visibly changes the motion: product decision.
+
+## From M4
+- F9 (from M4.S11, older than M4): in Changes the side-by-side diff does not fill its pane: at 1200x800 both halves are about 165 px wide and about 320 px on the right stay empty. Cause, read in code: `render` in `changes_view.rs` takes a fixed 560 px off the window width instead of the space the sidebar and the files column really take, and `split_width` uses the result as the row width. Fix: pass the pane's real width. It changes the look, so it is not part of this mission (AC-7).
