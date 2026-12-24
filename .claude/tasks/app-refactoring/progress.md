@@ -63,3 +63,10 @@
 - Tests: 4 in `ssh.rs`, 1 in `network_ops.rs`, all on temporary files with a fake scanner. With the old logic put back, the ed25519, failed-replace, final-newline and port tests failed. The second scan itself could not be run on the old code (it called `ssh-keyscan` directly); the tests assert one scan and the exact file content.
 - Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (372 passed), `cargo test -p app` (999 passed, 1 ignored), `cargo build -p app`, OpenSSH 10.6.
 - Not verified: Windows and macOS; a real SSH server; the app was not run, so the host-key dialog was not checked on screen (its code is unchanged).
+
+### M1.S9 — Stage parts of a deleted file
+- `status.rs`: `build_patch` writes a deletion only when no line is left; otherwise it writes a modification, so the entry keeps its mode. `diff.rs`: `FileDiff.deleted_file_mode` carries the mode from git's diff header; `100644` is only the fallback.
+- Done beyond the plan: unstaging some lines of a staged new file always failed the same way ("new file depends on old contents"). It is now a modification too.
+- Tests: 4 in `tests/partial_staging.rs`; the symlink and executable round trip is unix only. On the old sources 3 failed; the fourth (every line removes the entry) passes there and guards the kept behaviour.
+- Verified: fmt, clippy `-D warnings` on the workspace, `cargo test -p git-core` (376 passed), `cargo test -p app` (999 passed, 1 ignored), `cargo build -p app`, git 2.56.1.
+- Not verified: Windows and macOS; a git older than 2.56; the app was not run, so the action was not tried on screen.

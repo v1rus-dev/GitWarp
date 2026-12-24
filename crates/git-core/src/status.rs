@@ -1052,6 +1052,9 @@ fn porcelain(repo: &Repo) -> Result<Porcelain> {
 /// complete in the patch, so its unselected changed lines turn into context.
 /// The unselected changed lines of the other side are dropped. A hunk whose
 /// changes all disappeared is left out entirely.
+///
+/// A new or deleted file with lines left on its empty side is written as a
+/// modification: git refuses anything else, and the entry keeps its mode.
 fn build_patch(
     file: &WorkingFile,
     diff: &FileDiff,
@@ -1069,6 +1072,8 @@ fn build_patch(
     let mut body = String::new();
     // Lines the hunks already in the patch add, minus those they remove.
     let mut net = 0i64;
+    // Whether the patch leaves lines on each side.
+    let (mut old_lines, mut new_lines) = (false, false);
     for pick in picks {
         let hunk = diff.hunks.get(pick.hunk)?;
         let mut lines = Vec::new();
@@ -1087,7 +1092,9 @@ fn build_patch(
         }
         let count = |other: char| lines.iter().filter(|(marker, _)| *marker != other).count();
         let (old_count, new_count) = (count('+') as i64, count('-') as i64);
-        let (old_start, new_start) = if file.kind == ChangeKind::Added {
+        old_lines |= old_count > 0;
+        new_lines |= new_count > 0;
+        let (old_start, new_start) = if file.kind == ChangeKind::Added && old_count == 0 {
             (i64::from(hunk.old_start), i64::from(hunk.new_start))
         } else {
             // Only the start on the index side is known. The other one differs
@@ -1120,22 +1127,17 @@ fn build_patch(
         quote_path("a/", old_path),
         quote_path("b/", new_path)
     );
-    match file.kind {
-        ChangeKind::Added => patch.push_str(&format!(
-            "new file mode {}\n",
-            diff.new_file_mode.as_deref().unwrap_or("100644")
-        )),
-        ChangeKind::Deleted => patch.push_str("deleted file mode 100644\n"),
-        _ => {}
+    let mut old_name = quote_path("a/", old_path);
+    let mut new_name = quote_path("b/", new_path);
+    if file.kind == ChangeKind::Added && !old_lines {
+        let mode = diff.new_file_mode.as_deref().unwrap_or("100644");
+        patch.push_str(&format!("new file mode {mode}\n"));
+        old_name = "/dev/null".to_string();
+    } else if file.kind == ChangeKind::Deleted && !new_lines {
+        let mode = diff.deleted_file_mode.as_deref().unwrap_or("100644");
+        patch.push_str(&format!("deleted file mode {mode}\n"));
+        new_name = "/dev/null".to_string();
     }
-    let old_name = match file.kind {
-        ChangeKind::Added => "/dev/null".to_string(),
-        _ => quote_path("a/", old_path),
-    };
-    let new_name = match file.kind {
-        ChangeKind::Deleted => "/dev/null".to_string(),
-        _ => quote_path("b/", new_path),
-    };
     patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
     patch.push_str(&body);
     Some(patch)

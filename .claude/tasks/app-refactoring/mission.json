@@ -219,8 +219,9 @@
       "acceptance": "Staging some lines of a deleted file succeeds and the index holds exactly the remaining lines with the file's old mode (100644 and 100755); staging every line or the whole hunk removes the entry, also for a deleted symlink; unstaging the whole hunk of a staged deletion restores the exact bytes and mode of an executable and of a symlink",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p git-core && cargo test -p app",
       "notes": "crates/git-core/src/status.rs build_patch, crates/git-core/src/diff.rs; tests in crates/git-core/tests/partial_staging.rs, the mode checks unix only. Staging with lines left on the new side: write a modification (no 'deleted file mode' line, '+++ b/<path>'). Otherwise keep the deletion with the mode git's diff header reports; 100644 stays only as the fallback. See 'M1 - found work' in architecture-plan.md",
-      "status": "todo",
-      "model": "session"
+      "status": "done",
+      "model": "session",
+      "attempts": 1
     },
     {
       "id": "M1.S10",

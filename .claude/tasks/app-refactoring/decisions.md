@@ -24,3 +24,5 @@
 - PLAN: replan M1 — added S9 (F1), S10 (F2) and S11 (F3) — found work that AC-1, AC-2 and AC-3 need: a false error when staging lines of a deleted file, a git call open to inherited `GIT_*` variables, an old host key that stays trusted.
 - PLAN: replan M1 — S9 also covers the fixed `100644` mode of deletion patches — same code; it blocks staging a deleted symlink, and unstaging a deletion turns an executable or a symlink into a plain file.
 - PLAN: replan M1 — F4 is a follow-up — it concerns only the speed of one settings page, which no AC covers.
+- DECISION: M1.S9 adds the public field `FileDiff.deleted_file_mode` — alternative: read the mode from the index or HEAD with another git call when staging — remove the field and restore the fixed mode in `build_patch`.
+- ASSUMPTION: done in M1.S9: unstaging some lines of a staged new file writes a modification — it always failed, in the same function and for the same reason as the deleted file — drop the `old_lines` condition in `build_patch`.

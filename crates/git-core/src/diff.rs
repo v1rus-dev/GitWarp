@@ -197,6 +197,8 @@ pub struct FileDiff {
     pub zero_context: bool,
     /// The mode of a new file (`100644`, `100755`, `120000`).
     pub new_file_mode: Option<String>,
+    /// The mode a deleted file had.
+    pub deleted_file_mode: Option<String>,
     pub hunks: Vec<Hunk>,
 }
 
@@ -565,6 +567,8 @@ pub(crate) fn parse_patch_uncapped(raw: &[u8]) -> Result<FileDiff> {
             }
         } else if let (false, Some(mode)) = (in_hunk, line.strip_prefix("new file mode ")) {
             diff.new_file_mode = Some(mode.to_owned());
+        } else if let (false, Some(mode)) = (in_hunk, line.strip_prefix("deleted file mode ")) {
+            diff.deleted_file_mode = Some(mode.to_owned());
         } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
             diff.binary = true;
         } else if let Some(header) = line.strip_prefix("@@ ") {

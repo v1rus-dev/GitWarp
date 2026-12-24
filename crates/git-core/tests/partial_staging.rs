@@ -487,3 +487,101 @@ fn a_diff_that_ignores_whitespace_takes_hunks_but_not_lines() {
         assert_eq!(indexed(d, "a.txt"), b"one\ntwo\nthree\n");
     }
 }
+
+/// The mode `path` has in the index, `None` without an entry.
+fn indexed_mode(dir: &Path, path: &str) -> Option<String> {
+    let entry = String::from_utf8(git(dir, &["ls-files", "--stage", "--", path])).unwrap();
+    entry
+        .split(' ')
+        .next()
+        .map(str::to_owned)
+        .filter(|mode| !mode.is_empty())
+}
+
+#[test]
+fn staging_some_lines_of_a_deleted_file_keeps_the_others() {
+    let cases: [(&str, &[&str], &[u8]); 4] = [
+        ("one\ntwo\nthree\n", &["two"], b"one\nthree\n"),
+        ("one\ntwo\nthree\n", &["one", "three"], b"two\n"),
+        ("one\r\ntwo\r\n", &["one"], b"two\r\n"),
+        ("one\ntwo\nthree", &["two"], b"one\nthree"),
+    ];
+    for (content, picked, left) in cases {
+        for (chmod, mode) in [("--chmod=-x", "100644"), ("--chmod=+x", "100755")] {
+            let (tmp, repo) = repo_with("false");
+            let d = tmp.path();
+            // The mode comes from the index alone, so this runs on every OS.
+            write(d, "a.txt", content);
+            git(d, &["add", chmod, "a.txt"]);
+            git(d, &["commit", "-q", "-m", "one"]);
+            std::fs::remove_file(d.join("a.txt")).unwrap();
+
+            let (file, diff) = unstaged(&repo, "a.txt");
+            repo.stage_selection(&file, &diff, &pick(&diff, picked))
+                .unwrap();
+            assert_eq!(indexed(d, "a.txt"), left);
+            assert_eq!(indexed_mode(d, "a.txt").as_deref(), Some(mode));
+        }
+    }
+}
+
+#[test]
+fn staging_every_line_of_a_deleted_file_removes_the_entry() {
+    for by_line in [false, true] {
+        let (tmp, repo) = changed_file("one\ntwo\n", "");
+        let d = tmp.path();
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+
+        let (file, diff) = unstaged(&repo, "a.txt");
+        let picks = if by_line {
+            pick(&diff, &["one", "two"])
+        } else {
+            [HunkPick::whole(0)]
+        };
+        repo.stage_selection(&file, &diff, &picks).unwrap();
+        assert_eq!(indexed_mode(d, "a.txt"), None);
+    }
+}
+
+#[test]
+fn unstaging_some_lines_of_a_new_file_keeps_the_others() {
+    let (tmp, repo) = repo_with("false");
+    let d = tmp.path();
+    write(d, "a.txt", "one\ntwo\nthree\n");
+    git(d, &["add", "--chmod=+x", "a.txt"]);
+
+    let (file, diff) = staged(&repo, "a.txt", DiffOptions::default());
+    repo.unstage_selection(&file, &diff, &pick(&diff, &["two"]))
+        .unwrap();
+    assert_eq!(indexed(d, "a.txt"), b"one\nthree\n");
+    assert_eq!(indexed_mode(d, "a.txt").as_deref(), Some("100755"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deleted_executable_or_symlink_is_staged_and_unstaged_with_its_mode() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let (tmp, repo) = repo_with("false");
+    let d = tmp.path();
+    write(d, "run.sh", "#!/bin/sh\necho\n");
+    std::fs::set_permissions(d.join("run.sh"), PermissionsExt::from_mode(0o755)).unwrap();
+    symlink("run.sh", d.join("link")).unwrap();
+    commit_all(d);
+    let before = git(d, &["ls-files", "--stage"]);
+
+    for path in ["run.sh", "link"] {
+        std::fs::remove_file(d.join(path)).unwrap();
+        let (file, diff) = unstaged(&repo, path);
+        repo.stage_selection(&file, &diff, &[HunkPick::whole(0)])
+            .unwrap();
+        assert_eq!(indexed_mode(d, path), None);
+    }
+    for path in ["run.sh", "link"] {
+        let (file, diff) = staged(&repo, path, DiffOptions::default());
+        repo.unstage_selection(&file, &diff, &[HunkPick::whole(0)])
+            .unwrap();
+    }
+    // The same blob ids mean the same bytes.
+    assert_eq!(git(d, &["ls-files", "--stage"]), before);
+}
