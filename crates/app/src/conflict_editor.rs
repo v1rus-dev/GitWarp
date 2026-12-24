@@ -49,6 +49,8 @@ const ROW: f32 = 24.;
 const GUTTER: f32 = 44.;
 const BASE_WIDTH: f32 = 260.;
 
+// ───────────────────────────── view state ─────────────────────────────
+
 enum Load {
     Loading,
     Failed(String),

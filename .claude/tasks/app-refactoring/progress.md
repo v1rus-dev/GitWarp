@@ -365,3 +365,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py a8acebc`: all gains are visibility words, `mod`/`use` lines with their names, module comments and punctuation of these; the only loss is one `[`sidebar_nodes`]` doc link, now `sidebar_nodes_with`.
 - Verified by the main session: line comparison of the old file with the four new ones ignoring visibility (only imports and module docs differ); fmt, clippy `-D warnings`, `cargo test -p app` (1132 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: Windows and macOS.
+
+### M5.S5 — Move the conflict model out of the editor
+- `2cccac3`: `box_style` is a free function in `conflict_editor.rs`. `e4d7efb`: pure model in `conflict_editor/model.rs`; all 24 tests in that module's `tests.rs` were model tests and moved to `conflict_editor/model/tests.rs`. A third commit puts the `view state` heading back into the parent.
+- `m5-moved.py 2cccac3 e4d7efb`: gains are 25 `pub(super)`, `mod`/`use` lines with their names, `super::ROW`, the new module comment of `model.rs` and the reworded one of the parent; the only loss besides that wording is the `pure model` section heading.
+- Verified by the main session: diff of the `box_style` commit; line comparison of the old file with the two new ones ignoring visibility (only imports, `mod model` and module comments differ); fmt, clippy `-D warnings`, `cargo test -p app` (1132 passed, 1 ignored), `m5-tests.sh`; no `gpui`/`ui` import in `model.rs` (`ui::TextArea` only in a doc comment).
+- Not verified: Windows and macOS.

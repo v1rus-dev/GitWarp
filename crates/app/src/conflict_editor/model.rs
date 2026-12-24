@@ -443,8 +443,6 @@ fn conflict_ranges(conflict: &TextConflict) -> Vec<(Range<usize>, Range<usize>, 
         .collect()
 }
 
-// ───────────────────────────── view state ─────────────────────────────
-
 /// A conflict that has no lines to merge: only a whole side can be kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Whole {
