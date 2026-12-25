@@ -223,16 +223,21 @@ impl RepositoryView {
             self.show_ref_dialog(kind, None, window, cx);
             return;
         }
-        if let Some(extras) = self.sidebar_extras.as_ref() {
-            let remote = network_ops::default_remote_of(&extras.remotes).map(str::to_owned);
-            self.show_ref_dialog(kind, remote, window, cx);
+        let cached = self
+            .sidebar_extras
+            .as_ref()
+            .and_then(|extras| network_ops::default_remote_of(&extras.remotes))
+            .map(str::to_owned);
+        if cached.is_some() {
+            self.show_ref_dialog(kind, cached, window, cx);
             return;
         }
         let Ok(git) = self.git.clone() else {
             self.show_ref_dialog(kind, None, window, cx);
             return;
         };
-        // The lists are not loaded yet: ask git off the UI thread.
+        // The lists are not loaded yet, or are empty, as after a failed read:
+        // ask git off the UI thread.
         let generation = self.ref_dialog_generation;
         let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {

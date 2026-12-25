@@ -869,6 +869,16 @@ impl ChangesView {
         if generation != self.diff_generation {
             return;
         }
+        // Picks are positions in the shown hunks: in other hunks they would
+        // mark, and stage, lines the user did not choose.
+        let same_hunks = match (&self.diff, &result) {
+            (DiffState::Loaded(old), Ok(new)) => old.diff.hunks == new.diff.hunks,
+            _ => false,
+        };
+        if !same_hunks {
+            self.picked.clear();
+            self.pick_anchor = None;
+        }
         self.diff = match result {
             Ok(data) => DiffState::Loaded(Arc::new(data)),
             Err(error) => DiffState::Failed(error),

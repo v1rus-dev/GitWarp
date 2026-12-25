@@ -3360,6 +3360,22 @@ fn the_tag_dialog_waits_for_the_remote_while_the_lists_load(cx: &mut gpui::TestA
     assert_eq!(offered_remote(&cx, &view).as_deref(), Some("origin"));
 }
 
+/// A failed `git remote` read leaves an empty list behind, so an empty list
+/// does not prove that there is no remote.
+#[gpui::test]
+fn the_tag_dialog_asks_git_when_the_cached_list_is_empty(cx: &mut gpui::TestAppContext) {
+    let (_repo, mut cx, view) = open_tag_repo("tag-empty-remotes", cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let extras = view.sidebar_extras.as_mut().expect("the lists loaded");
+            extras.remotes.clear();
+            open_tag_dialog(view, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(offered_remote(&cx, &view).as_deref(), Some("origin"));
+}
+
 #[gpui::test]
 fn a_late_remote_does_not_cover_another_dialog(cx: &mut gpui::TestAppContext) {
     let (_repo, mut cx, view) = open_tag_repo("tag-under-dialog", cx);

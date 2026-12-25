@@ -1658,6 +1658,54 @@ fn stages_a_picked_line(cx: &mut gpui::TestAppContext) {
     assert!(!cached.contains("+line two"), "{cached}");
 }
 
+/// A quiet refresh keeps picked lines only while the diff is the same: in
+/// another diff the same positions are other lines.
+#[gpui::test]
+fn a_changed_diff_drops_the_picked_lines(cx: &mut gpui::TestAppContext) {
+    let repo = crate::test_support::TempRepo::new("changes-stale-picks");
+    let mut original = String::new();
+    for line in 1..=20 {
+        original.push_str(&format!("line {line}\n"));
+    }
+    write(repo.path(), "a.txt", &original);
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "one"]);
+    write(
+        repo.path(),
+        "a.txt",
+        &original.replace("line 2\n", "line two\n"),
+    );
+
+    let (mut cx, view) = open_changes(&repo, cx);
+    view.update(&mut cx, |view, cx| {
+        let data = view.diff_data().expect("the diff loaded");
+        let row = data
+            .rows
+            .iter()
+            .find(|row| row.text == "line two")
+            .expect("the added line");
+        view.toggle_pick(row.hunk.unwrap(), row.line.unwrap(), false, cx);
+        view.refresh_quiet(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |view, _| assert_eq!(view.picked.len(), 1));
+
+    // As many added and deleted lines as before: the status compares equal.
+    write(
+        repo.path(),
+        "a.txt",
+        &original.replace("line 10\n", "line ten\n"),
+    );
+    view.update(&mut cx, |view, cx| view.refresh_quiet(cx));
+    cx.run_until_parked();
+    view.read_with(&cx, |view, _| {
+        let data = view.diff_data().expect("the diff reloaded");
+        assert!(data.rows.iter().any(|row| row.text == "line ten"));
+        assert!(view.picked.is_empty());
+        assert_eq!(view.pick_anchor, None);
+    });
+}
+
 /// Ctrl+Enter in the message editor reaches the view root and commits.
 #[gpui::test]
 fn ctrl_enter_commits_from_the_message_editor(cx: &mut gpui::TestAppContext) {
