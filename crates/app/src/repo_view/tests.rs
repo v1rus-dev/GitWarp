@@ -14,7 +14,7 @@ use crate::repo_watch::WatchSignal;
 use crate::test_support::{commit_file as commit, run_git, set_settings};
 use crate::wake;
 use git_core::CommitDetails;
-use gpui::px;
+use gpui::{px, Point};
 use std::time::SystemTime;
 use ui::metrics::DOCK_HEADER;
 
