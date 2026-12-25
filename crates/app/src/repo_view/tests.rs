@@ -1,5 +1,9 @@
 use super::layout::{label_extra_width, TOOLBAR_LABELS};
+use super::network::{
+    error_dialog_remedy, first_fetch_delay, follow_with_push, BACKGROUND_FETCH_FIRST, NETWORK_POLL,
+};
 use super::*;
+use crate::network_service::{JobOrigin, NetworkService};
 use crate::test_support::{commit_file as commit, run_git, set_settings};
 use git_core::CommitDetails;
 use gpui::px;
