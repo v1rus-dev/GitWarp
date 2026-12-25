@@ -95,9 +95,14 @@ pub fn ssh_target(url: &str) -> Option<SshTarget> {
     })
 }
 
-/// A leading `-` would reach `ssh-keyscan` as an option.
+/// A leading `-` would reach `ssh-keyscan` as an option. The other characters
+/// have a meaning in its input or in `known_hosts`: `a,b` would approve the key
+/// of `a` for `b` too. No real host has them; `ssh` itself then fails to
+/// resolve the name.
 fn usable_host(host: &str) -> bool {
-    !host.is_empty() && !host.starts_with('-')
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host.contains(|c: char| c.is_whitespace() || c.is_control() || ",*?!#@|".contains(c))
 }
 
 /// `host` or `[host]:port`, the form `ssh-keygen` and `known_hosts` use.
@@ -143,14 +148,18 @@ fn check_host_key_in(
             };
         }
     };
-    let keys = fingerprints(&scan);
     if known.is_empty() {
-        return Ok(HostKeyStatus::Unknown { keys });
+        return Ok(HostKeyStatus::Unknown {
+            keys: fingerprints(&scan),
+        });
     }
     if key_lines(&scan).any(|line| known.iter().any(|key| line.contains(key))) {
         Ok(HostKeyStatus::Known)
     } else {
-        Ok(HostKeyStatus::Changed { old, new: keys })
+        Ok(HostKeyStatus::Changed {
+            old,
+            new: fingerprints(&scan),
+        })
     }
 }
 
@@ -1199,6 +1208,18 @@ mod tests {
         assert_eq!(ssh_target("-fhosts:repo.git"), None);
         assert_eq!(ssh_target("git@-fhosts:repo.git"), None);
         assert_eq!(ssh_target("ssh://-fhosts/repo.git"), None);
+    }
+
+    /// `ssh-keyscan` contacts the first name of `a,b` and prints the key for
+    /// both, so trusting it would also trust the key for `b`.
+    #[test]
+    fn a_host_that_names_other_hosts_is_not_a_target() {
+        assert_eq!(ssh_target("ssh://evil.example,github.com/x/y.git"), None);
+        assert_eq!(ssh_target("git@evil.example,github.com:x/y.git"), None);
+        assert_eq!(ssh_target("ssh://evil.example,*/x/y.git"), None);
+        assert_eq!(ssh_target("ssh://*.example/x/y.git"), None);
+        assert_eq!(ssh_target("ssh://a.example b.example/x/y.git"), None);
+        assert!(ssh_target("ssh://[2001:db8::1]:22/x/y.git").is_some());
     }
 
     #[test]

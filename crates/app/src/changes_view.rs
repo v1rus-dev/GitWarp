@@ -378,7 +378,7 @@ impl ChangesView {
             return;
         };
         // A list takes no focus once it is emptied or the selection has moved
-        // to another group: its keys would act there.
+        // to another file: its keys would act there.
         let status = self.status();
         if !self.selection_moved
             && SIDES.into_iter().any(|side| {
@@ -658,17 +658,24 @@ impl ChangesView {
             }
         };
         let wanted = self.wanted.take();
-        let previous_side = previous.as_ref().map(|(side, _)| *side);
+        let kept = |selection: Selection| {
+            previous.as_ref().is_none_or(|(side, path)| {
+                selection.side == *side
+                    && locate(&status, *side, path).is_some_and(|old| old.index == selection.index)
+            })
+        };
         let selection = wanted
             .and_then(|path| locate(&status, Side::Unstaged, &path))
-            .or_else(|| previous.and_then(|(side, path)| locate(&status, side, &path)))
+            .or_else(|| {
+                let (side, path) = previous.as_ref()?;
+                locate(&status, *side, path)
+            })
             .or_else(|| {
                 SIDES.into_iter().find_map(|side| {
                     (!files_of(&status, side).is_empty()).then_some(Selection { side, index: 0 })
                 })
             });
-        self.selection_moved =
-            previous_side.is_some_and(|side| selection.is_some_and(|new| new.side != side));
+        self.selection_moved = selection.is_some_and(|new| !kept(new));
         self.selection = selection;
         self.picked.clear();
         self.pick_anchor = None;

@@ -595,7 +595,12 @@ impl RepositoryView {
                 self.refresh_quiet_with(hosting_status::INTERNAL_RELOAD, cx);
             }
         }
-        self.rebaseline_fingerprint(cx);
+        // An outside change is no reason to take a new baseline: the one its
+        // check read is older than the reload above, so whatever changes in the
+        // meantime still differs from it.
+        if cause == Cause::App {
+            self.rebaseline_fingerprint(cx);
+        }
         cx.notify();
     }
 

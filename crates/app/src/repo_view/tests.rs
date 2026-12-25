@@ -3567,6 +3567,43 @@ fn a_silent_background_fetch_is_cancelled(cx: &mut gpui::TestAppContext) {
     assert_eq!(commit_count(&view, &cx), 2);
 }
 
+/// A fetch the user started recovers from a dead connection too: it held the
+/// watcher signals and kept every other job from starting.
+#[cfg(unix)]
+#[gpui::test]
+fn a_silent_fetch_of_the_user_is_cancelled(cx: &mut gpui::TestAppContext) {
+    let repo = crate::test_support::TempRepo::new("user-fetch-stall");
+    commit(repo.path(), "a.txt", "one\n");
+    run_git(repo.path(), &["remote", "add", "origin", "../nowhere"]);
+    let (mut cx, view) = open_repo_view(&repo, cx);
+    let started = repo.path().join(".git/fetch-started");
+    use_scripted_git(
+        repo.path(),
+        &view,
+        &mut cx,
+        &format!(": > '{}'\nexec sleep 30", started.display()),
+    );
+
+    let before = Instant::now();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.network_stall_limit = Duration::from_secs(3);
+            view.fetch_remotes(window, cx);
+            assert!(view.network.is_some());
+        })
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(NETWORK_POLL * 2);
+    cx.run_until_parked();
+
+    assert!(started.exists(), "the fetch was not run");
+    assert!(
+        before.elapsed() < Duration::from_secs(25),
+        "the fetch ran until git ended by itself"
+    );
+    assert!(view.read_with(&cx, |view, _| view.network.is_none()));
+}
+
 /// The limit is on silence, not on the length of the whole fetch.
 #[cfg(unix)]
 #[gpui::test]
@@ -3691,6 +3728,47 @@ fn checks_in_a_row_do_not_pile_up_fingerprint_reads(cx: &mut gpui::TestAppContex
     assert_eq!(commit_count(&view, &cx), 2);
     view.read_with(&cx, |view, _| {
         assert!(!view.check_reading && !view.check_again && !view.check_wanted);
+    });
+}
+
+/// The reload after an outside change must not record a newer state than the
+/// one the check read: a change made meanwhile would never be noticed.
+#[gpui::test]
+fn a_change_during_an_outside_reload_is_not_swallowed(cx: &mut gpui::TestAppContext) {
+    let repo = crate::test_support::TempRepo::new("check-swallow");
+    commit(repo.path(), "a.txt", "one\n");
+    let (mut cx, view) = open_repo_view(&repo, cx);
+    outside_commit(repo.path());
+    let read = view.read_with(&cx, |view, _| {
+        read_fingerprint(view.git.clone().unwrap(), &view.root).expect("a fingerprint")
+    });
+
+    view.update(&mut cx, |view, cx| {
+        let (check, baseline) = (view.check_generation, view.fingerprint_generation);
+        view.apply_check(read.clone(), check, baseline, false, cx);
+    });
+    // The reload is on its way: a second commit lands now.
+    outside_commit(repo.path());
+    cx.run_until_parked();
+
+    assert!(view.read_with(&cx, |view, _| view.fingerprint == Some(read)));
+}
+
+/// Until the watcher runs nothing reports a change, so its start looks once.
+#[gpui::test]
+fn changes_made_while_the_watcher_starts_appear(cx: &mut gpui::TestAppContext) {
+    let repo = crate::test_support::TempRepo::new("watcher-start-gap");
+    commit(repo.path(), "a.txt", "one\n");
+    let (mut cx, view) = open_repo_view(&repo, cx);
+    outside_commit(repo.path());
+    std::fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+
+    view.update(&mut cx, |view, cx| view.watcher_started(false, cx));
+    cx.run_until_parked();
+
+    assert_eq!(commit_count(&view, &cx), 2);
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(view.changes.read(cx).dirty_count(), 1);
     });
 }
 

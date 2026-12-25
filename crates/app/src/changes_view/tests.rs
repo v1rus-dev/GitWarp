@@ -821,6 +821,32 @@ fn space_twice_on_the_last_row_stages_it_once(cx: &mut gpui::TestAppContext) {
     });
 }
 
+/// The focused last row is deleted outside the app: the selection falls back to
+/// another file of the group, which Space must not stage.
+#[gpui::test]
+fn space_after_the_focused_row_vanished_stages_nothing(cx: &mut gpui::TestAppContext) {
+    let repo = crate::test_support::TempRepo::new("changes-space-vanished");
+    write(repo.path(), "base.txt", "base\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+    write(repo.path(), "a.txt", "a\n");
+    write(repo.path(), "b.txt", "b\n");
+    let (mut cx, view) = open_changes(&repo, cx);
+    let row = cx.debug_bounds("changes-unstaged-1").expect("the row");
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    std::fs::remove_file(repo.path().join("b.txt")).unwrap();
+    view.update(&mut cx, |view, cx| view.refresh_quiet(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+
+    view.update(&mut cx, |view, _| {
+        assert_eq!((view.unstaged_count(), view.staged_count()), (1, 0));
+    });
+}
+
 #[gpui::test]
 fn space_twice_on_the_only_file_stages_it_once(cx: &mut gpui::TestAppContext) {
     let repo = crate::test_support::TempRepo::new("changes-space-only-file");
@@ -1673,7 +1699,7 @@ fn a_changed_diff_drops_the_picked_lines(cx: &mut gpui::TestAppContext) {
     write(
         repo.path(),
         "a.txt",
-        &original.replace("line 2\n", "line two\n"),
+        original.replace("line 2\n", "line two\n"),
     );
 
     let (mut cx, view) = open_changes(&repo, cx);
@@ -1694,7 +1720,7 @@ fn a_changed_diff_drops_the_picked_lines(cx: &mut gpui::TestAppContext) {
     write(
         repo.path(),
         "a.txt",
-        &original.replace("line 10\n", "line ten\n"),
+        original.replace("line 10\n", "line ten\n"),
     );
     view.update(&mut cx, |view, cx| view.refresh_quiet(cx));
     cx.run_until_parked();

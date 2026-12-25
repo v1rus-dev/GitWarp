@@ -82,7 +82,7 @@ use layout::{
 };
 use network::{
     background_fetch_enabled, ci_status_enabled, fetch_due, NetworkActivity,
-    BACKGROUND_FETCH_STALL_LIMIT,
+    BACKGROUND_FETCH_STALL_LIMIT, NETWORK_STALL_LIMIT,
 };
 use ref_actions::{Cause, RefChange};
 use sidebar_pane::SidebarKey;
@@ -305,6 +305,8 @@ pub struct RepositoryView {
     background_fetch_running: bool,
     /// How long a background fetch may stay silent; tests shorten it.
     background_fetch_stall_limit: Duration,
+    /// [`NETWORK_STALL_LIMIT`], shorter in tests.
+    network_stall_limit: Duration,
     /// The project's bulk Fetch / Pull / Push works on this repository: the
     /// watcher holds its flushes, like for the view's own network job.
     bulk_running: bool,
@@ -741,6 +743,7 @@ impl RepositoryView {
             background_fetch_task: None,
             background_fetch_running: false,
             background_fetch_stall_limit: BACKGROUND_FETCH_STALL_LIMIT,
+            network_stall_limit: NETWORK_STALL_LIMIT,
             bulk_running: false,
             fingerprint: None,
             fingerprint_generation: 0,
@@ -785,6 +788,7 @@ impl RepositoryView {
         view
     }
 
+    /// Gives the view its project, or takes it away. The first time a project
     /// is set the file watcher waits for [`WATCH_SETTLE`].
     pub(crate) fn set_project(&mut self, chrome: Option<ProjectChrome>, cx: &mut Context<Self>) {
         let first = self.project.is_none() && chrome.is_some();
@@ -823,6 +827,7 @@ impl RepositoryView {
         }
     }
 
+    /// Prefixes a job's toast with the repository name while the view is
     /// parked, so the message is not taken for the visible repository's.
     fn job_toast_text(&self, text: String) -> String {
         if self.active {

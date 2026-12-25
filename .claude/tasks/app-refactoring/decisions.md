@@ -99,3 +99,9 @@
 - ASSUMPTION: M5 moves code verbatim with a script instead of Edit/Write; hand-written changes still use Edit — retyping about 11,000 lines of tests and 8,000 lines of code can change them silently — ask for Edit-only moves to reverse.
 - ASSUMPTION: moves are proved by two helpers in `audit/`: `m5-tests.sh` (no test of the start of M5 is gone; part of each step's check) and `m5-moved.py` (token balance between two commits; read by the session) — the test suite alone does not notice a lost test — delete them after the mission.
 - PLAN: replan M5 — no new steps; F10 (the Changes diff scrollbar thumb is drawn late after an outside edit) is a follow-up — older than M4 and not caused by the split, no AC names it, and the fix is in the shared scrollbar of `ui`.
+
+## Final review
+- ASSUMPTION: a fetch or pull the user started is cancelled after 15 minutes without output and reports a timeout — it blocked other jobs and outside changes for as long as ssh hung (AC-4); longer than the 10 minutes git's prompts wait; pushes and submodule updates are left alone — change `NETWORK_STALL_LIMIT` in `repo_view/network.rs`.
+- ASSUMPTION: picked diff lines are dropped when the diff changes under them — kept positions could stage lines nobody chose (AC-2) — remap the picks by content in `ChangesView::set_diff`.
+- ASSUMPTION: a reload for an outside change takes no new baseline, and the watcher's start looks for changes once — changes made in those moments were lost (AC-1, AC-4) — restore the call in `after_ref_change_with`; drop `watcher_started`.
+- ASSUMPTION: an SSH host with a comma, wildcard, space or the like gets no key dialog — approving `a,b` would trust the key for `b` too (AC-2); ssh cannot resolve such a name — `usable_host` in `ssh.rs`.

@@ -134,7 +134,6 @@ impl RepositoryView {
         self.fetch_on_activation(cx);
     }
 
-    /// Gives the view its project, or takes it away. The first time a project
     /// Counts a reload of History or Changes that changed something visible.
     pub(super) fn note_reload(&mut self, cx: &App) {
         let history = self.history.read(cx);
@@ -280,7 +279,6 @@ impl RepositoryView {
             && !self.changes.read(cx).has_draft(cx)
     }
 
-    /// Prefixes a job's toast with the repository name while the view is
     /// Reads the repository's fingerprint off the UI thread and reloads the
     /// parts [`decide_reload`] names when it differs from the last known one.
     /// While the app itself is changing refs or talking to a remote the check
@@ -354,7 +352,7 @@ impl RepositoryView {
     /// Handles the fingerprint a check read, given the generations when it
     /// started. `repeats` says that another check follows this one. Returns
     /// whether it has asked for another check itself.
-    fn apply_check(
+    pub(super) fn apply_check(
         &mut self,
         new: Fingerprint,
         generation: u64,
@@ -478,15 +476,16 @@ impl RepositoryView {
         });
         cx.spawn(async move |this, cx| {
             let result = started.await;
-            this.update(cx, |view, _| {
+            this.update(cx, |view, cx| {
                 if generation != view.watch_generation {
                     return;
                 }
                 match result {
                     Ok(watcher) => {
                         log::info!("file watcher started ({:?} mode)", watcher.mode());
-                        view.watch_reduced = watcher.mode() == WatchMode::Reduced;
+                        let reduced = watcher.mode() == WatchMode::Reduced;
                         view.watcher = Some(watcher);
+                        view.watcher_started(reduced, cx);
                     }
                     Err(error) => {
                         log::warn!("file watcher not started, relying on window focus: {error}");
@@ -499,6 +498,14 @@ impl RepositoryView {
         // Every sender lives in the start future or the watcher's sink: once they are gone
         // (the start failed or the watcher was dropped) the drain ends.
         self.watch_task = Some(Self::drain_watch_signals(rx, cx));
+    }
+
+    /// Looks for outside changes once: starting takes a while in a large work
+    /// tree, and what changed meanwhile has been reported by nobody.
+    pub(super) fn watcher_started(&mut self, reduced: bool, cx: &mut Context<Self>) {
+        self.watch_reduced = reduced;
+        self.catch_up.status = true;
+        self.check_external_changes(cx);
     }
 
     /// Hands the watcher's signals to [`Self::on_watch_signal`] as they arrive,
@@ -615,6 +622,8 @@ impl RepositoryView {
         if kinds.contains(Kinds::RESCAN) {
             // The backend lost events: everything may have changed.
             self.after_ref_change_with(RefChange::History, true, Cause::Outside, cx);
+            // Not read by a check, so the baseline is still the old one.
+            self.rebaseline_fingerprint(cx);
             return;
         }
         if kinds.intersects(Kinds::STASH | Kinds::CONFIG) {

@@ -69,6 +69,10 @@ pub(super) const BACKGROUND_FETCH_FIRST: Duration = Duration::from_secs(3);
 /// none of them and prints nothing for a remote until it is done: a shorter
 /// limit would cut healthy downloads on every try.
 pub(super) const BACKGROUND_FETCH_STALL_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// A fetch or pull the user started is cancelled after this long without
+/// output: while it runs, outside changes are held and no other job starts. It
+/// is longer than git's prompts wait for an answer, because git is silent then.
+pub(super) const NETWORK_STALL_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How long a view that is shown again waits for its first background fetch:
 /// the time left of the interval since its last fetch, but never less than
 /// [`BACKGROUND_FETCH_FIRST`]. A view that never fetched waits just that.
@@ -363,21 +367,38 @@ impl RepositoryView {
 
         let (tx, rx) = mpsc::channel();
         let worker_job = job.clone();
+        // Only jobs that are safe to stop: a cut push leaves its result unknown.
+        let stall_limit = matches!(
+            job,
+            Job::Fetch(_) | Job::Pull | Job::FetchPullRequest { .. }
+        )
+        .then_some(self.network_stall_limit);
         cx.background_executor()
             .spawn(async move {
                 // The job's accounts stay registered until the job ended.
                 let _guard = guard;
-                let result = Repo::open(git, &root).and_then(|repo| {
-                    worker_job.run(
-                        &repo,
-                        &context,
-                        &asker,
-                        &git_core::network::CancelToken::new(),
-                        |progress| {
-                            let _ = tx.send(NetworkEvent::Progress(progress));
-                        },
-                    )
+                let cancel = git_core::network::CancelToken::new();
+                let output = stall_limit.map(|limit| stall::watch(limit, cancel.clone()));
+                let mut result = Repo::open(git, &root).and_then(|repo| {
+                    worker_job.run(&repo, &context, &asker, &cancel, |progress| {
+                        if let Some(output) = &output {
+                            // Fails only once the watchdog has given up.
+                            let _ = output.send(());
+                        }
+                        let _ = tx.send(NetworkEvent::Progress(progress));
+                    })
                 });
+                // Nobody else holds this token, so the user did not cancel.
+                if cancel.is_cancelled() {
+                    if let Err(Error::Cancelled { command }) = result {
+                        result = Err(Error::Git {
+                            command,
+                            code: None,
+                            stderr: "operation timed out: git printed nothing for too long"
+                                .to_owned(),
+                        });
+                    }
+                }
                 let _ = tx.send(NetworkEvent::Done(result));
             })
             .detach();
