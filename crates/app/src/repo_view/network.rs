@@ -70,9 +70,22 @@ pub(super) const BACKGROUND_FETCH_FIRST: Duration = Duration::from_secs(3);
 /// limit would cut healthy downloads on every try.
 pub(super) const BACKGROUND_FETCH_STALL_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// A fetch or pull the user started is cancelled after this long without
-/// output: while it runs, outside changes are held and no other job starts. It
-/// is longer than git's prompts wait for an answer, because git is silent then.
-pub(super) const NETWORK_STALL_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// output: while it runs, outside changes are held and no other job starts. Git
+/// is silent while it waits for an answer, up to 10 minutes for each prompt, so
+/// this leaves time for a few of them in a row.
+pub(super) const NETWORK_STALL_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// The error of a job that [`stall::watch`] cancelled: the user did not.
+pub(super) fn stalled(error: Error) -> Error {
+    match error {
+        Error::Cancelled { command } => Error::Git {
+            command,
+            code: None,
+            stderr: "operation timed out: git printed nothing for too long".to_owned(),
+        },
+        other => other,
+    }
+}
+
 /// How long a view that is shown again waits for its first background fetch:
 /// the time left of the interval since its last fetch, but never less than
 /// [`BACKGROUND_FETCH_FIRST`]. A view that never fetched waits just that.
@@ -390,14 +403,7 @@ impl RepositoryView {
                 });
                 // Nobody else holds this token, so the user did not cancel.
                 if cancel.is_cancelled() {
-                    if let Err(Error::Cancelled { command }) = result {
-                        result = Err(Error::Git {
-                            command,
-                            code: None,
-                            stderr: "operation timed out: git printed nothing for too long"
-                                .to_owned(),
-                        });
-                    }
+                    result = result.map_err(stalled);
                 }
                 let _ = tx.send(NetworkEvent::Done(result));
             })

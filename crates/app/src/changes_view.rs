@@ -234,6 +234,9 @@ pub struct ChangesView {
     /// The last status read moved the selection to another group, so a row
     /// that is gone must not leave the row keys on its old list.
     selection_moved: bool,
+    /// The selected file is gone and another one was selected in its place.
+    /// Space does nothing until the user selects a file.
+    selection_replaced: bool,
     diff: DiffState,
     diff_generation: u64,
     /// The running diff or conflict read. Replacing or dropping it cancels a
@@ -324,6 +327,7 @@ impl ChangesView {
             reads: 0,
             selection: None,
             selection_moved: false,
+            selection_replaced: false,
             diff: DiffState::Empty,
             diff_generation: 0,
             diff_task: None,
@@ -664,6 +668,7 @@ impl ChangesView {
                     && locate(&status, *side, path).is_some_and(|old| old.index == selection.index)
             })
         };
+        let mut replaced = false;
         let selection = wanted
             .and_then(|path| locate(&status, Side::Unstaged, &path))
             .or_else(|| {
@@ -671,11 +676,14 @@ impl ChangesView {
                 locate(&status, *side, path)
             })
             .or_else(|| {
+                replaced = previous.is_some();
                 SIDES.into_iter().find_map(|side| {
                     (!files_of(&status, side).is_empty()).then_some(Selection { side, index: 0 })
                 })
             });
-        self.selection_moved = selection.is_some_and(|new| !kept(new));
+        let kept = selection.is_none_or(kept);
+        self.selection_moved = !kept;
+        self.selection_replaced = replaced || (self.selection_replaced && kept);
         self.selection = selection;
         self.picked.clear();
         self.pick_anchor = None;
@@ -775,6 +783,7 @@ impl ChangesView {
     /// Selects a file row and loads its diff.
     fn select(&mut self, side: Side, index: usize, cx: &mut Context<Self>) {
         let selection = Selection { side, index };
+        self.selection_replaced = false;
         if self.selection == Some(selection) {
             return;
         }
@@ -1061,6 +1070,9 @@ impl ChangesView {
     /// Space on a file row: stages the selected unstaged file, or unstages the
     /// selected staged one.
     fn stage_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selection_replaced {
+            return;
+        }
         if let Some(selection) = self.selection {
             self.stage_file(selection.side, selection.index, cx);
         }

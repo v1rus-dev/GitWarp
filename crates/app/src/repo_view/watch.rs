@@ -504,7 +504,10 @@ impl RepositoryView {
     /// tree, and what changed meanwhile has been reported by nobody.
     pub(super) fn watcher_started(&mut self, reduced: bool, cx: &mut Context<Self>) {
         self.watch_reduced = reduced;
-        self.catch_up.status = true;
+        self.catch_up = CatchUp {
+            lists: true,
+            status: true,
+        };
         self.check_external_changes(cx);
     }
 
@@ -622,8 +625,8 @@ impl RepositoryView {
         if kinds.contains(Kinds::RESCAN) {
             // The backend lost events: everything may have changed.
             self.after_ref_change_with(RefChange::History, true, Cause::Outside, cx);
-            // Not read by a check, so the baseline is still the old one.
-            self.rebaseline_fingerprint(cx);
+            // The baseline stays the old one: at worst the next check reloads
+            // once more, while a new one could already hold an unseen change.
             return;
         }
         if kinds.intersects(Kinds::STASH | Kinds::CONFIG) {

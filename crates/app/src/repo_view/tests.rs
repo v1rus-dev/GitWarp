@@ -3604,6 +3604,13 @@ fn a_silent_fetch_of_the_user_is_cancelled(cx: &mut gpui::TestAppContext) {
     assert!(view.read_with(&cx, |view, _| view.network.is_none()));
 }
 
+#[test]
+fn a_stalled_job_reports_a_host_that_did_not_answer() {
+    let error = super::network::stalled(git_core::Error::Cancelled { command: "fetch" });
+    let text = network_ops::friendly_error(&error);
+    assert!(text.contains("did not answer"), "{text}");
+}
+
 /// The limit is on silence, not on the length of the whole fetch.
 #[cfg(unix)]
 #[gpui::test]

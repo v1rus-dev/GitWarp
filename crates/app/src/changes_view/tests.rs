@@ -847,6 +847,53 @@ fn space_after_the_focused_row_vanished_stages_nothing(cx: &mut gpui::TestAppCon
     });
 }
 
+/// A file that takes the place of a vanished one keeps the row's focus, so no
+/// focus is lost; Space must still not stage the file selected instead, not
+/// even after one more refresh.
+#[gpui::test]
+fn space_after_a_focused_middle_row_vanished_stages_nothing(cx: &mut gpui::TestAppContext) {
+    let repo = crate::test_support::TempRepo::new("changes-space-middle");
+    write(repo.path(), "base.txt", "base\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(repo.path(), name, "x\n");
+    }
+    let (mut cx, view) = open_changes(&repo, cx);
+    let row = cx.debug_bounds("changes-unstaged-1").expect("the row");
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    std::fs::remove_file(repo.path().join("b.txt")).unwrap();
+    for name in ["d.txt", "e.txt"] {
+        write(repo.path(), name, "x\n");
+        view.update(&mut cx, |view, cx| view.refresh_quiet(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        view.update(&mut cx, |view, _| assert_eq!(view.staged_count(), 0));
+    }
+
+    // A file the user picks again takes the key.
+    let row = cx.debug_bounds("changes-unstaged-0").expect("the row");
+    cx.simulate_click(row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    view.update(&mut cx, |view, _| assert_eq!(view.staged_count(), 1));
+}
+
+#[gpui::test]
+fn space_after_a_row_out_of_view_vanished_stages_nothing(cx: &mut gpui::TestAppContext) {
+    let (repo, mut cx, view) = click_and_scroll_away("changes-space-vanished-offscreen", cx);
+    std::fs::remove_file(repo.path().join("u000.txt")).unwrap();
+    view.update(&mut cx, |view, cx| view.refresh_quiet(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    view.update(&mut cx, |view, _| assert_eq!(view.staged_count(), 0));
+}
+
 #[gpui::test]
 fn space_twice_on_the_only_file_stages_it_once(cx: &mut gpui::TestAppContext) {
     let repo = crate::test_support::TempRepo::new("changes-space-only-file");
