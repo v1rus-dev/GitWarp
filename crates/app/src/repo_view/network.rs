@@ -10,7 +10,8 @@ use git_core::network::{FetchOptions, Progress};
 use git_core::{Error, Head, Repo};
 use ui::toast;
 
-use super::{ref_snapshot, RepositoryView};
+use super::watch::ref_snapshot;
+use super::RepositoryView;
 use crate::error_dialog::{self, ErrorAction, KnownError};
 use crate::network_ops::{self, Job};
 use crate::network_service::{JobOrigin, NetworkService};

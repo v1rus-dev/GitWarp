@@ -2,11 +2,18 @@ use super::layout::{label_extra_width, TOOLBAR_LABELS};
 use super::network::{
     error_dialog_remedy, first_fetch_delay, follow_with_push, BACKGROUND_FETCH_FIRST, NETWORK_POLL,
 };
+use super::watch::{
+    check_outcome, check_start, decide_reload, read_fingerprint, CheckOutcome, CheckStart,
+    ReloadDecision, WATCH_FLUSH,
+};
 use super::*;
 use crate::network_service::{JobOrigin, NetworkService};
+use crate::repo_watch::WatchSignal;
 use crate::test_support::{commit_file as commit, run_git, set_settings};
+use crate::wake;
 use git_core::CommitDetails;
 use gpui::px;
+use std::time::SystemTime;
 use ui::metrics::DOCK_HEADER;
 
 #[test]
