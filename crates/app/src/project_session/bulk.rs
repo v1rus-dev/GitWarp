@@ -62,12 +62,7 @@ impl ProjectSession {
     }
 
     /// Starts the repositories whose turn it is and tells the views.
-    pub(super) fn pump_bulk(
-        &mut self,
-        generation: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn pump_bulk(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(path) = self.bulk.next_start() {
             self.bulk_start_repo(path, generation, window, cx);
         }
@@ -78,7 +73,7 @@ impl ProjectSession {
     /// Works on one repository: reads it, decides whether anything is to be
     /// done, runs the job on the background executor and records the outcome.
     /// Its live view is marked busy meanwhile, so the watcher holds its flush.
-    pub(super) fn bulk_start_repo(
+    fn bulk_start_repo(
         &mut self,
         path: PathBuf,
         generation: u64,
@@ -160,7 +155,7 @@ impl ProjectSession {
     /// A repository's job ended: records it, refreshes what it changed and
     /// either starts the next repositories or, with the last one, tells the
     /// user how the run went.
-    pub(super) fn bulk_repo_done(
+    fn bulk_repo_done(
         &mut self,
         path: PathBuf,
         generation: u64,
@@ -233,7 +228,7 @@ impl ProjectSession {
 
     /// The toast that ends a run: one line for one repository, else the
     /// summary with a Details button.
-    pub(super) fn show_bulk_result(
+    fn show_bulk_result(
         &mut self,
         kind: BulkKind,
         rows: &[(SharedString, RepoOutcome)],
@@ -280,7 +275,7 @@ impl ProjectSession {
     }
 
     /// The Details dialog of the last finished run.
-    pub(super) fn open_bulk_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_bulk_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(last) = self.bulk.last_run().cloned() else {
             return;
         };

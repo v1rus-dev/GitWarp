@@ -1592,40 +1592,24 @@ mod tests {
 
     #[gpui::test]
     fn the_settings_action_opens_the_pages_and_escape_returns(cx: &mut gpui::TestAppContext) {
-        use gpui::{
-            point, size, Bounds, VisualTestContext, WindowBackgroundAppearance, WindowBounds,
-            WindowDecorations, WindowOptions,
-        };
-
         cx.update(ui::init).expect("ui::init");
-        let handle = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(1200.), px(800.)),
-                    ))),
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        Workspace::new(
-                            None,
-                            Err(Arc::new(Error::PathNotFound {
-                                path: PathBuf::from("/nonexistent"),
-                            })),
-                            GitChoice::Auto,
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("open window")
-        });
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let (mut cx, _) = crate::test_support::open_test_window(
+            cx,
+            gpui::size(px(1200.), px(800.)),
+            |window, cx| {
+                cx.new(|cx| {
+                    Workspace::new(
+                        None,
+                        Err(Arc::new(Error::PathNotFound {
+                            path: PathBuf::from("/nonexistent"),
+                        })),
+                        GitChoice::Auto,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
         cx.run_until_parked();
         cx.update(|window, _| window.activate_window());
         assert!(

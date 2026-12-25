@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::path::{Component, Path};
 use std::process::Stdio;
 
-use crate::child::{drain_stderr, run_with_stdin};
+use crate::child::{drain_stderr, finish, run_with_stdin};
 use crate::status::{unmerged, ConflictSide, UNTRACKED_COUNT_CAP};
 use crate::{check_output, Error, Repo, Result};
 
@@ -1225,14 +1225,7 @@ fn read_blobs(repo: &Repo, oids: &[&str]) -> Result<Vec<Vec<u8>>> {
         blobs.push(bytes);
     }
     drop(stdout);
-    let status = child.wait().map_err(Error::Io)?;
-    if !status.success() {
-        return Err(Error::Git {
-            command: "cat-file --batch",
-            code: status.code(),
-            stderr: stderr.and_then(|t| t.join().ok()).unwrap_or_default(),
-        });
-    }
+    finish(child, stderr, "cat-file --batch")?;
     Ok(blobs)
 }
 

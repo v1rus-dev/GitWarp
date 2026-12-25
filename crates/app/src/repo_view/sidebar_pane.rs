@@ -1151,11 +1151,7 @@ impl RepositoryView {
             self.sidebar_builds += 1;
         }
         let nodes = self.tree_nodes(&remotes, cx);
-        let rows = nodes
-            .iter()
-            .map(|node| (node.key.clone(), node.has_children, node.expanded))
-            .collect();
-        let built = Rc::new(SidebarRows { nodes, rows });
+        let built = Rc::new(SidebarRows { nodes });
         let key = SidebarKey {
             history,
             meta_version,

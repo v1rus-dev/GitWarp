@@ -3,7 +3,7 @@ use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::child::drain_stderr;
+use crate::child::{drain_stderr, finish};
 use crate::refs::has_head;
 use crate::{Error, Oid, Repo, Result};
 
@@ -408,15 +408,7 @@ pub(crate) fn commits_on_day_in(
         found.push(parse_record(rest)?);
     }
     drop(reader);
-    let status = child.wait().map_err(Error::Io)?;
-    let stderr = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
-    if !status.success() {
-        return Err(Error::Git {
-            command: "log --all",
-            code: status.code(),
-            stderr,
-        });
-    }
+    finish(child, stderr, "log --all")?;
     Ok(found)
 }
 

@@ -2,7 +2,7 @@
 //! child until somebody reads it, so no stream may wait for another one.
 
 use std::io::{self, Read, Write};
-use std::process::{ChildStderr, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::thread::JoinHandle;
 
 use crate::{decode_bytes, Error, Result};
@@ -14,6 +14,24 @@ pub(crate) fn drain_stderr(mut stderr: ChildStderr) -> JoinHandle<String> {
         let mut bytes = Vec::new();
         let _ = stderr.read_to_end(&mut bytes);
         decode_bytes(bytes)
+    })
+}
+
+/// Waits for `child`, whose stdout the caller has read, and turns a failure
+/// into git's own message, collected by [`drain_stderr`].
+pub(crate) fn finish(
+    mut child: Child,
+    stderr: Option<JoinHandle<String>>,
+    command: &'static str,
+) -> Result<()> {
+    let status = child.wait().map_err(Error::Io)?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(Error::Git {
+        command,
+        code: status.code(),
+        stderr: stderr.and_then(|t| t.join().ok()).unwrap_or_default(),
     })
 }
 

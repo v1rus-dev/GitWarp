@@ -955,11 +955,18 @@ fn file_patch(
         let out = command.output().map_err(Error::Spawn)?;
         Ok(check_output(out, "diff -p")?.stdout)
     };
-    let shown = run("--textconv")?;
+    // At the same time: two processes, but the wait of one.
+    let (shown, raw) = std::thread::scope(|scope| {
+        let raw = scope.spawn(|| run("--no-textconv"));
+        (run("--textconv"), raw.join())
+    });
+    let shown = shown?;
+    let raw =
+        raw.unwrap_or_else(|_| Err(Error::Io(std::io::Error::other("diff reader panicked"))))?;
     let mut diff = crate::diff::parse_patch(&shown)?;
     // A text converter's rendering is for reading only: a patch built from it
     // would store that rendering.
-    diff.lossy |= shown != run("--no-textconv")?;
+    diff.lossy |= shown != raw;
     diff.whitespace = options.whitespace;
     diff.zero_context = options.context == 0;
     Ok(diff)

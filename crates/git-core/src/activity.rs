@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
-use crate::child::drain_stderr;
+use crate::child::{drain_stderr, finish};
 use crate::{decode_bytes, Error, Repo, Result};
 
 /// Commits on one local calendar day.
@@ -201,15 +201,7 @@ pub(crate) fn activity_in(
         }
     }
     drop(reader);
-    let status = child.wait().map_err(Error::Io)?;
-    let stderr = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
-    if !status.success() {
-        return Err(Error::Git {
-            command: "log",
-            code: status.code(),
-            stderr,
-        });
-    }
+    finish(child, stderr, "log")?;
 
     let mut days: Vec<DayCount> = counts
         .into_iter()

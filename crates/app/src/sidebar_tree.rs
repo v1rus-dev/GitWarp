@@ -22,9 +22,15 @@ use crate::repo_view::RepositoryView;
 #[derive(Default)]
 pub(crate) struct SidebarRows {
     pub(crate) nodes: Vec<TreeNodeData>,
-    /// Every row's `(key, has_children, expanded)`, so a click, Enter/Space or
-    /// ←/→ can toggle any expandable node, not only the sections.
-    pub(crate) rows: Vec<(SharedString, bool, bool)>,
+}
+
+impl SidebarRows {
+    /// A row's `(key, has_children, expanded)`, so a click, Enter/Space or ←/→
+    /// can toggle any expandable node, not only the sections.
+    fn row(&self, index: usize) -> Option<(SharedString, bool, bool)> {
+        let node = self.nodes.get(index)?;
+        Some((node.key.clone(), node.has_children, node.expanded))
+    }
 }
 
 pub(crate) struct SidebarTree {
@@ -77,7 +83,7 @@ impl Render for SidebarTree {
             let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, has_children, expanded)) = sidebar.rows.get(index).cloned() else {
+                let Some((key, has_children, expanded)) = sidebar.row(index) else {
                     return;
                 };
                 view.update(cx, |view, cx| {
@@ -93,7 +99,7 @@ impl Render for SidebarTree {
             let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, has_children, _)) = sidebar.rows.get(index).cloned() else {
+                let Some((key, has_children, _)) = sidebar.row(index) else {
                     return;
                 };
                 let handled = !has_children
@@ -112,7 +118,7 @@ impl Render for SidebarTree {
             let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.row(index) else {
                     return;
                 };
                 view.update(cx, |view, cx| {
@@ -129,7 +135,7 @@ impl Render for SidebarTree {
             let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.row(index) else {
                     return;
                 };
                 view.update(cx, |view, cx| {
@@ -145,7 +151,7 @@ impl Render for SidebarTree {
             let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.row(index) else {
                     return;
                 };
                 view.update(cx, |view, cx| view.open_sidebar_node(&key, window, cx))
@@ -157,7 +163,7 @@ impl Render for SidebarTree {
             let sidebar = sidebar.clone();
             let view = view.clone();
             move |index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut App| {
-                let Some((key, _, _)) = sidebar.rows.get(index).cloned() else {
+                let Some((key, _, _)) = sidebar.row(index) else {
                     return;
                 };
                 let Some(branch) = key.strip_prefix("local:") else {
@@ -196,7 +202,7 @@ fn node_toggler(
     view: WeakEntity<RepositoryView>,
 ) -> impl Fn(usize, &mut Window, &mut App) + 'static {
     move |index, window, cx| {
-        let Some((key, has_children, expanded)) = sidebar.rows.get(index).cloned() else {
+        let Some((key, has_children, expanded)) = sidebar.row(index) else {
             return;
         };
         if !has_children {

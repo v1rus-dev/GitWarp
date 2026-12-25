@@ -3,6 +3,7 @@
 //! have to be watched ([`watch_plan`]) and the running watcher itself ([`RepoWatcher`]). The
 //! repository view owns one and turns its [`WatchSignal`]s into reloads.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::ops::{BitOr, BitOrAssign};
@@ -326,9 +327,10 @@ fn watch_plan_impl(
     per_dir: bool,
 ) -> Vec<(PathBuf, RecursiveMode)> {
     let mut plan: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+    let mut planned = HashSet::new();
     let mut add = |path: PathBuf, recursive: RecursiveMode| {
         // Identical folders can be spelled differently (raw vs `\\?\`, symlinks): one watch.
-        if path.exists() && !plan.iter().any(|(p, _)| same_folder(p, &path)) {
+        if path.exists() && planned.insert(Roots::new(&path).canonical) {
             plan.push((path, recursive));
         }
     };
@@ -400,6 +402,7 @@ fn submodule_git_dirs(modules: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(test)]
 fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || Roots::new(a).canonical == Roots::new(b).canonical
 }

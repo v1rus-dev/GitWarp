@@ -54,7 +54,7 @@ pub(crate) fn checkout_detached(repo: &Repo, oid: Oid) -> Result<()> {
 /// prefix is matched against the configured remotes rather than the first `/`.
 pub(crate) fn checkout_remote(repo: &Repo, remote_ref: &str) -> Result<()> {
     let local = remote_branch_leaf(repo, remote_ref)?;
-    if !has_local_branch(repo, &local)? {
+    if !crate::refs::local_branch_exists(repo, &local)? {
         return run(repo, &["switch", "--track", remote_ref], "switch --track");
     }
     // A branch checked out in another worktree makes git itself fail here; the
@@ -127,15 +127,6 @@ fn has_upstream(repo: &Repo, branch: &str) -> Result<bool> {
         .map_err(Error::Spawn)?;
     let out = check_output(out, "for-each-ref")?;
     Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
-}
-
-fn has_local_branch(repo: &Repo, name: &str) -> Result<bool> {
-    let out = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{name}")])
-        .output()
-        .map_err(Error::Spawn)?;
-    Ok(out.status.success())
 }
 
 /// Creates `name` at `start`, and optionally switches to it.

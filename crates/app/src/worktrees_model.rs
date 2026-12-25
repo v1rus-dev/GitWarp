@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, EventEmitter, WeakEntity, Window};
 
@@ -449,7 +448,7 @@ impl WorktreesModel {
 
     /// Records that `path` was opened now, in memory and in the settings.
     fn touch(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let now = now_secs();
+        let now = crate::format::unix_now();
         self.recency
             .insert(path.to_string_lossy().into_owned(), now);
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path() == path) {
@@ -837,7 +836,7 @@ pub(crate) fn switch_window_to(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let now = now_secs();
+    let now = crate::format::unix_now();
     let touched = path.clone();
     crate::update_settings(cx, move |settings| settings.touch_worktree(&touched, now));
     workspace
@@ -875,13 +874,6 @@ pub(crate) fn git_message(error: &Error) -> String {
 
 fn worktree_settings(cx: &App) -> WorktreeSettings {
     crate::read_settings(cx, |settings| settings.worktrees.clone())
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
 }
 
 /// What typing `name` means given the worktrees and branches that exist.
