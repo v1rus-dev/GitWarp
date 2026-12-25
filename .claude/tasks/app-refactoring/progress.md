@@ -416,3 +416,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py` on the move commit (reported by the implementer): no token lost; gains are `pub(crate)`, `mod`/`use` lines, the module comment and braces.
 - Verified by the main session: diff read; fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (`app`: 1140 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S13 — Move network jobs out of repo_view.rs
+- One move commit, cut by script: `repo_view/network.rs` (777 lines) with the units of the design; `repo_view.rs` 6609 → 5871 lines. `job_finished`, `network_busy`, `note_fetched`, `pull_then_push` and `stash_changes` stay. `repo_view/tests.rs` gained imports only.
+- `m5-moved.py HEAD~1` on the move commit: no token lost. Gains are `pub(super)` (25), `mod`/`use` lines with their names and paths, the `impl` header, the module comment, braces, and `:`/`;`/`self` from these lines.
+- Verified by the main session: line comparison of the old file with the two new ones ignoring visibility (only imports, the module line and comment, the `impl` header and three signatures rustfmt re-wrapped differ); fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace`, `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.

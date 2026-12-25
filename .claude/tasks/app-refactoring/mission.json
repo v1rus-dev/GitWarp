@@ -1060,7 +1060,8 @@
       "acceptance": "repo_view/network.rs holds the units of the design; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #6, 6d. Do not touch the order of job_finished and result handling. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S14",
