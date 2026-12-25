@@ -80,8 +80,9 @@
       ],
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build -p app && cargo build -p ui --examples && cargo test --workspace",
       "notes": "Findings A1-A14 in the order and under the rules of architecture-plan.md. M4 adds sidebar_tree.rs, virtualises the lists of changes_view.rs and the details dock and changes the reach code: line numbers and sizes in the audit are older, plan A2, A3, A6b, A6c, A6g and A13 on the code after M4",
-      "status": "active",
-      "start": "7ed6c68c898bf654b4b1b2043f9d452847ba3104"
+      "status": "done",
+      "start": "7ed6c68c898bf654b4b1b2043f9d452847ba3104",
+      "end": "881737e4a4afde84a9b5184854daa268063c93d3"
     }
   ],
   "steps": [
