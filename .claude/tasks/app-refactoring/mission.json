@@ -1111,7 +1111,8 @@
       "acceptance": "repo_view/sidebar_pane.rs holds the units of the design; sidebar_tree.rs is unchanged; the redraw and cache tests of the sidebar pass unchanged; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #6, 6g. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S17",
