@@ -428,3 +428,9 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py HEAD~1` on the move commit: no token lost. Gains are `pub(super)` (30), `mod`/`use` lines with their names and paths, the `impl` header, the module comment, braces and punctuation of these.
 - Verified by the main session: line comparison of the old file with the two new ones ignoring visibility (only imports, the module lines and comment, the `impl` header and the `drain_watch_signals` signature rustfmt re-wrapped differ); fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (`app`: 1140 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the live watcher and the running app (step S18); Windows and macOS.
+
+### M5.S15 — Move ref actions out of repo_view.rs
+- One move commit, cut by script: `repo_view/ref_actions.rs` (725 lines) with the units of the design; `repo_view.rs` 5117 → 4426 lines. `default_remote_name`, `pull_then_push` and `stash_changes` stay. `watch.rs` is unchanged (it reaches `Cause` and `RefChange` through the parent's import); `repo_view/tests.rs` gained imports only.
+- `m5-moved.py HEAD~1` on the move commit: no token lost. Gains are `pub(super)` (16), `mod`/`use` lines with their names and paths, the `impl` header, the module comment, braces and punctuation of these.
+- Verified by the main session: line comparison of the old file with the two new ones ignoring visibility (only imports, the module line, the `impl` header and comment, and three signatures rustfmt re-wrapped differ); fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo build -p ui --examples`, `cargo test --workspace` (`app`: 1140 passed, 1 ignored), `m5-tests.sh`.
+- Not verified: the running app (step S18); Windows and macOS.
