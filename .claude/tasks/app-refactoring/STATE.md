@@ -4,7 +4,7 @@
 - Mode: manual
 - Tier: T3 — several milestones across all crates
 - Branch: feature/app-refactoring
-- Current phase: development (mission)
+- Current phase: done (REPORT.md)
 - Complexity: 9
 
 ## Environment (Phase 0 probe)
@@ -22,7 +22,7 @@
 - [x] plan
 - [x] design — skipped (no new UI)
 - [x] confirmation-gate
-- [ ] development … report — mission, see mission.json
+- [x] development, finalize, report — mission, see REPORT.md
 
 ## Notes
 - Confirmation: auto — all work stays on the mission branch; the developer asked for an unattended mission.

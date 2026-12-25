@@ -457,3 +457,7 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - Harness note: on a 1600x1000 Xvfb screen the pointer stops at x=1279, which made the diff layout switch look dead; on 1280x1024 it works.
 - Verified: fmt, clippy `-D warnings`, `cargo test -p app` (1140 passed, 1 ignored), `m5-tests.sh`, `cargo test -p ui`, `cargo build -p ui --examples`. Screenshots, profiles, the worktree and the old build folder were removed.
 - Not verified: Windows and macOS; a real GPU, window manager and native folder picker (no portal here); light theme.
+
+## Final session
+- Reviews, fixes and their verification: `finalize.md`. Report: `REPORT.md`.
+- Not verified: the call from `start_watcher` into the first check has no test (starting is off in tests), it was only seen to work in the running app; a real stalled ssh connection (only a scripted git that prints nothing); the round 2 fixes on screen.

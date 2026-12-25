@@ -1247,5 +1247,8 @@
       "text": "Cosmetic, present before M4: after an outside edit the thumb of the Changes diff scrollbar is usually not drawn until the mouse moves over the diff; no AC needs it, follow-up candidate",
       "status": "followup"
     }
-  ]
+  ],
+  "final": {
+    "status": "done"
+  }
 }
