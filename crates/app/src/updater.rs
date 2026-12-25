@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use forge::api::{ApiError, Client, ReleaseAsset};
 use sha2::{Digest, Sha256};
 
+use crate::settings::UpdateChannel;
 use crate::update_check::{parse_version, Version};
 
 /// The minisign public key file; the single source of truth shared with CI
@@ -899,52 +900,39 @@ pub fn apply(staged: &StagedUpdate, relaunch: bool) -> Result<(), UpdateError> {
 
 /// Finds the newest staged update and applies it without relaunching; used
 /// when the app quits. `Ok(None)` when there is nothing to apply.
-pub fn apply_newest_staged() -> Result<Option<String>, UpdateError> {
+pub fn apply_newest_staged(channel: UpdateChannel) -> Result<Option<String>, UpdateError> {
     if APPLIED.load(Ordering::SeqCst) || !can_apply(detect_install_kind()) {
         return Ok(None);
     }
-    match find_staged() {
+    match find_staged(channel) {
         Some(staged) => apply(&staged, false).map(|()| Some(staged.version)),
         None => Ok(None),
     }
 }
 
-/// The newest staged update that is newer than the running version and still
-/// verifies; deletes cached versions that are not newer. Blocking.
-pub fn find_staged() -> Option<StagedUpdate> {
+/// The newest staged update allowed on `channel` that is newer than the running
+/// version and still verifies; deletes cached versions that are not newer.
+/// Blocking.
+pub fn find_staged(channel: UpdateChannel) -> Option<StagedUpdate> {
     let running = parse_version(env!("CARGO_PKG_VERSION"))?;
     let root = cache_root()?;
-    find_staged_with_key(&root, &running, detect_install_kind(), UPDATE_PUBLIC_KEY)
+    find_staged_with_key(
+        &root,
+        &running,
+        channel,
+        detect_install_kind(),
+        UPDATE_PUBLIC_KEY,
+    )
 }
 
 fn find_staged_with_key(
     root: &Path,
     running: &Version,
+    channel: UpdateChannel,
     kind: InstallKind,
     key: &str,
 ) -> Option<StagedUpdate> {
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(root).ok()?.flatten() {
-        let path = entry.path();
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let Some(version) = parse_version(&name) else {
-            continue;
-        };
-        if !path.is_dir() {
-            continue;
-        }
-        if version <= *running {
-            // Left over from an update that was applied (or an older download).
-            log::info!("update: removing cached version {name}");
-            let _ = fs::remove_dir_all(&path);
-        } else {
-            candidates.push((version, name, path));
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, name, dir) in candidates {
+    for (name, dir) in staged_candidates(root, running, channel) {
         let Some(file_name) = asset_name(kind, &name) else {
             continue;
         };
@@ -965,6 +953,41 @@ fn find_staged_with_key(
         }
     }
     None
+}
+
+/// The cached version folders that may be installed on `channel`, newest first.
+/// Deletes the ones not newer than `running`; a pre-release skipped on Stable
+/// stays, for a switch back to Beta.
+fn staged_candidates(
+    root: &Path,
+    running: &Version,
+    channel: UpdateChannel,
+) -> Vec<(String, PathBuf)> {
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(version) = parse_version(&name) else {
+            continue;
+        };
+        if !path.is_dir() {
+            continue;
+        }
+        if version <= *running {
+            // Left over from an update that was applied (or an older download).
+            log::info!("update: removing cached version {name}");
+            let _ = fs::remove_dir_all(&path);
+        } else if version.allowed_on(channel) {
+            candidates.push((version, name, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates
+        .into_iter()
+        .map(|(_, name, path)| (name, path))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1650,7 +1673,8 @@ mod tests {
         // Not a version: left alone.
         fs::create_dir_all(root.join("tmp")).unwrap();
 
-        let found = find_staged_with_key(&root, &running, kind, KEY_A).unwrap();
+        let found =
+            find_staged_with_key(&root, &running, UpdateChannel::Beta, kind, KEY_A).unwrap();
         assert_eq!(found.version, "1.2.3");
         assert_eq!(found.kind, kind);
         assert_eq!(found.path, root.join("1.2.3").join(NAME));
@@ -1661,8 +1685,51 @@ mod tests {
 
         // Equal to the running version: nothing to apply, entry removed.
         let running = parse_version("1.2.3").unwrap();
-        assert!(find_staged_with_key(&root, &running, kind, KEY_A).is_none());
+        assert!(find_staged_with_key(&root, &running, UpdateChannel::Beta, kind, KEY_A).is_none());
         assert!(!root.join("1.2.3").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn candidate_names(root: &Path, channel: UpdateChannel) -> Vec<String> {
+        let running = parse_version("1.0.0").unwrap();
+        staged_candidates(root, &running, channel)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn stable_skips_a_staged_pre_release_and_keeps_its_folder() {
+        let root = temp_dir("channel-skip");
+        fs::create_dir_all(root.join("1.3.0-beta.1")).unwrap();
+        assert!(candidate_names(&root, UpdateChannel::Stable).is_empty());
+        assert!(root.join("1.3.0-beta.1").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stable_picks_an_older_staged_stable_version() {
+        let root = temp_dir("channel-stable");
+        let kind = InstallKind::LinuxAppImage;
+        let running = parse_version("1.0.0").unwrap();
+        write_version(&root, "1.2.3", NAME, b"payload");
+        fs::create_dir_all(root.join("1.3.0-beta.1")).unwrap();
+        let found =
+            find_staged_with_key(&root, &running, UpdateChannel::Stable, kind, KEY_A).unwrap();
+        assert_eq!(found.version, "1.2.3");
+        assert!(root.join("1.3.0-beta.1").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn beta_picks_the_staged_pre_release() {
+        let root = temp_dir("channel-beta");
+        fs::create_dir_all(root.join("1.2.3")).unwrap();
+        fs::create_dir_all(root.join("1.3.0-beta.1")).unwrap();
+        assert_eq!(
+            candidate_names(&root, UpdateChannel::Beta),
+            ["1.3.0-beta.1", "1.2.3"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1672,15 +1739,36 @@ mod tests {
         let kind = InstallKind::LinuxAppImage;
         let running = parse_version("1.0.0").unwrap();
         write_version(&root, "1.2.3", NAME, b"tampered");
-        assert!(find_staged_with_key(&root, &running, kind, KEY_A).is_none());
+        assert!(find_staged_with_key(&root, &running, UpdateChannel::Beta, kind, KEY_A).is_none());
         assert!(!root.join("1.2.3").exists());
         // Good file, but the fixtures are signed by a test key, not the embedded one.
         write_version(&root, "1.2.3", NAME, b"payload");
-        assert!(find_staged_with_key(&root, &running, kind, UPDATE_PUBLIC_KEY).is_none());
+        assert!(find_staged_with_key(
+            &root,
+            &running,
+            UpdateChannel::Beta,
+            kind,
+            UPDATE_PUBLIC_KEY
+        )
+        .is_none());
         // A kind without a release file finds nothing.
         write_version(&root, "1.2.3", NAME, b"payload");
-        assert!(find_staged_with_key(&root, &running, InstallKind::MacHomebrew, KEY_A).is_none());
-        assert!(find_staged_with_key(&root.join("missing"), &running, kind, KEY_A).is_none());
+        assert!(find_staged_with_key(
+            &root,
+            &running,
+            UpdateChannel::Beta,
+            InstallKind::MacHomebrew,
+            KEY_A
+        )
+        .is_none());
+        assert!(find_staged_with_key(
+            &root.join("missing"),
+            &running,
+            UpdateChannel::Beta,
+            kind,
+            KEY_A
+        )
+        .is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

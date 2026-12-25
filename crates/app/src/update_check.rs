@@ -44,6 +44,13 @@ pub struct Version {
     pre: Vec<Ident>,
 }
 
+impl Version {
+    /// Whether an update to this version may be offered on `channel`.
+    pub fn allowed_on(&self, channel: UpdateChannel) -> bool {
+        channel == UpdateChannel::Beta || self.pre.is_empty()
+    }
+}
+
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -247,7 +254,7 @@ pub fn check_now(window: AnyWindowHandle, cx: &mut App) {
                     .unwrap_or_default();
                 let staged = cx
                     .background_executor()
-                    .spawn(async { updater::find_staged() })
+                    .spawn(async move { updater::find_staged(channel) })
                     .await
                     .filter(|s| parse_version(&s.version).as_ref() == Some(&version));
                 let ready = staged.is_some();
@@ -506,7 +513,7 @@ pub fn apply_on_quit(cx: &mut App) {
     if !(settings.check_updates && settings.auto_install_updates) {
         return;
     }
-    match updater::apply_newest_staged() {
+    match updater::apply_newest_staged(settings.update_channel) {
         Ok(Some(version)) => log::info!("update {version} handed over to be installed on quit"),
         Ok(None) => {}
         Err(e) => log::warn!("installing the update on quit failed: {e}"),
@@ -541,9 +548,13 @@ pub fn start(cx: &mut App) {
         // The newest release on the channel to download.
         let mut to_stage: Option<PendingDownload> = None;
         // A staged update whose "ready" toast is still to be shown.
+        let channel = cx
+            .update(|cx| read_settings(cx))
+            .map(|settings| settings.channel)
+            .unwrap_or_default();
         let mut ready_pending: Option<StagedUpdate> = cx
             .background_executor()
-            .spawn(async { updater::find_staged() })
+            .spawn(async move { updater::find_staged(channel) })
             .await;
         // The version that is staged (found at start or downloaded), and the
         // one a "ready" toast was shown for in this launch.
@@ -714,6 +725,11 @@ pub fn start(cx: &mut App) {
                         let previous = last_toast;
                         let tag = format!("v{version}");
                         let shown = cx.update(|cx| {
+                            // Held while the channel excludes it, to be offered
+                            // after a switch back.
+                            if !version.allowed_on(read_settings(cx)?.channel) {
+                                return None;
+                            }
                             let window = live_workspace_window(cx)?;
                             let id = show_update_toast(
                                 cx,
@@ -730,7 +746,7 @@ pub fn start(cx: &mut App) {
                                 last_toast = Some(toast);
                                 ready_shown = Some(version);
                             }
-                            // No live window yet: try again on the next tick.
+                            // Held back or no live window: try again next tick.
                             None => ready_pending = Some(staged),
                         }
                     }
