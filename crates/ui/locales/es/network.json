@@ -1,4 +1,5 @@
 {
+  "network.credential.answer": "Respuesta",
   "network.credential.password": "Contraseña",
   "network.credential.user_name": "Nombre de usuario",
   "network.done.delete_remote_branch": "Rama remota {branch} eliminada",

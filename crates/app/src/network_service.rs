@@ -123,16 +123,29 @@ pub struct CredentialPrompt {
 impl CredentialPrompt {
     /// Whether the answer should be hidden in the dialog.
     pub fn secret(&self) -> bool {
-        let prompt = self.prompt.to_lowercase();
-        prompt.contains("password") || prompt.contains("passphrase") || prompt.contains("token")
+        // ssh asks for PINs and one-time codes in many wordings, so only what
+        // is known to be harmless is shown.
+        !self.asks_user_name() && !self.prompt.to_lowercase().contains("(yes/no")
+    }
+
+    fn asks_user_name(&self) -> bool {
+        // The URL in git's prompt may contain any of the other words.
+        let prompt = self.prompt.trim_start().to_lowercase();
+        prompt.starts_with("username for ")
     }
 
     /// A short label for the dialog field.
     pub fn label(&self) -> gpui::SharedString {
-        if self.secret() {
+        let prompt = self.prompt.to_lowercase();
+        if self.asks_user_name() {
+            ui::t!("network.credential.user_name")
+        } else if ["password", "passphrase", "token"]
+            .iter()
+            .any(|word| prompt.contains(word))
+        {
             ui::t!("network.credential.password")
         } else {
-            ui::t!("network.credential.user_name")
+            ui::t!("network.credential.answer")
         }
     }
 }
@@ -880,17 +893,31 @@ mod tests {
     }
 
     #[test]
-    fn labels_passwords_and_user_names() {
-        let prompt = |text: &str| CredentialPrompt {
-            prompt: text.to_owned(),
-            reply: mpsc::channel().0,
-            repo: None,
-            window: None,
-        };
-        assert!(prompt("Password for 'https://a@b': ").secret());
-        assert_eq!(prompt("Password for 'https://a@b': ").label(), "Password");
-        assert!(!prompt("Username for 'https://b': ").secret());
-        assert_eq!(prompt("Username for 'https://b': ").label(), "User name");
+    fn labels_and_masks_credential_prompts() {
+        let table = [
+            ("Username for 'https://b': ", false, "User name"),
+            ("Username for 'https://token.example': ", false, "User name"),
+            ("Password for 'https://a@b': ", true, "Password"),
+            ("Enter passphrase for key '/k': ", true, "Password"),
+            ("Enter PIN for ED25519-SK key /k: ", true, "Answer"),
+            ("Verification code: ", true, "Answer"),
+            (
+                "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+                false,
+                "Answer",
+            ),
+            ("Something else: ", true, "Answer"),
+        ];
+        for (text, secret, label) in table {
+            let prompt = CredentialPrompt {
+                prompt: text.to_owned(),
+                reply: mpsc::channel().0,
+                repo: None,
+                window: None,
+            };
+            assert_eq!(prompt.secret(), secret, "{text}");
+            assert_eq!(prompt.label(), label, "{text}");
+        }
     }
 
     #[test]
