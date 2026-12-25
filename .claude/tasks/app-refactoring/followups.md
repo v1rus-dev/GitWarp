@@ -39,3 +39,6 @@
 
 ## From the M5 planning
 - `stash_then_checkout` is git policy and would fit `git-core`, made generic over the closure's return type, with its two tests (audit A14, optional). No AC needs it.
+
+## From M5
+- F10 (from M5.S18, older than M4): after an outside edit the thumb of the Changes diff scrollbar is usually not drawn until the mouse moves over the diff. Likely cause, read in code, not reproduced in a test: `Scrollbar::render` in `crates/ui/src/components/scrollbar.rs` takes the scroll range of the previous layout and asks for one more frame only while the viewport is still empty (`retried`), so a diff whose length changed later keeps the old thumb until the next redraw. Fix: ask for one more frame when the range changed in the layout. It touches every scrollbar, and no AC needs it.

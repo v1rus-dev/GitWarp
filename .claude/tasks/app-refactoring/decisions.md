@@ -98,3 +98,4 @@
 - PLAN: plan M5 — `stash_then_checkout` does not move to `git-core` — optional in the audit, no AC needs it; it is in `followups.md`.
 - ASSUMPTION: M5 moves code verbatim with a script instead of Edit/Write; hand-written changes still use Edit — retyping about 11,000 lines of tests and 8,000 lines of code can change them silently — ask for Edit-only moves to reverse.
 - ASSUMPTION: moves are proved by two helpers in `audit/`: `m5-tests.sh` (no test of the start of M5 is gone; part of each step's check) and `m5-moved.py` (token balance between two commits; read by the session) — the test suite alone does not notice a lost test — delete them after the mission.
+- PLAN: replan M5 — no new steps; F10 (the Changes diff scrollbar thumb is drawn late after an outside edit) is a follow-up — older than M4 and not caused by the split, no AC names it, and the fix is in the shared scrollbar of `ui`.

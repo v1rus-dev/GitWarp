@@ -219,3 +219,6 @@ Second commit: `read_settings(cx, |settings| …)` with `Settings::default()` as
 **Changes drawing (A13; step S17).** `changes_view/render.rs`: `render_merge_banner`, `render` to `render_commit_box`, the row helpers only they use. Staging, reading, `open_conflict_menu` and `reveal_conflict_row` stay.
 
 **Look at it (step S18).** As M4.S11, under Xvfb with a throwaway profile: compare the build of M5's start (`7ed6c68`) with the current one. New to look at: split and unified diffs in both panes; the three dialogs that use `form_field.rs` with an error showing; the "picker failed" toast (without a portal the picker fails, so Welcome, Clone and Add worktree each show their text); the live watcher after a file edit and a commit from outside.
+
+## M5 — found work
+F10 (scrollbar thumb drawn late in Changes) is a follow-up, see `followups.md`. No steps were added: S1–S18 cover all of A1–A14 except the optional part of A14.
