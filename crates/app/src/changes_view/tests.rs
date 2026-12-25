@@ -1,4 +1,6 @@
+use super::render::status_letter;
 use super::*;
+use crate::diff_rows::{diff_width, split_width};
 use crate::test_support::run_git as git;
 
 #[test]
