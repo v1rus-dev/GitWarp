@@ -446,3 +446,14 @@ Review over 650226e..HEAD: three fixes (two in the settings merge for the recent
 - `m5-moved.py HEAD~1` on the move commit: tokens lost are only `FluentBuilder`, `InteractiveElement`, `ParentElement`, `StatefulInteractiveElement`, `Styled` (trait imports, replaced by `gpui::prelude::*` in `render.rs`). Gains are imports with their names and paths, `mod render`, the `impl` header, the two `pub(super)`, the module comment, braces and their punctuation.
 - Verified: line comparison of the old file with the two new ones ignoring visibility (only imports, the module line and comment and the `impl` header differ); fmt, clippy `--workspace -D warnings`, `cargo build -p app`, `cargo test -p app` (1140 passed, 1 ignored), `m5-tests.sh`.
 - Not verified: the running app (step S18); Windows and macOS.
+
+### M5.S18 — Look at the running app after the split
+- Release builds of M5's start (`7ed6c68`, sha256 `b05de6eb…`) and of HEAD `c3237f4` (`78a4cc18…`), each under Xvfb (1280x1024, software GL, no window manager) in a network-less namespace with a throwaway `HOME`/XDG/`GNUPGHOME` and no SSH agent. Generated repository with a merge, branches, a tag, a GitHub remote, staged, unstaged and untracked changes.
+- Look the same (pixel-identical): History with unified and split commit diffs and the sidebar, Changes unified and split, a commit menu, Create branch with a name error, Worktrees, Welcome with an unavailable recent entry, New project with "This folder does not exist", and the picker-failed text of Welcome (Locate), Clone and Add worktree.
+- Create pull request, with its push error, is pixel-identical too. It needs an account: a disposable `gnome-keyring` on a private D-Bus with a fake token; the developer's keychain was not used.
+- Current build, without a click: an outside edit added `README.md` to Unstaged, and an outside commit appeared in History, the toolbar count and the activity strip.
+- One state differed once: after the outside edit the thumb of the Changes diff scrollbar is sometimes drawn and usually not, until the mouse moves over the diff. Drawn in 2 of 12 runs of HEAD, 0 of 12 of `7ed6c68`, 1 of 6 of `d2ae0449` (before M4). Present before M4 and M5, timing dependent; not changed, reported as found work.
+- No difference caused by M5, so no product change.
+- Harness note: on a 1600x1000 Xvfb screen the pointer stops at x=1279, which made the diff layout switch look dead; on 1280x1024 it works.
+- Verified: fmt, clippy `-D warnings`, `cargo test -p app` (1140 passed, 1 ignored), `m5-tests.sh`, `cargo test -p ui`, `cargo build -p ui --examples`. Screenshots, profiles, the worktree and the old build folder were removed.
+- Not verified: Windows and macOS; a real GPU, window manager and native folder picker (no portal here); light theme.

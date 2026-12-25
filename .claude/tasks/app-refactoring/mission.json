@@ -1161,7 +1161,8 @@
       "acceptance": "progress.md records, for the build at M5's start commit and the current one, with a throwaway profile and a generated repository, whether these look the same: History, Changes and commit details with unified and split diffs, the sidebar, Welcome with an unavailable recent entry, and the New project, Create pull request and Create branch dialogs with an error showing; that Welcome, Clone and Add worktree each show their picker-failed text; and that the current build shows a file edit and a commit made from outside without a click. Differences that M5 caused are fixed with a test; what cannot be shown here gets a Not verified line with the reason; the developer's profile, keychain and SSH files are not touched",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh && cargo test -p ui && cargo build -p ui --examples",
       "notes": "'Look at it' in the design; the set-up is in the M4 design and in progress.md under M4.S11. Build the old commit (7ed6c68) in a git worktree outside the repository under $TMPDIR and remove it afterwards. Keep screenshots out of git. Stop only processes you started. The commit may contain only notes. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     }
   ],
   "found": [
@@ -1236,6 +1237,14 @@
       "now": false,
       "text": "Changes, side-by-side diff: at a 1200x800 window both panes are about 165 px wide, long lines are cut and about 320 px to the right of the diff stay empty. Same before M4 (pixel-identical on d2ae0449), seen under Xvfb only; possibly a defect in the split width. No AC names it (AC-7 keeps the look).",
       "status": "followup"
+    },
+    {
+      "id": "F10",
+      "step": "M5.S18",
+      "milestone": "M5",
+      "now": false,
+      "text": "Cosmetic, present before M4: after an outside edit the thumb of the Changes diff scrollbar is usually not drawn until the mouse moves over the diff; no AC needs it, follow-up candidate",
+      "status": "open"
     }
   ]
 }
