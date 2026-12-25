@@ -451,7 +451,7 @@ fn a_read_begun_before_an_action_never_replaces_its_status(cx: &mut gpui::TestAp
         view.refresh_quiet(cx);
         view.refresh_quiet(cx);
         let stale = view.generation;
-        view.apply_status(made_up_snapshot("action"), None, cx);
+        view.apply_status(Ok(made_up_snapshot("action")), None, cx);
         view.finish_read(stale, true, None, Ok(made_up_snapshot("stale")), cx);
         assert_eq!(unstaged_paths(view), ["action"]);
     });
@@ -482,6 +482,84 @@ fn a_refresh_wanted_during_a_failed_action_runs_after_it(cx: &mut gpui::TestAppC
         assert_eq!(view.reads - before, 1);
         assert_eq!(view.staged_count(), 1);
     });
+}
+
+/// The events the view emits from now on.
+fn recorded_events(
+    cx: &mut gpui::VisualTestContext,
+    view: &Entity<ChangesView>,
+) -> Rc<RefCell<Vec<ChangesEvent>>> {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(view, move |_, event: &ChangesEvent, _| {
+            sink.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+    events
+}
+
+/// Fills the commit box and turns Amend on.
+fn type_an_amend(cx: &mut gpui::VisualTestContext, view: &Entity<ChangesView>) {
+    view.update(cx, |view, cx| {
+        view.amend = true;
+        view.message
+            .update(cx, |input, cx| input.set_text("subject", cx));
+    });
+}
+
+#[gpui::test]
+fn a_commit_that_landed_is_done_when_the_status_read_fails(cx: &mut gpui::TestAppContext) {
+    let (_repo, mut cx, view) = open_edited("changes-commit-unread", cx);
+    let events = recorded_events(&mut cx, &view);
+    type_an_amend(&mut cx, &view);
+    view.update_in(&mut cx, |view, window, cx| {
+        let result = Ok(("done".to_string(), Err("unreadable".to_string())));
+        view.finish_commit(result, true, window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(view.message.read(cx).text().to_string(), "");
+        assert!(!view.amend);
+        assert_eq!(view.failure(), Some("unreadable"));
+    });
+    assert_eq!(
+        *events.borrow(),
+        [ChangesEvent::Committed, ChangesEvent::PushAfterCommit]
+    );
+}
+
+#[gpui::test]
+fn a_failed_commit_keeps_the_message_and_amend(cx: &mut gpui::TestAppContext) {
+    let (_repo, mut cx, view) = open_edited("changes-commit-failed", cx);
+    let events = recorded_events(&mut cx, &view);
+    type_an_amend(&mut cx, &view);
+    view.update_in(&mut cx, |view, window, cx| {
+        view.finish_commit(Err("rejected".to_string()), true, window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(view.message.read(cx).text().to_string(), "subject");
+        assert!(view.amend);
+        assert_eq!(view.failure(), None);
+    });
+    assert!(events.borrow().is_empty());
+}
+
+#[gpui::test]
+fn an_action_that_landed_is_done_when_the_status_read_fails(cx: &mut gpui::TestAppContext) {
+    let (_repo, mut cx, view) = open_edited("changes-action-unread", cx);
+    let events = recorded_events(&mut cx, &view);
+    view.update_in(&mut cx, |view, window, cx| {
+        let result = Ok(("done".to_string(), Err("unreadable".to_string())));
+        view.finish_action(result, Some(ChangesEvent::MergeAborted), window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |view, _| {
+        assert_eq!(view.failure(), Some("unreadable"));
+    });
+    assert_eq!(*events.borrow(), [ChangesEvent::MergeAborted]);
 }
 
 #[gpui::test]

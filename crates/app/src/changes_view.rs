@@ -207,6 +207,10 @@ pub struct Snapshot {
     pub operation: Operation,
 }
 
+/// The answer of a mutation: its notice and the status read after it, or the
+/// mutation's error. A failed status read does not undo a mutation that landed.
+type ActionResult = Result<(String, Result<Snapshot, String>), String>;
+
 /// How a conflicted path is resolved from the row menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Resolve {
@@ -1217,7 +1221,7 @@ impl ChangesView {
                 .spawn(async move {
                     let repo = Repo::open(git, &path).map_err(|error| error.to_string())?;
                     let notice = action(&repo).map_err(|error| error.to_string())?;
-                    let snapshot = read_snapshot(&repo, need_message)?;
+                    let snapshot = read_snapshot(&repo, need_message);
                     Ok::<_, String>((notice, snapshot))
                 })
                 .await;
@@ -1232,7 +1236,7 @@ impl ChangesView {
 
     fn finish_action(
         &mut self,
-        result: Result<(String, Snapshot), String>,
+        result: ActionResult,
         event: Option<ChangesEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1259,16 +1263,20 @@ impl ChangesView {
 
     fn apply_status(
         &mut self,
-        status: Snapshot,
+        status: Result<Snapshot, String>,
         previous: Option<(Side, String)>,
         cx: &mut Context<Self>,
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        // This status is newer than any running or wanted read.
+        // This status is newer than any running or wanted read. A failed one
+        // answers nothing, so a wanted read still runs.
         self.in_flight = None;
-        self.again = false;
-        self.set_status(generation, previous, Ok(status), cx);
+        let retry = std::mem::take(&mut self.again) && status.is_err();
+        self.set_status(generation, previous, status, cx);
+        if retry {
+            self.refresh_quiet(cx);
+        }
     }
 
     /// The label of the checked-out branch, or `HEAD` while detached.
@@ -1611,7 +1619,7 @@ impl ChangesView {
                     let repo = Repo::open(git, &path).map_err(|error| error.to_string())?;
                     repo.commit(&message, amend)
                         .map_err(|error| error.to_string())?;
-                    let snapshot = read_snapshot(&repo, need_message)?;
+                    let snapshot = read_snapshot(&repo, need_message);
                     Ok::<_, String>((notice, snapshot))
                 })
                 .await;
@@ -1626,7 +1634,7 @@ impl ChangesView {
 
     fn finish_commit(
         &mut self,
-        result: Result<(String, Snapshot), String>,
+        result: ActionResult,
         push: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
