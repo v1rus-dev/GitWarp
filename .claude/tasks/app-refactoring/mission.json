@@ -1077,7 +1077,8 @@
       "acceptance": "repo_view/watch.rs holds the units of the design; ParkState is still reachable as crate::repo_view::ParkState; m5-moved.py shows only the changes 'How to move code' allows, and its output is explained in progress.md",
       "check": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p app && sh .claude/tasks/app-refactoring/audit/m5-tests.sh",
       "notes": "audit/architecture.md #6, 6e. The cfg!(test) check in start_watcher stays. The live watcher is looked at in S18. See 'M5 - design' in architecture-plan.md",
-      "status": "todo"
+      "status": "done",
+      "attempts": 1
     },
     {
       "id": "M5.S15",
