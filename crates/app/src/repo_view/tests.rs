@@ -2402,6 +2402,12 @@ fn the_cached_activity_grid_keeps_its_place(cx: &mut gpui::TestAppContext) {
     let (mut cx, view) = open_repository_view(&repo, cx);
     cx.run_until_parked();
 
+    // macOS has no title strip (30 px) above the toolbar.
+    let top = if crate::workspace::uses_title_strip() {
+        122.
+    } else {
+        92.
+    };
     for (width, left) in [(1400., -14.), (560., -378.)] {
         cx.simulate_resize(gpui::size(px(width), px(900.)));
         cx.run_until_parked();
@@ -2409,7 +2415,7 @@ fn the_cached_activity_grid_keeps_its_place(cx: &mut gpui::TestAppContext) {
         assert_eq!(
             cx.debug_bounds("activity-heatmap-grid"),
             Some(gpui::Bounds::new(
-                gpui::point(px(left), px(122.)),
+                gpui::point(px(left), px(top)),
                 gpui::size(px(634.), px(82.)),
             )),
             "at {width} px"
