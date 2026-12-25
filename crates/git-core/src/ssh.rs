@@ -1397,8 +1397,11 @@ mod tests {
             fs::write(self.path(), content).unwrap();
         }
 
+        /// The content with `\n` line ends: `ssh-keygen` writes `\r\n` on Windows.
         fn read(&self) -> String {
-            fs::read_to_string(self.path()).unwrap()
+            fs::read_to_string(self.path())
+                .unwrap()
+                .replace("\r\n", "\n")
         }
 
         fn files(&self) -> Vec<String> {
