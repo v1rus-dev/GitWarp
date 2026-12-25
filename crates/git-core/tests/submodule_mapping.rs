@@ -68,8 +68,9 @@ fn open(dir: &Path, choice: GitChoice) -> Repo {
 fn a_gitlink_without_a_mapping_does_not_hide_the_others() {
     let tmp = tempfile::tempdir().unwrap();
     let parent = repo_with_submodule(tmp.path(), "vendor/my lib");
-    // Glob characters must not pull other paths into the retry.
-    add_gitlink(&parent, "stray [1]*");
+    // Glob characters must not pull other paths into the retry; `*` is not a
+    // valid name on Windows.
+    add_gitlink(&parent, "stray [1]");
 
     let subs = open(&parent, GitChoice::System).submodules().unwrap();
 

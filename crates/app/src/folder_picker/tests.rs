@@ -93,16 +93,24 @@ fn a_located_repository_returns_its_root_without_a_toast(cx: &mut TestAppContext
 fn locating_a_plain_folder_toasts_that_it_is_no_repository(cx: &mut TestAppContext) {
     let (located, toasts) = locate(cx, LocateOutcome::NotRepository);
     assert_eq!(located, None);
-    assert_eq!(toasts, ["~/notes is not a git repository"]);
+    let shown = Path::new("~").join("notes");
+    assert_eq!(
+        toasts,
+        [format!("{} is not a git repository", shown.display())]
+    );
 }
 
 #[gpui::test]
 fn locating_a_linked_worktree_toasts_to_pick_the_main_folder(cx: &mut TestAppContext) {
     let (located, toasts) = locate(cx, LocateOutcome::LinkedWorktree);
     assert_eq!(located, None);
+    let shown = Path::new("~").join("notes");
     assert_eq!(
         toasts,
-        ["~/notes is a linked worktree; pick the main repository folder instead"]
+        [format!(
+            "{} is a linked worktree; pick the main repository folder instead",
+            shown.display()
+        )]
     );
 }
 
