@@ -223,3 +223,61 @@ fn build(state: &Entity<CredentialDialog>, cx: &App) -> Dialog {
         .default_button(dialog.primary_focus.clone())
         .on_default(on_default)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use gpui::{KeyUpEvent, Keystroke, TestAppContext};
+
+    use super::*;
+    use crate::network_service::Prompt;
+    use crate::test_support::{git, open_workspace, seed_no_projects};
+
+    #[gpui::test]
+    fn a_closed_dialog_is_released(cx: &mut TestAppContext) {
+        seed_no_projects(cx);
+        let (mut cx, workspace) = open_workspace(git(), cx);
+
+        for key in ["escape", "enter"] {
+            let (reply, answer) = mpsc::channel();
+            let prompt = CredentialPrompt {
+                prompt: "Password: ".to_owned(),
+                reply,
+                repo: None,
+                window: None,
+            };
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_prompt(Prompt::Credential(prompt), window, cx);
+                });
+            });
+            cx.run_until_parked();
+            let dialog = workspace
+                .read_with(&cx, |workspace, _| workspace.credential_dialog_for_test())
+                .expect("an open dialog");
+            cx.simulate_input("secret");
+            let text = dialog.read_with(&cx, |dialog, cx| dialog.input.read(cx).text().to_owned());
+            assert_eq!(text.ok().as_deref(), Some("secret"));
+
+            if key == "enter" {
+                let cancel = dialog
+                    .read_with(&cx, |dialog, _| dialog.cancel_focus.clone())
+                    .expect("an open dialog");
+                cx.update(|window, cx| window.focus(&cancel, cx));
+                cx.run_until_parked();
+            }
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("valid keystroke"),
+            });
+            // A dismissed layer is noticed by the window's timer.
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+
+            assert_eq!(answer.try_recv(), Ok(None), "{key}");
+            assert!(cx.update(|_, _| dialog.upgrade().is_none()), "{key}");
+        }
+    }
+}

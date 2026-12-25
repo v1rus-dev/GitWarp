@@ -66,11 +66,10 @@ pub(crate) fn open(
         discard_focus: cx.focus_handle().tab_stop(true),
         cancel_focus: cx.focus_handle().tab_stop(true),
     });
-    let state = dialog.downgrade();
-    let (layer, _host) = dialog::open_with_view(window, cx, move |_, cx| match state.upgrade() {
-        Some(state) => build(&state, cx),
-        None => Dialog::new(ui::t!("dialogs.checkout.title_fallback")),
-    });
+    // The dialog host owns the state: callers do not have to store the returned
+    // entity for it to survive until the dialog closes.
+    let state = dialog.clone();
+    let layer = dialog::open(window, cx, move |_, cx| build(&state, cx));
     dialog.update(cx, |dialog, _| dialog.layer = Some(layer));
     dialog
 }
@@ -165,4 +164,51 @@ fn build(state: &Entity<CheckoutDialog>, cx: &App) -> Dialog {
                 state.update(cx, |dialog, cx| dialog.choose(&choice, window, cx));
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyUpEvent, Keystroke, TestAppContext};
+
+    use super::*;
+    use crate::test_support::{git, open_workspace, seed_no_projects};
+
+    #[gpui::test]
+    fn a_closed_dialog_is_released(cx: &mut TestAppContext) {
+        seed_no_projects(cx);
+        let (mut cx, _workspace) = open_workspace(git(), cx);
+
+        for key in ["escape", "enter"] {
+            // The returned entity is dropped at once, as the app's callers do.
+            let dialog = cx.update(|window, cx| {
+                open(
+                    "Switch",
+                    "Uncommitted changes",
+                    |_, _| {},
+                    |_, _| {},
+                    |_, _| {},
+                    window,
+                    cx,
+                )
+                .downgrade()
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|_, _| dialog.upgrade().is_some()), "{key}");
+
+            if key == "enter" {
+                let cancel = dialog
+                    .read_with(&cx, |dialog, _| dialog.cancel_focus.clone())
+                    .expect("an open dialog");
+                cx.update(|window, cx| window.focus(&cancel, cx));
+                cx.run_until_parked();
+            }
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("valid keystroke"),
+            });
+            cx.run_until_parked();
+
+            assert!(cx.update(|_, _| dialog.upgrade().is_none()), "{key}");
+        }
+    }
 }

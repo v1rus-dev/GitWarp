@@ -309,13 +309,9 @@ impl SettingsView {
 
     fn open_add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
-        self.account_dialog = Some(account_dialog::open(
-            account_dialog::Open::Add,
-            Some(view),
-            None,
-            window,
-            cx,
-        ));
+        let dialog = account_dialog::open(account_dialog::Open::Add, Some(view), None, window, cx);
+        account_dialog::forget_on_close(&dialog, |view: &mut Self| &mut view.account_dialog, cx);
+        self.account_dialog = Some(dialog);
     }
 
     fn open_reconnect(
@@ -325,13 +321,15 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let view = cx.entity().downgrade();
-        self.account_dialog = Some(account_dialog::open(
+        let dialog = account_dialog::open(
             account_dialog::Open::Reconnect(account),
             Some(view),
             None,
             window,
             cx,
-        ));
+        );
+        account_dialog::forget_on_close(&dialog, |view: &mut Self| &mut view.account_dialog, cx);
+        self.account_dialog = Some(dialog);
     }
 
     fn open_prompt(
@@ -1268,7 +1266,8 @@ pub(crate) struct AccountPicker {
     selected: Option<String>,
     on_picked: OnPicked,
     layer: Option<overlay::LayerId>,
-    _host: Option<Entity<DialogHost>>,
+    /// Weak, so that closing the layer releases the host; the owner watches that.
+    pub(crate) dialog_host: WeakEntity<DialogHost>,
     row_focus: Vec<FocusHandle>,
     cancel_focus: FocusHandle,
     primary_focus: FocusHandle,
@@ -1295,7 +1294,7 @@ pub(crate) fn open_picker(
         accounts,
         on_picked,
         layer: None,
-        _host: None,
+        dialog_host: WeakEntity::new_invalid(),
         cancel_focus: cx.focus_handle().tab_stop(true),
         primary_focus: cx.focus_handle().tab_stop(true),
     });
@@ -1307,7 +1306,7 @@ pub(crate) fn open_picker(
         });
     picker.update(cx, |picker, _| {
         picker.layer = Some(layer);
-        picker._host = Some(host);
+        picker.dialog_host = host.downgrade();
     });
     picker
 }
@@ -1593,5 +1592,31 @@ mod picker_tests {
             account_detail(&record("mira-k", "Acme work", AccountMethod::Browser)),
             "@mira-k · Browser sign-in"
         );
+    }
+}
+
+#[cfg(test)]
+mod dialog_release_tests {
+    use crate::settings_ui::test_host;
+
+    #[gpui::test]
+    fn a_closed_account_dialog_is_released(cx: &mut gpui::TestAppContext) {
+        let (mut cx, view) = test_host::open(cx);
+        for button in [false, true] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.open_add_account(window, cx));
+            });
+            cx.run_until_parked();
+            let (dialog, cancel) = cx.read(|cx| {
+                let dialog = view.read(cx).account_dialog.as_ref().expect("a dialog");
+                let cancel = dialog.read(cx).cancel_focus_for_test();
+                (dialog.downgrade(), cancel)
+            });
+
+            test_host::close(button.then_some(cancel), &mut cx);
+
+            assert!(cx.read(|cx| view.read(cx).account_dialog.is_none()));
+            assert!(cx.update(|_, _| dialog.upgrade().is_none()), "{button}");
+        }
     }
 }

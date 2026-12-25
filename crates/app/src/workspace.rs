@@ -245,9 +245,8 @@ impl Workspace {
     /// The window is closed: cancels the open questions and hands those nobody
     /// saw back to the service; the router finds them another window.
     fn release_prompts(&mut self, cx: &mut App) {
-        // Not left to the drop of the dialogs: the elements a dialog is first
-        // built with live in a GPUI arena that is never cleared, and their
-        // click handlers keep the dialog and its reply channel alive.
+        // Not left to the drop of the dialogs: the last frame's click handlers
+        // still hold them and their reply channels.
         if let Some((_, reply)) = self.credential.take() {
             let _ = reply.send(None);
         }
@@ -301,6 +300,12 @@ impl Workspace {
     pub(crate) fn credential_for_test(&self, cx: &App) -> Option<SharedString> {
         let (dialog, _) = self.credential.as_ref()?;
         Some(dialog.read(cx).prompt_for_test())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn credential_dialog_for_test(&self) -> Option<gpui::WeakEntity<CredentialDialog>> {
+        let (dialog, _) = self.credential.as_ref()?;
+        Some(dialog.downgrade())
     }
 
     /// The host of the open host-key question.

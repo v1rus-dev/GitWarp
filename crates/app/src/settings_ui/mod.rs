@@ -630,3 +630,62 @@ impl RenderOnce for Group {
             .child(list)
     }
 }
+
+/// A window showing Settings with its overlays, for the dialog tests.
+#[cfg(test)]
+mod test_host {
+    use gpui::{size, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    struct Host(Entity<SettingsView>);
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(self.0.clone())
+                .child(ui::overlay::render_overlays(window, cx))
+        }
+    }
+
+    pub(super) fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<SettingsView>) {
+        cx.update(ui::init).expect("ui::init");
+        crate::test_support::seed_no_projects(cx);
+        let (cx, host) = crate::test_support::open_test_window(
+            cx,
+            size(gpui::px(1200.), gpui::px(800.)),
+            |window, cx| {
+                let view = cx.new(|cx| {
+                    SettingsView::new(
+                        None,
+                        Ok(crate::test_support::git()),
+                        WeakEntity::new_invalid(),
+                        Page::General,
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|_| Host(view))
+            },
+        );
+        cx.run_until_parked();
+        let view = cx.read(|cx| host.read(cx).0.clone());
+        (cx, view)
+    }
+
+    /// Closes the open dialog with Esc, or with the button of `button`.
+    pub(super) fn close(button: Option<gpui::FocusHandle>, cx: &mut VisualTestContext) {
+        let key = if button.is_some() { "enter" } else { "escape" };
+        if let Some(button) = button {
+            cx.update(|window, cx| window.focus(&button, cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("valid keystroke"),
+        });
+        cx.run_until_parked();
+    }
+}

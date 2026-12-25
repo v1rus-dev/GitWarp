@@ -1245,7 +1245,8 @@ impl RepositoryView {
                     window,
                     cx,
                 );
-                self.account_modal = Some(picker.into_any());
+                let host = picker.read(cx).dialog_host.clone();
+                self.keep_account_modal(picker.into_any(), &host, cx);
             }
             AccountAction::Add { kind, .. } => self.open_add_account_for(name, kind, window, cx),
             AccountAction::AlreadyOne { host, label } => {
@@ -1270,6 +1271,27 @@ impl RepositoryView {
                 );
             }
         }
+    }
+
+    /// Keeps the account dialog or picker `modal` until the layer of `host`
+    /// closes, so that it and the token in it are freed.
+    fn keep_account_modal(
+        &mut self,
+        modal: gpui::AnyEntity,
+        host: &gpui::WeakEntity<ui::DialogHost>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = host.upgrade() {
+            let id = modal.entity_id();
+            cx.observe_release(&host, move |view, _, _| {
+                // The field may hold a newer dialog by now.
+                if view.account_modal.as_ref().map(gpui::AnyEntity::entity_id) == Some(id) {
+                    view.account_modal = None;
+                }
+            })
+            .detach();
+        }
+        self.account_modal = Some(modal);
     }
 
     /// Stores the account picked for `remote` in this repository.
@@ -1335,7 +1357,8 @@ impl RepositoryView {
             window,
             cx,
         );
-        self.account_modal = Some(dialog.into_any());
+        let host = dialog.read(cx).host.clone();
+        self.keep_account_modal(dialog.into_any(), &host, cx);
     }
 
     /// An account was added from `remote`'s menu: it is the remote's choice
@@ -1481,7 +1504,8 @@ impl RepositoryView {
             window,
             cx,
         );
-        self.account_modal = Some(dialog.into_any());
+        let host = dialog.read(cx).host.clone();
+        self.keep_account_modal(dialog.into_any(), &host, cx);
     }
 
     /// A push of `branch` to `remote` (setting the upstream) with that

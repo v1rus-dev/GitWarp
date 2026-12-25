@@ -632,7 +632,8 @@ impl RepositoryView {
             window,
             cx,
         );
-        self.account_modal = Some(picker.into_any());
+        let host = picker.read(cx).dialog_host.clone();
+        self.keep_account_modal(picker.into_any(), &host, cx);
     }
 
     /// The account dialog on the token step of `id`.
@@ -642,7 +643,8 @@ impl RepositoryView {
             return;
         };
         let dialog = account_dialog::open(AccountOpen::Reconnect(account), None, None, window, cx);
-        self.account_modal = Some(dialog.into_any());
+        let host = dialog.read(cx).host.clone();
+        self.keep_account_modal(dialog.into_any(), &host, cx);
     }
 
     pub(super) fn reconnect_action(&self, id: String, cx: &mut Context<Self>) -> ui::ToastAction {
@@ -801,5 +803,52 @@ impl RepositoryView {
             window,
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod account_modal_tests {
+    use gpui::{KeyUpEvent, Keystroke};
+
+    use crate::test_support::{git, open_workspace, seed_no_projects, TempRepo};
+
+    #[gpui::test]
+    fn a_closed_account_dialog_is_forgotten_and_released(cx: &mut gpui::TestAppContext) {
+        seed_no_projects(cx);
+        let repo = TempRepo::new("account-modal");
+        repo.commit("a.txt", "one");
+        let (mut cx, workspace) = open_workspace(git(), cx);
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_repository(path, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let view = cx
+            .read(|cx| workspace.read(cx).repository_for_test())
+            .expect("the repository is open");
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let kind = forge::ServiceKind::GitHub;
+                view.open_add_account_for("origin".to_owned(), kind, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let dialog = view
+            .read_with(&cx, |view, _| {
+                view.account_modal.as_ref().map(gpui::AnyEntity::downgrade)
+            })
+            .expect("an open dialog");
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("escape").expect("valid keystroke"),
+        });
+        cx.run_until_parked();
+
+        assert!(view.read_with(&cx, |view, _| view.account_modal.is_none()));
+        assert!(cx.update(|_, _| dialog.upgrade().is_none()));
     }
 }

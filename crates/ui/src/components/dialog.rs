@@ -51,7 +51,7 @@ impl DialogFocus {
 /// A dialog callback.
 type DialogAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Builds a dialog; called once when it opens and again on every frame.
+/// Builds a dialog; called on every frame, and only during a draw.
 type DialogBuilder = Rc<dyn Fn(&mut Window, &mut App) -> Dialog>;
 
 /// A dialog panel, rendered inside [`open`].
@@ -204,6 +204,9 @@ pub struct DialogHost {
     /// Imperative override set by [`set_busy`]; when `None` the builder's
     /// `Dialog::busy` is authoritative on every render.
     busy_override: Option<bool>,
+    /// Set until the dialog is first drawn as the top layer, which is when
+    /// the initial focus is applied.
+    focus_pending: bool,
     /// Frames rendered so far; the focus check needs the dispatch tree of an
     /// earlier frame that already contains the dialog.
     frames: u32,
@@ -224,23 +227,22 @@ pub fn open_with_view(
     cx: &mut App,
     build: impl Fn(&mut Window, &mut App) -> Dialog + 'static,
 ) -> (LayerId, Entity<DialogHost>) {
-    let dialog = build(window, cx);
-    let busy = dialog.busy;
-    let initial = dialog.initial_focus();
-    let build = Rc::new(build);
-    let host_build = build.clone();
+    // The builder is not called here: elements created outside a draw are
+    // never dropped, and neither is what their handlers hold.
     let host = cx.new(move |cx| DialogHost {
-        build: host_build,
+        build: Rc::new(build),
         focus: cx.focus_handle().tab_stop(false),
         layer: None,
         busy_override: None,
+        focus_pending: true,
         frames: 0,
     });
     let layer = overlay::open_modal(host.clone().into(), window, cx);
     host.update(cx, |host, _| host.layer = Some(layer));
-    overlay::set_dismiss_on_outside_click(layer, !busy, window, cx);
-    let target = initial.unwrap_or_else(|| host.read(cx).focus.clone());
-    window.focus(&target, cx);
+    // Whether the dialog is busy is not known before its first render.
+    overlay::set_dismiss_on_outside_click(layer, false, window, cx);
+    let focus = host.read(cx).focus.clone();
+    window.focus(&focus, cx);
     (layer, host)
 }
 
@@ -293,13 +295,24 @@ impl DialogHost {
 
 impl Render for DialogHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dialog = (self.build)(window, cx);
+        let mut dialog = (self.build)(window, cx);
+        let layer = self.layer;
+        if self.focus_pending && layer.is_some_and(|id| overlay::is_top_layer(id, window, cx)) {
+            self.focus_pending = false;
+            // Focus that left the host was put there by the caller.
+            if self.focus.is_focused(window) {
+                if let Some(target) = dialog.initial_focus() {
+                    window.focus(&target, cx);
+                    // The builder may have read the old focus.
+                    dialog = (self.build)(window, cx);
+                }
+            }
+        }
         let colors = cx.theme().colors;
         // The builder is the source of truth: stage 2 writes `.busy(running)`
         // and the state changes without ever calling `set_busy`. An explicit
         // `set_busy` overrides the builder until called again.
         let busy = self.busy_override.unwrap_or(dialog.busy);
-        let layer = self.layer;
         if let Some(layer) = layer {
             overlay::set_dismiss_on_outside_click(layer, !busy, window, cx);
         }

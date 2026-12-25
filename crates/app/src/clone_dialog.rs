@@ -521,13 +521,15 @@ impl CloneDialog {
             this.update(cx, |dialog, cx| dialog.reconnected(&id, cx))
                 .ok();
         });
-        self.account_dialog = Some(account_dialog::open(
+        let dialog = account_dialog::open(
             AccountOpen::Reconnect(account),
             None,
             Some(on_saved),
             window,
             cx,
-        ));
+        );
+        account_dialog::forget_on_close(&dialog, |this: &mut Self| &mut this.account_dialog, cx);
+        self.account_dialog = Some(dialog);
     }
 
     /// The token of account `id` was replaced: reload its list.

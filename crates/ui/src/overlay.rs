@@ -357,25 +357,26 @@ fn layer_element(
     colors: ThemeColors,
 ) -> Div {
     match kind {
-        LayerKind::Modal => modal_layer(id, view, dismiss_on_outside_click, colors),
+        LayerKind::Modal => modal_layer(id, view, colors),
         LayerKind::Popover { position } => {
             popover_layer(id, position, view, dismiss_on_outside_click)
         }
     }
 }
 
-fn modal_layer(
-    id: LayerId,
-    view: AnyView,
-    dismiss_on_outside_click: bool,
-    colors: ThemeColors,
-) -> Div {
-    let mut scrim = div().absolute().inset_0().bg(colors.overlay).occlude();
-    if dismiss_on_outside_click {
-        scrim = scrim.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            close(id, window, cx);
+fn modal_layer(id: LayerId, view: AnyView, colors: ThemeColors) -> Div {
+    // Read at click time: a dialog reports `busy` while it renders, after
+    // this layer was built.
+    let scrim = div()
+        .absolute()
+        .inset_0()
+        .bg(colors.overlay)
+        .occlude()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if dismisses_on_outside_click(id, window, cx) {
+                close(id, window, cx);
+            }
         });
-    }
 
     div()
         .absolute()
@@ -479,6 +480,15 @@ pub fn layer_view(id: LayerId, window: &Window, cx: &App) -> Option<AnyView> {
         .iter()
         .find(|(layer_id, _)| *layer_id == id)
         .map(|(_, layer)| layer.view.clone())
+}
+
+fn dismisses_on_outside_click(id: LayerId, window: &Window, cx: &App) -> bool {
+    try_entity(window, cx).is_some_and(|overlays| {
+        let entries = &overlays.read(cx).layers.entries;
+        entries
+            .iter()
+            .any(|(layer_id, layer)| *layer_id == id && layer.dismiss_on_outside_click)
+    })
 }
 
 /// Enables or disables closing a layer by clicking outside it.
