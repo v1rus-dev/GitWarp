@@ -33,12 +33,17 @@ pub enum Head {
     Detached(Oid),
 }
 
+/// Whether HEAD resolves; `false` while the branch is unborn.
+pub(crate) fn has_head(repo: &Repo) -> Result<bool> {
+    ref_exists(repo, "HEAD")
+}
+
 pub(crate) fn list(repo: &Repo) -> Result<Vec<Ref>> {
     let out = repo
         .command()
         .args([
             "for-each-ref",
-            "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(upstream:short)%1f%(upstream:track,nobracket)",
+            "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(upstream)%1f%(upstream:track,nobracket)",
         ])
         .output()
         .map_err(Error::Spawn)?;
@@ -55,7 +60,10 @@ fn parse_ref_line(line: &str) -> Result<Ref> {
     let full_name = f.next().ok_or(Error::Parse("ref name"))?.to_owned();
     let object = f.next().ok_or(Error::Parse("ref target"))?;
     let peeled = f.next().unwrap_or("");
-    let upstream = f.next().filter(|u| !u.is_empty()).map(str::to_owned);
+    let upstream = f
+        .next()
+        .filter(|u| !u.is_empty())
+        .map(|u| short_name(u).to_owned());
     let (ahead, behind, upstream_gone) = parse_track(f.next().unwrap_or(""));
 
     let target = Oid::from_hex(if peeled.is_empty() { object } else { peeled })
@@ -71,6 +79,14 @@ fn parse_ref_line(line: &str) -> Result<Ref> {
         behind,
         upstream_gone,
     })
+}
+
+/// The name of a branch without `refs/heads/` or `refs/remotes/`. Git's own
+/// short form grows a prefix when a tag shares the name.
+fn short_name(full: &str) -> &str {
+    full.strip_prefix("refs/heads/")
+        .or_else(|| full.strip_prefix("refs/remotes/"))
+        .unwrap_or(full)
 }
 
 /// `%(upstream:track,nobracket)`: empty, `ahead 3`, `behind 2`,
@@ -142,11 +158,27 @@ pub(crate) fn main_line(repo: &Repo) -> Result<Option<String>> {
     })
 }
 
-fn local_branch_exists(repo: &Repo, name: &str) -> Result<bool> {
+/// The full ref of the branch the app shows as `name`: `refs/heads/<name>`,
+/// else `refs/remotes/<name>`; `None` when there is neither. Git itself would
+/// prefer a tag of the same name, so never pass it the short name.
+pub(crate) fn branch_ref(repo: &Repo, name: &str) -> Result<Option<String>> {
+    for prefix in ["refs/heads/", "refs/remotes/"] {
+        let full = format!("{prefix}{name}");
+        if ref_exists(repo, &full)? {
+            return Ok(Some(full));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn local_branch_exists(repo: &Repo, name: &str) -> Result<bool> {
+    ref_exists(repo, &format!("refs/heads/{name}"))
+}
+
+pub(crate) fn ref_exists(repo: &Repo, full_name: &str) -> Result<bool> {
     let out = repo
         .command()
-        .args(["rev-parse", "-q", "--verify"])
-        .arg(format!("refs/heads/{name}"))
+        .args(["rev-parse", "-q", "--verify", full_name])
         .output()
         .map_err(Error::Spawn)?;
     Ok(out.status.success())
@@ -175,9 +207,10 @@ fn classify(full: &str) -> (RefKind, &str) {
 }
 
 pub(crate) fn head(repo: &Repo) -> Result<Head> {
+    // Not `--short`: with a tag of the same name git answers `heads/<name>`.
     let sym = repo
         .command()
-        .args(["symbolic-ref", "-q", "--short", "HEAD"])
+        .args(["symbolic-ref", "-q", "HEAD"])
         .output()?;
     let target = repo
         .command()
@@ -186,7 +219,8 @@ pub(crate) fn head(repo: &Repo) -> Result<Head> {
     let target = Oid::from_hex(String::from_utf8_lossy(&target.stdout).trim());
 
     if sym.status.success() {
-        let name = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+        let full = String::from_utf8_lossy(&sym.stdout);
+        let name = short_name(full.trim()).to_owned();
         Ok(Head::Branch { name, target })
     } else {
         target.map(Head::Detached).ok_or(Error::Parse("HEAD"))

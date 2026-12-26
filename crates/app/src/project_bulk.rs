@@ -31,7 +31,7 @@ use gpui::{
 use ui::{IconName, ToastKind};
 
 use crate::network_ops::{self, Job};
-use crate::network_service::{HostKeyAsker, JobAuth, JobGuard, NetworkService};
+use crate::network_service::{HostKeyAsker, JobAuth, JobGuard, JobOrigin, NetworkService};
 use crate::remote_accounts::{self, JobCredentials, RemoteTargets};
 use crate::settings::AccountRecord;
 
@@ -862,25 +862,21 @@ pub(crate) enum Prepared {
     Run(Box<JobInput>),
 }
 
-/// Decides what happens to the repository `name` at `path`: [`preflight`], then
-/// the job's environment. The accounts are those of the settings; prompts that
-/// no account answers carry the repository's name.
+/// Decides what happens to the repository at `path`: [`preflight`], then the
+/// job's environment. The accounts are those of the settings; prompts that no
+/// account answers carry `origin` (the repository's name and the window).
 pub(crate) fn prepare(
     kind: BulkKind,
     facts: &Facts,
     git: Arc<Git>,
     path: PathBuf,
-    name: &str,
+    origin: JobOrigin,
     cancel: CancelToken,
     cx: &App,
 ) -> Prepared {
-    let (accounts, remembered) = match cx.try_global::<crate::AppSettings>() {
-        Some(state) => (
-            state.settings.accounts.clone(),
-            state.settings.remote_accounts.clone(),
-        ),
-        None => Default::default(),
-    };
+    let (accounts, remembered) = crate::read_settings(cx, |settings| {
+        (settings.accounts.clone(), settings.remote_accounts.clone())
+    });
     let credentials = facts.credentials(kind, &accounts, &remembered);
     let snapshot = facts.snapshot(credentials.choose.first().cloned());
     if let Some(outcome) = preflight(kind, &snapshot) {
@@ -898,9 +894,9 @@ pub(crate) fn prepare(
                     accounts: credentials.accounts,
                     store,
                 },
-                Some(name.to_owned()),
+                origin.clone(),
             );
-            (context, guard, service.host_keys().for_repo(name))
+            (context, guard, service.host_keys(origin))
         }
         None => (NetworkContext::default(), None, HostKeyAsker::unavailable()),
     };
@@ -1524,6 +1520,36 @@ mod tests {
             cancel: CancelToken::new(),
             ahead: snapshot.ahead,
         })
+    }
+
+    #[gpui::test]
+    fn a_prepared_job_names_its_repository_and_window(cx: &mut gpui::TestAppContext) {
+        let (repo, _remote) = tracked("bulk-origin");
+        let git = test_support::git();
+        let facts = read_facts(git.clone(), repo.path()).expect("the repository reads");
+        let origin = JobOrigin {
+            repo: Some("api".to_owned()),
+            window: Some(gpui::WindowId::from(7)),
+        };
+        cx.update(|cx| {
+            cx.set_global(NetworkService::start());
+            let prepared = prepare(
+                BulkKind::Fetch,
+                &facts,
+                git,
+                repo.path().to_path_buf(),
+                origin.clone(),
+                CancelToken::new(),
+                cx,
+            );
+            let Prepared::Run(input) = prepared else {
+                panic!("the fetch was not prepared");
+            };
+            assert!(input.guard.is_some());
+            assert_eq!(input.asker.origin_for_test(), &origin);
+            let origins = cx.global::<NetworkService>().origins_for_test();
+            assert_eq!(origins, [origin]);
+        });
     }
 
     /// A repository with one commit whose `main` tracks a bare remote.

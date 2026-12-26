@@ -1,4 +1,5 @@
 {
+  "network.credential.answer": "回答",
   "network.credential.password": "パスワード",
   "network.credential.user_name": "ユーザー名",
   "network.done.delete_remote_branch": "リモートブランチ {branch} を削除しました",

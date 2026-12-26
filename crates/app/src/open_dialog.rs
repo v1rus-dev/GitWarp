@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use gpui::{
     div, px, App, AppContext, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, WeakEntity, Window,
 };
 
 use git_core::{Error, FolderProbe, Git};
@@ -23,6 +23,7 @@ use ui::{
     Icon, IconName, TextInput, TextInputEvent, ToastKind,
 };
 
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::format::{display_path, expand_home, home_dir};
 use crate::init_flow::{banner_body, details, DialogKind, InitFlow, StatusKind};
 use crate::settings::RecentRepo;
@@ -54,31 +55,6 @@ pub(crate) struct OpenRepoDialog {
     primary_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _flow_observer: Subscription,
-}
-
-/// What a folder picker answer means for the dialog.
-pub(crate) enum Browse {
-    Picked(Option<PathBuf>),
-    Cancelled,
-    Failed(String),
-}
-
-/// Opens the native folder picker; shared with the Clone dialog's Browse button.
-pub(crate) fn pick_folder(cx: &mut App) -> impl std::future::Future<Output = Browse> {
-    let receiver = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(ui::t!("welcome.init.open")),
-    });
-    async move {
-        match receiver.await {
-            Ok(Ok(Some(paths))) => Browse::Picked(paths.into_iter().next()),
-            Ok(Ok(None)) => Browse::Cancelled,
-            Ok(Err(error)) => Browse::Failed(error.to_string()),
-            Err(error) => Browse::Failed(error.to_string()),
-        }
-    }
 }
 
 impl OpenRepoDialog {
@@ -270,7 +246,7 @@ impl OpenRepoDialog {
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| {
@@ -307,12 +283,7 @@ impl OpenRepoDialog {
             Browse::Picked(None) | Browse::Cancelled => {}
             Browse::Failed(message) => {
                 // No xdg portal, no picker: the field stays the way in.
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.open.picker_failed", message = message),
-                    window,
-                    cx,
-                );
+                picker_failed(message, window, cx);
             }
         }
     }
@@ -715,9 +686,7 @@ fn recent_row(
 type ClickAction = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 fn read_recent(cx: &App) -> Vec<RecentRepo> {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| state.settings.recent.clone())
-        .unwrap_or_default()
+    crate::read_settings(cx, |settings| settings.recent.clone())
 }
 
 #[cfg(test)]
@@ -827,41 +796,24 @@ mod tests {
     /// action, so the builder, its focus trap and Esc are exercised.
     #[gpui::test]
     fn ctrl_o_opens_and_escape_closes_the_open_dialog(cx: &mut gpui::TestAppContext) {
-        use gpui::{
-            point, size, AppContext, Bounds, VisualTestContext, WindowBackgroundAppearance,
-            WindowBounds, WindowDecorations, WindowOptions,
-        };
-
         cx.update(ui::init).expect("ui::init");
-        let handle = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(960.), px(620.)),
-                    ))),
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        Workspace::new(
-                            None,
-                            Err(Arc::new(Error::PathNotFound {
-                                path: PathBuf::from("/nonexistent"),
-                            })),
-                            git_core::GitChoice::Auto,
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("open window")
-        });
-
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let (mut cx, _) = crate::test_support::open_test_window(
+            cx,
+            gpui::size(px(960.), px(620.)),
+            |window, cx| {
+                cx.new(|cx| {
+                    Workspace::new(
+                        None,
+                        Err(Arc::new(Error::PathNotFound {
+                            path: PathBuf::from("/nonexistent"),
+                        })),
+                        git_core::GitChoice::Auto,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
         cx.run_until_parked();
         cx.update(|window, _| window.activate_window());
         assert!(

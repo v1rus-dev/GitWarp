@@ -20,10 +20,11 @@ use ui::{
     TextInputEvent,
 };
 
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
+use crate::form_field::field_shell;
 use crate::format::{display_path, expand_home, home_dir};
 use crate::init_flow::PROBE_DEBOUNCE;
-use crate::new_project_dialog::{add_error_text, field_shell, picker_failed};
-use crate::open_dialog::{pick_folder, Browse};
+use crate::new_project_dialog::add_error_text;
 use crate::projects::{canonical_root, check_add_repo, AddRepoCheck};
 use crate::welcome_projects::with_projects;
 
@@ -226,7 +227,7 @@ impl AddRepoDialog {
     }
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| match outcome {
@@ -323,7 +324,7 @@ fn build(state: &Entity<AddRepoDialog>, cx: &App) -> Dialog {
     let mut field = field_shell(
         ui::t!("projects.add.label"),
         false,
-        control,
+        Some(control),
         error_text(&dialog.folder),
         help,
         colors,

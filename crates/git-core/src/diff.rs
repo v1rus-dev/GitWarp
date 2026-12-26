@@ -4,6 +4,8 @@
 //! parsers are free functions so the `-z` output formats can be tested
 //! without a repository.
 
+use std::borrow::Cow;
+
 use crate::{check_output, Error, Oid, Repo, Result};
 
 /// How a diff treats whitespace-only changes.
@@ -157,8 +159,11 @@ pub struct DiffLine {
     pub kind: LineKind,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
-    /// The line without its trailing newline or its `+`/`-`/` ` marker.
+    /// The line without its line ending or its `+`/`-`/` ` marker.
     pub text: String,
+    /// A `\r` followed the text. It is kept apart so it is never shown, but a
+    /// patch built from this line can restore it.
+    pub cr: bool,
     /// Whether git printed `\ No newline at end of file` after this line.
     pub no_newline: bool,
 }
@@ -182,6 +187,18 @@ pub struct FileDiff {
     pub path: String,
     /// Git considers the content binary: there are no hunks to show.
     pub binary: bool,
+    /// The text of the hunks is not exactly what git would store (it is not
+    /// UTF-8, a text converter rendered it, or git could not convert the
+    /// file), so no patch can be built from it.
+    pub lossy: bool,
+    /// The whitespace changes this diff leaves out.
+    pub whitespace: DiffWhitespace,
+    /// The diff was read with no unchanged lines around its hunks.
+    pub zero_context: bool,
+    /// The mode of a new file (`100644`, `100755`, `120000`).
+    pub new_file_mode: Option<String>,
+    /// The mode a deleted file had.
+    pub deleted_file_mode: Option<String>,
     pub hunks: Vec<Hunk>,
 }
 
@@ -214,27 +231,24 @@ pub(crate) fn details(repo: &Repo, oid: Oid) -> Result<CommitDetails> {
 /// Lists the files a commit changed, diffed against its first parent (or the
 /// empty tree for a root commit).
 pub(crate) fn changes(repo: &Repo, oid: Oid) -> Result<Vec<ChangedFile>> {
-    let parents = parents(repo, oid)?;
-    let parent = parents.first().map(Oid::to_string);
-
-    let numstat = diff_tree(repo, parent.as_deref(), oid, "--numstat")?;
-    let name_status = diff_tree(repo, parent.as_deref(), oid, "--name-status")?;
-    let stats = parse_numstat(&numstat)?;
-    let files = parse_name_status(&name_status)?;
-    Ok(files
-        .into_iter()
-        .map(|file| {
-            let stat = stats.get(&file.path).copied().unwrap_or_default();
-            ChangedFile {
-                kind: file.kind,
-                old_path: file.old_path,
-                path: file.path,
-                added: stat.added,
-                deleted: stat.deleted,
-                binary: stat.binary,
-            }
-        })
-        .collect())
+    let out = repo
+        .command()
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--numstat",
+            "--find-renames",
+            "--root",
+            "--diff-merges=first-parent",
+            "--no-commit-id",
+        ])
+        .arg(oid.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    let out = check_output(out, "diff-tree")?;
+    parse_raw_numstat(&out.stdout)
 }
 
 /// Reads the unified diff of one file against the commit's first parent.
@@ -255,9 +269,6 @@ pub(crate) fn file_diff_with(
     old_path: Option<&str>,
     options: DiffOptions,
 ) -> Result<FileDiff> {
-    let parents = parents(repo, oid)?;
-    let parent = parents.first().map(Oid::to_string);
-
     let mut command = repo.command();
     command.args([
         "diff-tree",
@@ -267,16 +278,10 @@ pub(crate) fn file_diff_with(
         "--no-color",
         "--no-ext-diff",
         "--no-commit-id",
+        "--root",
+        "--diff-merges=first-parent",
     ]);
     command.args(options.args());
-    match &parent {
-        Some(parent) => {
-            command.arg(parent);
-        }
-        None => {
-            command.arg("--root");
-        }
-    }
     command.arg(oid.to_string()).arg("--").arg(path);
     // Both sides of a rename must match the pathspec, or git reports the new
     // name as an addition instead of following the rename.
@@ -335,40 +340,12 @@ fn parents(repo: &Repo, oid: Oid) -> Result<Vec<Oid>> {
         .collect()
 }
 
-/// Runs `diff-tree` with one output mode for the two sides.
-fn diff_tree(repo: &Repo, parent: Option<&str>, oid: Oid, mode: &'static str) -> Result<Vec<u8>> {
-    let mut command = repo.command();
-    command.args(["diff-tree", "-r", "-z", "--find-renames", "--no-commit-id"]);
-    match parent {
-        Some(parent) => {
-            command.arg(parent);
-        }
-        None => {
-            command.arg("--root");
-        }
-    }
-    let out = command
-        .arg(mode)
-        .arg(oid.to_string())
-        .output()
-        .map_err(Error::Spawn)?;
-    Ok(check_output(out, "diff-tree")?.stdout)
-}
-
 /// One file's line counts, from `--numstat -z`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stat {
     pub(crate) added: usize,
     pub(crate) deleted: usize,
     pub(crate) binary: bool,
-}
-
-/// One file's status, from `--name-status -z`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NamedFile {
-    pub(crate) kind: ChangeKind,
-    pub(crate) old_path: Option<String>,
-    pub(crate) path: String,
 }
 
 fn parse_details(raw: &[u8]) -> Result<CommitDetails> {
@@ -466,46 +443,66 @@ pub(crate) fn parse_numstat(raw: &[u8]) -> Result<std::collections::HashMap<Stri
     Ok(stats)
 }
 
-/// Parses `--name-status -z` output, keeping git's order.
-pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<NamedFile>> {
+/// Parses `--raw --numstat -z` output, keeping the order of the raw records.
+///
+/// Git prints all raw records first (`:<modes> <oids> <status>`, then one path,
+/// or two for a rename or copy) and then all numstat records.
+pub(crate) fn parse_raw_numstat(raw: &[u8]) -> Result<Vec<ChangedFile>> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
+        let end = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(Error::Parse("raw diff record"))?;
+        let (field, tail) = rest.split_at(end);
+        *rest = tail.get(1..).unwrap_or_default();
+        Ok(field)
+    }
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let mut rest = raw;
     let mut files = Vec::new();
-    let mut fields = raw.split(|&b| b == 0);
-    while let Some(record) = fields.next() {
-        if record.is_empty() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(record);
-        let letter = text.chars().next().ok_or(Error::Parse("name-status"))?;
-        let kind = ChangeKind::from_letter(letter);
-        let (old_path, path) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
-            let old = fields.next().ok_or(Error::Parse("name-status old path"))?;
-            let new = fields.next().ok_or(Error::Parse("name-status new path"))?;
-            (
-                Some(String::from_utf8_lossy(old).into_owned()),
-                String::from_utf8_lossy(new).into_owned(),
-            )
+    while rest.starts_with(b":") {
+        let header = field(&mut rest)?;
+        let letter = header
+            .rsplit(|&b| b == b' ')
+            .next()
+            .and_then(|status| status.first())
+            .ok_or(Error::Parse("raw diff status"))?;
+        let kind = ChangeKind::from_letter(char::from(*letter));
+        let old_path = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+            Some(text(field(&mut rest)?))
         } else {
-            (
-                None,
-                String::from_utf8_lossy(fields.next().ok_or(Error::Parse("name-status path"))?)
-                    .into_owned(),
-            )
+            None
         };
-        files.push(NamedFile {
+        files.push(ChangedFile {
             kind,
             old_path,
-            path,
+            path: text(field(&mut rest)?),
+            added: 0,
+            deleted: 0,
+            binary: false,
         });
+    }
+    let stats = parse_numstat(rest)?;
+    for file in &mut files {
+        let stat = stats.get(&file.path).copied().unwrap_or_default();
+        file.added = stat.added;
+        file.deleted = stat.deleted;
+        file.binary = stat.binary;
     }
     Ok(files)
 }
 
 /// Parses one file's unified patch.
 pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
-    let text = String::from_utf8_lossy(raw);
-    if text.lines().count() > LINE_CAP {
+    if raw.split_inclusive(|byte| *byte == b'\n').count() > LINE_CAP {
         return Err(Error::TooLarge { what: "diff" });
     }
+    parse_patch_uncapped(raw)
+}
+
+/// [`parse_patch`] for a patch whose size the caller has already limited.
+pub(crate) fn parse_patch_uncapped(raw: &[u8]) -> Result<FileDiff> {
     let mut diff = FileDiff::default();
     // The paths in the `diff --git` header are only a fallback for a patch
     // whose `+++`/`---` lines are absent (a binary file).
@@ -514,10 +511,20 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
     // Inside a hunk an added line can itself start with `+++ ` (or a removed
     // line with `--- `), which must not be mistaken for a file header.
     let mut in_hunk = false;
+    // The numbers the next old-side and new-side lines get.
+    let (mut old_next, mut new_next) = (0, 0);
 
-    for line in text.split_inclusive('\n') {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let (line, cr) = match line.strip_suffix(b"\r") {
+            Some(line) => (line, true),
+            None => (line, false),
+        };
+        // Decoded line by line: git may cut the section text of a hunk header
+        // inside a character, which says nothing about the content.
+        let line = String::from_utf8_lossy(line);
+        let replaced = matches!(line, Cow::Owned(_));
+        let line = line.as_ref();
         if line.starts_with("diff --git ") {
             in_hunk = false;
             if let Some((a, b)) = parse_diff_git_header(line) {
@@ -534,6 +541,10 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
             if rest != "/dev/null" {
                 path = Some(strip_ab_prefix(rest));
             }
+        } else if let (false, Some(mode)) = (in_hunk, line.strip_prefix("new file mode ")) {
+            diff.new_file_mode = Some(mode.to_owned());
+        } else if let (false, Some(mode)) = (in_hunk, line.strip_prefix("deleted file mode ")) {
+            diff.deleted_file_mode = Some(mode.to_owned());
         } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
             diff.binary = true;
         } else if let Some(header) = line.strip_prefix("@@ ") {
@@ -541,6 +552,7 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
             let header = format!("@@ {header}");
             let (old_start, old_count, new_start, new_count) =
                 parse_hunk_header(&header).ok_or(Error::Parse("hunk header"))?;
+            (old_next, new_next) = (old_start, new_start);
             diff.hunks.push(Hunk {
                 header,
                 old_start,
@@ -560,33 +572,17 @@ pub(crate) fn parse_patch(raw: &[u8]) -> Result<FileDiff> {
                 Some('-') => (LineKind::Removed, &line[1..]),
                 _ => continue,
             };
-            let old_line = match kind {
-                LineKind::Added => None,
-                _ => Some(
-                    hunk.old_start
-                        + hunk
-                            .lines
-                            .iter()
-                            .filter(|line| line.kind != LineKind::Added)
-                            .count() as u32,
-                ),
-            };
-            let new_line = match kind {
-                LineKind::Removed => None,
-                _ => Some(
-                    hunk.new_start
-                        + hunk
-                            .lines
-                            .iter()
-                            .filter(|line| line.kind != LineKind::Removed)
-                            .count() as u32,
-                ),
-            };
+            diff.lossy |= replaced;
+            let old_line = (kind != LineKind::Added).then_some(old_next);
+            let new_line = (kind != LineKind::Removed).then_some(new_next);
+            old_next += u32::from(old_line.is_some());
+            new_next += u32::from(new_line.is_some());
             hunk.lines.push(DiffLine {
                 kind,
                 old_line,
                 new_line,
                 text: text.to_string(),
+                cr,
                 no_newline: false,
             });
         }
@@ -764,16 +760,33 @@ mod tests {
     }
 
     #[test]
-    fn parses_name_status_renames_and_plain_files() {
-        let raw = b"M\0src/a.rs\0R050\0old.txt\0new.txt\0A\0fresh.rs\0";
-        let files = parse_name_status(raw).unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0].kind, ChangeKind::Modified);
-        assert_eq!(files[0].path, "src/a.rs");
-        assert_eq!(files[1].kind, ChangeKind::Renamed);
-        assert_eq!(files[1].old_path.as_deref(), Some("old.txt"));
-        assert_eq!(files[1].path, "new.txt");
-        assert_eq!(files[2].kind, ChangeKind::Added);
+    fn parses_raw_records_with_the_counts_that_follow_them() {
+        let raw = b":100644 100644 1111111 2222222 M\0src/a.rs\0\
+:100644 100644 3333333 4444444 R087\0old.txt\0new.txt\0\
+:000000 100644 0000000 5555555 A\0img.png\0\
+9\t3\tsrc/a.rs\x002\t1\t\0old.txt\0new.txt\0-\t-\timg.png\0";
+        let file = |kind, old_path: Option<&str>, path: &str, added, deleted, binary| ChangedFile {
+            kind,
+            old_path: old_path.map(str::to_owned),
+            path: path.to_owned(),
+            added,
+            deleted,
+            binary,
+        };
+        assert_eq!(
+            parse_raw_numstat(raw).unwrap(),
+            [
+                file(ChangeKind::Modified, None, "src/a.rs", 9, 3, false),
+                file(ChangeKind::Renamed, Some("old.txt"), "new.txt", 2, 1, false),
+                file(ChangeKind::Added, None, "img.png", 0, 0, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_output_without_changes_or_cut_short_is_handled() {
+        assert_eq!(parse_raw_numstat(b"").unwrap(), []);
+        assert!(parse_raw_numstat(b":100644 100644 1111111 2222222 R100\0old.txt\0").is_err());
     }
 
     #[test]
@@ -813,6 +826,30 @@ mod tests {
             ]
         );
         assert!(hunk.lines[4].no_newline);
+    }
+
+    #[test]
+    fn a_carriage_return_is_recorded_but_not_part_of_the_text() {
+        let diff = parse_patch(b"@@ -1,2 +1,2 @@\n a\r\n-b\n+b\r\n").unwrap();
+        let lines: Vec<_> = diff.hunks[0]
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.cr))
+            .collect();
+        assert_eq!(lines, [("a", true), ("b", false), ("b", true)]);
+        assert!(!diff.lossy);
+    }
+
+    #[test]
+    fn only_undecodable_content_makes_a_diff_lossy() {
+        // A replacement character in the file itself is ordinary text.
+        let valid = parse_patch("@@ -1 +1 @@\n-a\n+\u{FFFD}\n".as_bytes()).unwrap();
+        assert!(!valid.lossy);
+        let latin1 = parse_patch(b"@@ -1 +1 @@\n-a\n+caf\xe9\n").unwrap();
+        assert!(latin1.lossy);
+        // Git cuts a long section name at a byte count.
+        let cut = parse_patch(b"@@ -1 +1 @@ fn \xd0\n-a\n+b\n").unwrap();
+        assert!(!cut.lossy);
     }
 
     #[test]

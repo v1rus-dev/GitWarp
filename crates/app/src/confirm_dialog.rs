@@ -8,13 +8,12 @@ use gpui::{
 };
 
 use ui::theme::ActiveTheme;
-use ui::{dialog, overlay, Button, Dialog, DialogFocus, DialogHost, IconName};
+use ui::{dialog, overlay, Button, Dialog, DialogFocus, IconName};
 
 type ConfirmAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub(crate) struct ConfirmDialog {
     layer: Option<overlay::LayerId>,
-    host: Option<Entity<DialogHost>>,
     title: SharedString,
     body: SharedString,
     primary: SharedString,
@@ -77,7 +76,6 @@ fn open_styled(
 ) -> Entity<ConfirmDialog> {
     let dialog = cx.new(|cx| ConfirmDialog {
         layer: None,
-        host: None,
         title: title.into(),
         body: body.into(),
         primary: primary.into(),
@@ -86,15 +84,11 @@ fn open_styled(
         cancel_focus: cx.focus_handle().tab_stop(true),
         primary_focus: cx.focus_handle().tab_stop(true),
     });
-    let state = dialog.downgrade();
-    let (layer, host) = dialog::open_with_view(window, cx, move |_, cx| match state.upgrade() {
-        Some(state) => build(&state, cx),
-        None => Dialog::new(ui::t!("dialogs.confirm.title_fallback")),
-    });
-    dialog.update(cx, |dialog, _| {
-        dialog.layer = Some(layer);
-        dialog.host = Some(host);
-    });
+    // The dialog host owns the state: callers do not have to store the returned
+    // entity for it to survive until the dialog closes.
+    let state = dialog.clone();
+    let layer = dialog::open(window, cx, move |_, cx| build(&state, cx));
+    dialog.update(cx, |dialog, _| dialog.layer = Some(layer));
     #[cfg(test)]
     LAST_OPENED.with(|last| *last.borrow_mut() = Some(dialog.downgrade()));
     dialog
@@ -177,4 +171,42 @@ fn build(state: &Entity<ConfirmDialog>, cx: &App) -> Dialog {
         .autofocus(dialog.cancel_focus.clone())
         .default_button(dialog.primary_focus.clone())
         .default_danger(dialog.danger)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyUpEvent, Keystroke, TestAppContext};
+
+    use super::*;
+    use crate::test_support::{git, open_workspace, seed_no_projects};
+
+    #[gpui::test]
+    fn a_closed_dialog_is_released(cx: &mut TestAppContext) {
+        seed_no_projects(cx);
+        let (mut cx, _workspace) = open_workspace(git(), cx);
+
+        for key in ["escape", "enter"] {
+            // The returned entity is dropped at once, as the app's callers do.
+            let dialog = cx.update(|window, cx| {
+                open("Delete", "Really?", "Delete", |_, _| {}, window, cx).downgrade()
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|_, _| dialog.upgrade().is_some()), "{key}");
+
+            if key == "enter" {
+                let cancel = dialog
+                    .read_with(&cx, |dialog, _| dialog.cancel_focus.clone())
+                    .expect("an open dialog");
+                cx.update(|window, cx| window.focus(&cancel, cx));
+                cx.run_until_parked();
+            }
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("valid keystroke"),
+            });
+            cx.run_until_parked();
+
+            assert!(cx.update(|_, _| dialog.upgrade().is_none()), "{key}");
+        }
+    }
 }

@@ -167,7 +167,8 @@ pub fn primary_remote_tips(refs: &[Ref], remote: &str) -> Vec<Oid> {
 
 /// Every commit reachable from `tips` through `parents` (which answers `None`
 /// for a commit that is not loaded, ending that path). The tips themselves
-/// are always in the set.
+/// are always in the set. The reference for [`HostingState::extend_reach`].
+#[cfg(test)]
 pub fn reachable(tips: &[Oid], parents: impl Fn(Oid) -> Option<Vec<Oid>>) -> HashSet<Oid> {
     let mut seen: HashSet<Oid> = tips.iter().copied().collect();
     let mut stack: Vec<Oid> = tips.to_vec();
@@ -348,7 +349,8 @@ pub fn classify(error: &ApiError) -> ErrorEffect {
         | ApiError::Status(_)
         | ApiError::Decode(_)
         | ApiError::AlreadyExists { .. }
-        | ApiError::Rejected(_) => ErrorEffect::Other,
+        | ApiError::Rejected(_)
+        | ApiError::LocalFile(_) => ErrorEffect::Other,
     }
 }
 
@@ -840,6 +842,11 @@ pub struct HostingState {
     reach: HashSet<Oid>,
     /// How many loaded commits `reach` was computed over; `None` = outdated.
     reach_loaded: Option<usize>,
+    /// The history's row generation `reach` was computed over.
+    reach_generation: u64,
+    /// How many rows [`Self::extend_reach`] has visited.
+    #[cfg(test)]
+    reach_visited: usize,
     /// The rolling limit of visible-row checks requests.
     ci_budget: CiBudget,
 }
@@ -861,6 +868,9 @@ impl Default for HostingState {
             remote_tips: Vec::new(),
             reach: HashSet::new(),
             reach_loaded: None,
+            reach_generation: 0,
+            #[cfg(test)]
+            reach_visited: 0,
             ci_budget: CiBudget::default(),
         }
     }
@@ -914,15 +924,60 @@ impl HostingState {
     }
 
     /// The tips of the primary remote's remote-tracking branches.
+    #[cfg(test)]
     pub fn remote_tips(&self) -> &[Oid] {
         &self.remote_tips
     }
 
+    /// The row [`Self::extend_reach`] has to continue from, given the rows
+    /// now loaded: `None` when there is nothing to do, 0 to start over.
+    pub fn reach_start(&self, generation: u64, loaded: usize) -> Option<usize> {
+        match self.reach_loaded {
+            Some(done) if generation == self.reach_generation && done <= loaded => {
+                (done < loaded).then_some(done)
+            }
+            _ => Some(0),
+        }
+    }
+
+    /// Adds what the loaded rows from `start` on tell about the commits the
+    /// host has; `start` comes from [`Self::reach_start`], `rows` are
+    /// (commit, parents).
+    ///
+    /// One pass over only the new rows is enough because the history walk is
+    /// `git log --date-order`: a commit never comes before its children, so
+    /// when a row is reached, whether it is in the set is already settled.
+    pub fn extend_reach<'a>(
+        &mut self,
+        generation: u64,
+        start: usize,
+        rows: impl Iterator<Item = (Oid, &'a [Oid])>,
+    ) {
+        if start == 0 {
+            self.reach = self.remote_tips.iter().copied().collect();
+        }
+        let mut loaded = start;
+        for (oid, parents) in rows {
+            if self.reach.contains(&oid) {
+                self.reach.extend(parents.iter().copied());
+            }
+            loaded += 1;
+        }
+        #[cfg(test)]
+        {
+            self.reach_visited += loaded - start;
+        }
+        self.reach_loaded = Some(loaded);
+        self.reach_generation = generation;
+    }
+
     /// Whether the reachable set must be computed again for `loaded` commits.
+    #[cfg(test)]
     pub fn reach_outdated(&self, loaded: usize) -> bool {
         self.reach_loaded != Some(loaded)
     }
 
+    #[cfg(test)]
     pub fn set_reach(&mut self, reach: HashSet<Oid>, loaded: usize) {
         self.reach = reach;
         self.reach_loaded = Some(loaded);
@@ -1286,10 +1341,6 @@ impl Request {
         }
         answers
     }
-}
-
-pub fn unix_now() -> u64 {
-    crate::history_view::unix_now()
 }
 
 /* --------------------------------- popover -------------------------------- */
@@ -2334,6 +2385,127 @@ mod tests {
         let reach = reachable(&[oid(5)], parents);
         assert!(reach.contains(&oid(5)) && reach.contains(&oid(3)) && reach.contains(&oid(2)));
         assert!(!reach.contains(&oid(7)));
+    }
+
+    /// A linear congruential generator: the same graphs on every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % n
+        }
+    }
+
+    type Rows = Vec<(Oid, Vec<Oid>)>;
+
+    /// Rows with children before parents: a commit's parents are later rows,
+    /// or commits that are never loaded (ids from 200 up).
+    fn graph(rng: &mut Lcg) -> Rows {
+        let len = 1 + rng.below(150);
+        (0..len)
+            .map(|row| {
+                let mut parents = Vec::new();
+                for _ in 0..[0, 1, 1, 1, 2, 2, 3][rng.below(7)] {
+                    let older = len - row - 1;
+                    let parent = if older == 0 || rng.below(20) == 0 {
+                        200 + rng.below(20)
+                    } else {
+                        row + 1 + rng.below(older.min(8))
+                    };
+                    parents.push(oid(parent as u8));
+                }
+                (oid(row as u8), parents)
+            })
+            .collect()
+    }
+
+    /// Does what the repository view does once `rows` are loaded.
+    fn catch_up(state: &mut HostingState, generation: u64, rows: &Rows) {
+        if let Some(start) = state.reach_start(generation, rows.len()) {
+            let new = rows[start..].iter().map(|(id, p)| (*id, p.as_slice()));
+            state.extend_reach(generation, start, new);
+        }
+    }
+
+    fn expected_reach(tips: &[Oid], rows: &Rows) -> HashSet<Oid> {
+        let index: HashMap<Oid, &Vec<Oid>> = rows.iter().map(|(id, p)| (*id, p)).collect();
+        reachable(tips, |id| index.get(&id).map(|p| (*p).clone()))
+    }
+
+    fn with_tips(tips: &[Oid]) -> HostingState {
+        let mut state = HostingState::default();
+        state.retarget(None, Vec::new(), tips.to_vec());
+        state
+    }
+
+    /// A chain of `len` commits, `first` being the newest.
+    fn chain(first: u8, len: u8) -> Rows {
+        (first..first + len)
+            .map(|n| (oid(n), vec![oid(n + 1)]))
+            .collect()
+    }
+
+    #[test]
+    fn extending_page_by_page_equals_walking_everything_loaded() {
+        let mut rng = Lcg(7);
+        for _ in 0..300 {
+            let rows = graph(&mut rng);
+            // Tips anywhere in the graph, and one that is not in it.
+            let mut tips = vec![oid(250)];
+            for _ in 0..1 + rng.below(4) {
+                tips.push(oid(rng.below(rows.len()) as u8));
+            }
+            let mut state = with_tips(&tips);
+            let mut loaded = 0;
+            loop {
+                let so_far = rows[..loaded].to_vec();
+                catch_up(&mut state, 0, &so_far);
+                assert_eq!(state.reach, expected_reach(&tips, &so_far));
+                if loaded == rows.len() {
+                    break;
+                }
+                loaded = (loaded + rng.below(20)).min(rows.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_page_visits_only_its_own_rows() {
+        let rows = chain(1, 30);
+        let mut state = with_tips(&[oid(1)]);
+        catch_up(&mut state, 0, &rows[..10].to_vec());
+        assert_eq!(state.reach_visited, 10);
+        catch_up(&mut state, 0, &rows[..25].to_vec());
+        assert_eq!(state.reach_visited, 25);
+        catch_up(&mut state, 0, &rows[..25].to_vec());
+        assert_eq!(state.reach_visited, 25);
+        assert_eq!(state.reach_start(0, 25), None);
+        assert_eq!(state.reach_start(0, 30), Some(25));
+    }
+
+    #[test]
+    fn changed_tips_new_rows_and_fewer_rows_start_over() {
+        let rows = chain(1, 5);
+        let mut state = with_tips(&[oid(1)]);
+        catch_up(&mut state, 0, &rows);
+        assert!(state.on_remote(oid(6)));
+
+        state.retarget(None, Vec::new(), vec![oid(4)]);
+        assert_eq!(state.reach_start(0, 5), Some(0));
+        catch_up(&mut state, 0, &rows);
+        assert!(!state.on_remote(oid(1)) && state.on_remote(oid(6)));
+
+        // As many rows, but other ones.
+        let other: Rows = chain(4, 1).into_iter().chain(chain(20, 4)).collect();
+        assert_eq!(state.reach_start(1, 5), Some(0));
+        catch_up(&mut state, 1, &other);
+        assert_eq!(state.reach, HashSet::from([oid(4), oid(5)]));
+
+        assert_eq!(state.reach_start(1, 4), Some(0));
     }
 
     #[test]

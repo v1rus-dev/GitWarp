@@ -28,8 +28,7 @@ use ui::{
 };
 
 use crate::accounts::TokenError;
-use crate::format::relative_time;
-use crate::history_view::unix_now;
+use crate::format::{relative_time, unix_now};
 use crate::pr_logic::{self, ListError, Listing, PrTab, PrTarget};
 
 /// What the panel asks of the repository view.

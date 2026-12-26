@@ -27,9 +27,9 @@ use ui::{
     IconName, MenuEntry, MenuItem, TextInput, TextInputEvent, ToastKind, Tooltip,
 };
 
-use crate::format::relative_time;
-use crate::history_view::unix_now;
-use crate::new_project_dialog::{field_shell, name_error_text, NewProjectDialog};
+use crate::form_field::field_shell;
+use crate::format::{relative_time, unix_now};
+use crate::new_project_dialog::{name_error_text, NewProjectDialog};
 use crate::project_status::{aggregate, Aggregate, ProjectStatus};
 use crate::projects::{
     project_where, remove_project, rename_project, validate_project_name, ProjectRecord,
@@ -49,10 +49,7 @@ const ROWS_SHOWN: f32 = 3.;
 
 /// Runs `f` on the projects held by the settings global (none without one).
 pub(crate) fn with_projects<R>(cx: &App, f: impl FnOnce(&[ProjectRecord]) -> R) -> R {
-    match cx.try_global::<crate::AppSettings>() {
-        Some(state) => f(&state.settings.projects),
-        None => f(&[]),
-    }
+    crate::read_settings(cx, |settings| f(&settings.projects))
 }
 
 /// The saved projects, most recently opened first. Stable: projects never
@@ -881,7 +878,7 @@ fn build_rename(state: &Entity<RenameDialog>, cx: &App) -> Dialog {
     let body = field_shell(
         ui::t!("projects.name.label"),
         true,
-        dialog.name.clone(),
+        Some(dialog.name.clone()),
         error,
         None,
         colors,
@@ -926,6 +923,7 @@ fn build_rename(state: &Entity<RenameDialog>, cx: &App) -> Dialog {
 mod tests {
     use super::*;
     use crate::projects::ProjectRepo;
+    use crate::test_support::set_settings;
 
     fn record(id: &str, name: &str, opened: u64) -> ProjectRecord {
         ProjectRecord {
@@ -951,17 +949,13 @@ mod tests {
         cx: &mut gpui::TestAppContext,
         projects: Vec<ProjectRecord>,
     ) -> gpui::VisualTestContext {
-        cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
-                    projects,
-                    ..Default::default()
-                },
-                save_in_flight: false,
-                dirty: false,
-            });
-        });
+        set_settings(
+            cx,
+            crate::settings::Settings {
+                projects,
+                ..Default::default()
+            },
+        );
         let (cx, _) = crate::test_support::open_workspace(crate::test_support::git(), cx);
         cx
     }
@@ -995,19 +989,15 @@ mod tests {
                 last_opened: 100 - i,
             })
             .collect();
-        cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
-                    projects: vec![record("p1", "older", 100), record("p2", "newer", 900)],
-                    recent,
-                    show_activity: true,
-                    ..Default::default()
-                },
-                save_in_flight: false,
-                dirty: false,
-            });
-        });
+        set_settings(
+            cx,
+            crate::settings::Settings {
+                projects: vec![record("p1", "older", 100), record("p2", "newer", 900)],
+                recent,
+                show_activity: true,
+                ..Default::default()
+            },
+        );
         let (mut cx, _) = crate::test_support::open_workspace(crate::test_support::git(), cx);
         cx.run_until_parked();
         let rows: Vec<_> = (0..4)
@@ -1086,25 +1076,21 @@ mod tests {
     fn open_with_recent_and_a_focused_project(
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::VisualTestContext, Entity<Workspace>) {
-        cx.update(|cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
-                    projects: vec![record("p1", "only", 100)],
-                    recent: ["a", "b"]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, name)| crate::settings::RecentRepo {
-                            path: PathBuf::from(format!("/nonexistent-recent/{name}")),
-                            last_opened: 50 - i as u64,
-                        })
-                        .collect(),
-                    ..Default::default()
-                },
-                save_in_flight: false,
-                dirty: false,
-            });
-        });
+        set_settings(
+            cx,
+            crate::settings::Settings {
+                projects: vec![record("p1", "only", 100)],
+                recent: ["a", "b"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| crate::settings::RecentRepo {
+                        path: PathBuf::from(format!("/nonexistent-recent/{name}")),
+                        last_opened: 50 - i as u64,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
         let (mut cx, workspace) =
             crate::test_support::open_workspace(crate::test_support::git(), cx);
         cx.run_until_parked();
@@ -1200,25 +1186,12 @@ mod tests {
         assert_eq!(renamed.name, "site");
     }
 
-    fn commit_all(repo: &std::path::Path) {
-        std::fs::write(repo.join("a.txt"), "one").expect("write");
-        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "one"]] {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .output()
-                .expect("git runs");
-            assert!(out.status.success());
-        }
-    }
-
     #[gpui::test]
     fn the_aggregate_column_counts_the_dirty_repositories(cx: &mut gpui::TestAppContext) {
         use crate::test_support::TempRepo;
         let (dirty, clean) = (TempRepo::new("agg-dirty"), TempRepo::new("agg-clean"));
-        commit_all(dirty.path());
-        commit_all(clean.path());
+        dirty.commit("a.txt", "one");
+        clean.commit("a.txt", "one");
         dirty.make_dirty();
         let mut project = record("p1", "agg", 100);
         project.repos = vec![

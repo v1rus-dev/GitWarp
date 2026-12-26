@@ -1,12 +1,30 @@
 //! History of one branch for the worktree page and the History branch
 //! filter: the first-parent line down to the fork point, and merge info.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
+use crate::child::run_with_stdin;
 use crate::log::{parse_record, trim_record, FORMAT, RECORD};
-use crate::{check_output, CommitInfo, Error, Oid, Repo, Result};
+use crate::refs::branch_ref;
+use crate::{check_output, CommitInfo, Error, GitVersion, Oid, Repo, Result};
+
+/// `git patch-id --verbatim` (and patch ids that cover binary files) need 2.39.
+const PATCH_ID_VERBATIM_MIN: GitVersion = GitVersion {
+    major: 2,
+    minor: 39,
+    patch: 0,
+};
+
+/// Makes a patch show every change, whatever the user's diff config hides.
+const FULL_PATCH: [&str; 5] = [
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=none",
+    "--submodule=short",
+];
 
 /// The commits `git log --first-parent <branch>` shows, cut at the fork point.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,13 +77,14 @@ pub(crate) fn branch_log(
     main: Option<&str>,
     limit: usize,
 ) -> Result<BranchLog> {
-    let tip = resolve(repo, branch)?.ok_or(Error::Parse("branch not found"))?;
+    let branch_ref = branch_ref(repo, branch)?.ok_or(Error::Parse("branch not found"))?;
+    let tip = resolve(repo, &branch_ref)?.ok_or(Error::Parse("branch not found"))?;
     let main_ref = match main {
-        Some(main) if main != branch => main_ref_for(repo, branch, main)?,
+        Some(main) if main != branch => main_ref_for(repo, &branch_ref, main)?,
         _ => None,
     };
 
-    let mut commits = first_parent_log(repo, branch, limit)?;
+    let mut commits = first_parent_log(repo, &branch_ref, limit)?;
     let mut fork_point = None;
     if let Some(main_ref) = &main_ref {
         let candidates: Vec<Oid> = commits.iter().map(|c| c.id).collect();
@@ -89,6 +108,173 @@ pub(crate) fn branch_log(
     })
 }
 
+/// Whether `branch` is merged into `main` (both local branch names): looks at
+/// the local main, its upstream and every remote copy of it, and accepts
+/// plain, squash and rebase merges. A branch is never merged into itself.
+/// Callers delete the branch on `true`, so whatever is not proven is `false`:
+/// squash and rebase merges need git 2.39 and an exact patch match.
+/// Read-only: writes no objects or refs.
+pub(crate) fn branch_merged(repo: &Repo, branch: &str, main: &str) -> Result<bool> {
+    let tip =
+        resolve(repo, &format!("refs/heads/{branch}"))?.ok_or(Error::Parse("branch not found"))?;
+    if branch == main {
+        return Ok(false);
+    }
+    let mut names = vec![format!("refs/heads/{main}")];
+    let upstream = repo
+        .command()
+        .args([
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--symbolic-full-name",
+            "--end-of-options",
+        ])
+        .arg(format!("{main}@{{upstream}}"))
+        .output()
+        .map_err(Error::Spawn)?;
+    if upstream.status.success() {
+        let name = String::from_utf8_lossy(&upstream.stdout).trim().to_owned();
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    for remote in repo.remotes()? {
+        names.push(format!("refs/remotes/{remote}/{main}"));
+    }
+    let mut targets: Vec<Oid> = Vec::new();
+    for name in names {
+        if let Some(oid) = resolve(repo, &name)? {
+            if !targets.contains(&oid) {
+                targets.push(oid);
+            }
+        }
+    }
+    for target in targets {
+        if is_ancestor(repo, tip, target)? || patches_merged(repo, tip, target)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_ancestor(repo: &Repo, tip: Oid, target: Oid) -> Result<bool> {
+    let out = repo
+        .command()
+        .args(["merge-base", "--is-ancestor"])
+        .arg(tip.to_string())
+        .arg(target.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => check_output(out, "merge-base --is-ancestor").map(|_| false),
+    }
+}
+
+/// Whether the target got the branch's changes since the fork point as other
+/// commits: every branch commit has a twin there (a rebase merge), or one
+/// commit there is the branch's whole diff (a squash merge). Compares verbatim
+/// patch ids: `git cherry` and `patch-id --stable` ignore whitespace.
+fn patches_merged(repo: &Repo, tip: Oid, target: Oid) -> Result<bool> {
+    if repo.git_version() < PATCH_ID_VERBATIM_MIN {
+        return Ok(false);
+    }
+    let base = repo
+        .command()
+        .args(["merge-base"])
+        .arg(target.to_string())
+        .arg(tip.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    if !base.status.success() {
+        return Ok(false);
+    }
+    let Some(base) = Oid::from_hex(String::from_utf8_lossy(&base.stdout).trim()) else {
+        return Ok(false);
+    };
+    if base == tip {
+        return Ok(false);
+    }
+    // Reading patches is slow, so a fork far behind the target stays unproven.
+    let ids = patch_ids(repo, commit_patches(repo, base, target, Some(1000))?)?;
+    let on_target: HashSet<&str> = ids.lines().filter_map(patch_id).collect();
+    if on_target.is_empty() {
+        return Ok(false);
+    }
+    Ok(rebase_merged(repo, base, tip, &on_target)? || squash_merged(repo, base, tip, &on_target)?)
+}
+
+/// Every commit of `base..tip` has its patch on the target. A merge commit can
+/// hold changes of its own and an empty commit has no patch id, so a range with
+/// either is unproven.
+fn rebase_merged(repo: &Repo, base: Oid, tip: Oid, on_target: &HashSet<&str>) -> Result<bool> {
+    let out = repo
+        .command()
+        .args(["rev-list", "--parents"])
+        .arg(format!("{base}..{tip}"))
+        .output()
+        .map_err(Error::Spawn)?;
+    let out = check_output(out, "rev-list --parents")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.lines().any(|l| l.split_whitespace().count() > 2) {
+        return Ok(false);
+    }
+    let patches = patch_ids(repo, commit_patches(repo, base, tip, None)?)?;
+    let ids = || patches.lines().filter_map(patch_id);
+    Ok(ids().count() == text.lines().count() && ids().all(|id| on_target.contains(id)))
+}
+
+/// The branch's whole diff from the fork point is one commit on the target.
+fn squash_merged(repo: &Repo, base: Oid, tip: Oid, on_target: &HashSet<&str>) -> Result<bool> {
+    let diff = repo
+        .command()
+        .arg("diff")
+        .args(FULL_PATCH)
+        .arg(base.to_string())
+        .arg(tip.to_string())
+        .output()
+        .map_err(Error::Spawn)?;
+    let diff = check_output(diff, "diff")?;
+    let ids = patch_ids(repo, diff.stdout)?;
+    Ok(ids
+        .lines()
+        .next()
+        .and_then(patch_id)
+        .is_some_and(|id| on_target.contains(id)))
+}
+
+/// `git log -p` of the non-merge commits in `base..to`, for [`patch_ids`].
+fn commit_patches(repo: &Repo, base: Oid, to: Oid, limit: Option<usize>) -> Result<Vec<u8>> {
+    let mut cmd = repo.command();
+    cmd.args(["log", "-p", "--no-merges", "--format=commit %H"])
+        .args(FULL_PATCH);
+    if let Some(limit) = limit {
+        cmd.arg(format!("--max-count={limit}"));
+    }
+    let out = cmd
+        .arg(format!("{base}..{to}"))
+        .output()
+        .map_err(Error::Spawn)?;
+    Ok(check_output(out, "log -p")?.stdout)
+}
+
+/// The patch id of one `<patch id> <commit id>` line.
+fn patch_id(line: &str) -> Option<&str> {
+    line.split_whitespace().next()
+}
+
+/// Pipes `input` through `git patch-id --verbatim`.
+fn patch_ids(repo: &Repo, input: Vec<u8>) -> Result<String> {
+    let mut command = repo.command();
+    command.args(["patch-id", "--verbatim"]);
+    // A failed write just means patch-id stopped reading.
+    let (out, _) = run_with_stdin(&mut command, &input)?;
+    let out = check_output(out, "patch-id")?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn resolve(repo: &Repo, rev: &str) -> Result<Option<Oid>> {
     let out = repo
         .command()
@@ -99,11 +285,10 @@ fn resolve(repo: &Repo, rev: &str) -> Result<Option<Oid>> {
     Ok(Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-/// For a remote branch `origin/x`, main is `origin/<main>` when that exists;
-/// otherwise the local `main`.
-fn main_ref_for(repo: &Repo, branch: &str, main: &str) -> Result<Option<String>> {
-    let is_local = resolve(repo, &format!("refs/heads/{branch}"))?.is_some();
-    if !is_local {
+/// For a remote branch `refs/remotes/origin/x`, main is `origin/<main>` when
+/// that exists; otherwise the local `main`.
+fn main_ref_for(repo: &Repo, branch_ref: &str, main: &str) -> Result<Option<String>> {
+    if let Some(branch) = branch_ref.strip_prefix("refs/remotes/") {
         for remote in repo.remotes()? {
             if branch.starts_with(&format!("{remote}/")) {
                 let remote_main = format!("refs/remotes/{remote}/{main}");
@@ -117,13 +302,13 @@ fn main_ref_for(repo: &Repo, branch: &str, main: &str) -> Result<Option<String>>
     Ok(resolve(repo, &local)?.map(|_| local))
 }
 
-fn first_parent_log(repo: &Repo, branch: &str, limit: usize) -> Result<Vec<CommitInfo>> {
+fn first_parent_log(repo: &Repo, branch_ref: &str, limit: usize) -> Result<Vec<CommitInfo>> {
     let out = repo
         .command()
         .args(["log", "--first-parent", "--no-decorate", FORMAT])
         .arg(format!("--max-count={limit}"))
         .arg("--end-of-options")
-        .arg(branch)
+        .arg(branch_ref)
         .arg("--")
         .output()
         .map_err(Error::Spawn)?;

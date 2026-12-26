@@ -3,6 +3,8 @@ use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::child::{drain_stderr, finish};
+use crate::refs::has_head;
 use crate::{Error, Oid, Repo, Result};
 
 pub(crate) const FIELD: u8 = 0x1f;
@@ -149,13 +151,7 @@ impl LogStream {
             .spawn()
             .map_err(Error::Spawn)?;
         let stdout = child.stdout.take().ok_or(Error::Parse("git log stdout"))?;
-        let stderr = child.stderr.take().map(|mut e| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = e.read_to_end(&mut bytes);
-                crate::decode_bytes(bytes)
-            })
-        });
+        let stderr = child.stderr.take().map(drain_stderr);
         Ok(Self {
             running: Some(Running {
                 child: Arc::new(Mutex::new(Some(child))),
@@ -207,15 +203,6 @@ impl LogStream {
             Err(e) => Some(Error::Io(e)),
         }
     }
-}
-
-fn has_head(repo: &Repo) -> Result<bool> {
-    let out = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .output()
-        .map_err(Error::Spawn)?;
-    Ok(out.status.success())
 }
 
 impl Iterator for LogStream {
@@ -281,13 +268,7 @@ impl CommitCount {
             .stdout
             .take()
             .ok_or(Error::Parse("rev-list --count stdout"))?;
-        let stderr = child.stderr.take().map(|mut e| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = e.read_to_end(&mut bytes);
-                crate::decode_bytes(bytes)
-            })
-        });
+        let stderr = child.stderr.take().map(drain_stderr);
         Ok(Self {
             child: Arc::new(Mutex::new(Some(child))),
             stdout: Some(stdout),
@@ -394,6 +375,7 @@ pub(crate) fn commits_on_day_in(
     }
     let mut child = cmd.spawn().map_err(Error::Spawn)?;
     let stdout = child.stdout.take().ok_or(Error::Parse("git log stdout"))?;
+    let stderr = child.stderr.take().map(drain_stderr);
     let me = me.map(str::to_lowercase);
     let mut reader = BufReader::with_capacity(256 * 1024, stdout);
     let mut buf = Vec::new();
@@ -426,14 +408,7 @@ pub(crate) fn commits_on_day_in(
         found.push(parse_record(rest)?);
     }
     drop(reader);
-    let out = child.wait_with_output().map_err(Error::Io)?;
-    if !out.status.success() {
-        return Err(Error::Git {
-            command: "log --all",
-            code: out.status.code(),
-            stderr: crate::decode_bytes(out.stderr),
-        });
-    }
+    finish(child, stderr, "log --all")?;
     Ok(found)
 }
 

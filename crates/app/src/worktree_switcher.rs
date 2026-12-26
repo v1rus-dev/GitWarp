@@ -32,6 +32,7 @@ use ui::{
 
 use crate::format::display_path;
 use crate::palette::{self, fuzzy};
+use crate::path_preview::{self, PathPreview};
 use crate::repo_view::{OpenWorktreeSwitcher, TOOL_H};
 use crate::worktree_glyphs::worktree_glyphs;
 use crate::worktrees_model::{BranchCheck, WorktreeEntry, WorktreesModel};
@@ -305,7 +306,7 @@ pub(crate) struct WorktreeSwitcher {
     query: String,
     items: Vec<Item>,
     /// The folder the create line would use, shown under it.
-    create_path: Option<String>,
+    preview: PathPreview,
     selected: usize,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -338,7 +339,7 @@ impl WorktreeSwitcher {
             add,
             query: String::new(),
             items: Vec::new(),
-            create_path: None,
+            preview: PathPreview::default(),
             selected: 0,
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -366,12 +367,11 @@ impl WorktreeSwitcher {
         let model = self.model.read(cx);
         let check = model.check_branch(&self.query);
         self.items = items_for(model.entries(), &self.query, &check);
-        self.create_path = self.items.iter().find_map(|item| match item {
-            Item::Create { name, .. } => {
-                Some(display_path(&model.preview_path(name, cx), model.home()))
-            }
+        let request = self.items.iter().find_map(|item| match item {
+            Item::Create { name, .. } => Some(model.path_request(name, cx)),
             _ => None,
         });
+        path_preview::sync(self, |this| &mut this.preview, request, cx);
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         cx.notify();
     }
@@ -639,7 +639,12 @@ impl WorktreeSwitcher {
                             .text_size(FS_SM)
                             .font_family(FONT_MONO)
                             .text_color(colors.muted)
-                            .child(self.create_path.clone().unwrap_or_default()),
+                            .child(
+                                self.preview
+                                    .path()
+                                    .map(|path| display_path(&path, self.model.read(cx).home()))
+                                    .unwrap_or_default(),
+                            ),
                     ),
             )
             .child(Kbd::new("Enter"))
@@ -1050,27 +1055,12 @@ mod tests {
 
     // ----- the popover in a real window -----
 
-    use std::process::Command;
-
     use git_core::Repo;
     use gpui::{TestAppContext, VisualTestContext};
 
     use crate::settings::{AfterCreate, WorktreeSettings};
-    use crate::test_support::{git, open_workspace, TempRepo};
+    use crate::test_support::{commit_file, git, open_workspace, run_git, set_settings, TempRepo};
     use crate::workspace::Workspace;
-
-    fn run(dir: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .expect("git is installed");
-        assert!(status.success(), "git {args:?} failed");
-    }
 
     fn sibling(repo: &TempRepo, suffix: &str) -> PathBuf {
         let path = repo.path().parent().unwrap().join(format!(
@@ -1089,24 +1079,20 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (VisualTestContext, Entity<Workspace>) {
         let (mut cx, workspace) = open_workspace(git(), cx);
-        cx.update(|_, cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
-                    worktrees: WorktreeSettings {
-                        base: base.display().to_string(),
-                        template: "{branch}".to_owned(),
-                        after_create: after,
-                        copy_env: false,
-                        ..WorktreeSettings::default()
-                    },
-                    ..crate::settings::Settings::default()
+        set_settings(
+            &mut cx,
+            crate::settings::Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    after_create: after,
+                    copy_env: false,
+                    ..WorktreeSettings::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
-            bind_keys(cx);
-        });
+                ..crate::settings::Settings::default()
+            },
+        );
+        cx.update(|_, cx| bind_keys(cx));
         let path = repo.path().to_path_buf();
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -1144,9 +1130,7 @@ mod tests {
     #[gpui::test]
     fn escape_closes_the_popover_and_returns_the_focus(cx: &mut TestAppContext) {
         let repo = TempRepo::new("wtsw-escape");
-        std::fs::write(repo.path().join("a.txt"), "one").unwrap();
-        run(repo.path(), &["add", "a.txt"]);
-        run(repo.path(), &["commit", "-qm", "one"]);
+        commit_file(repo.path(), "a.txt", "one");
         let base = sibling(&repo, "wts");
         let (mut cx, workspace) = open_repo(&repo, AfterCreate::Switch, &base, cx);
         let before = cx.update(|window, cx| window.focused(cx));
@@ -1187,10 +1171,8 @@ mod tests {
     #[gpui::test]
     fn alt_number_switches_to_that_worktree(cx: &mut TestAppContext) {
         let repo = TempRepo::new("wtsw-alt");
-        std::fs::write(repo.path().join("a.txt"), "one").unwrap();
-        run(repo.path(), &["add", "a.txt"]);
-        run(repo.path(), &["commit", "-qm", "one"]);
-        run(repo.path(), &["branch", "extra"]);
+        commit_file(repo.path(), "a.txt", "one");
+        run_git(repo.path(), &["branch", "extra"]);
         let linked = sibling(&repo, "linked");
         Repo::open(git(), repo.path())
             .unwrap()
@@ -1217,10 +1199,8 @@ mod tests {
     #[gpui::test]
     fn alt_number_is_ignored_once_a_query_is_typed(cx: &mut TestAppContext) {
         let repo = TempRepo::new("wtsw-alt-query");
-        std::fs::write(repo.path().join("a.txt"), "one").unwrap();
-        run(repo.path(), &["add", "a.txt"]);
-        run(repo.path(), &["commit", "-qm", "one"]);
-        run(repo.path(), &["branch", "extra"]);
+        commit_file(repo.path(), "a.txt", "one");
+        run_git(repo.path(), &["branch", "extra"]);
         let linked = sibling(&repo, "linked-q");
         Repo::open(git(), repo.path())
             .unwrap()
@@ -1246,9 +1226,7 @@ mod tests {
     #[gpui::test]
     fn enter_on_the_create_line_makes_the_worktree(cx: &mut TestAppContext) {
         let repo = TempRepo::new("wtsw-create");
-        std::fs::write(repo.path().join("a.txt"), "one").unwrap();
-        run(repo.path(), &["add", "a.txt"]);
-        run(repo.path(), &["commit", "-qm", "one"]);
+        commit_file(repo.path(), "a.txt", "one");
         let base = sibling(&repo, "wts");
         let (mut cx, workspace) = open_repo(&repo, AfterCreate::Switch, &base, cx);
 
@@ -1275,9 +1253,7 @@ mod tests {
     #[gpui::test]
     fn an_invalid_name_cannot_be_run(cx: &mut TestAppContext) {
         let repo = TempRepo::new("wtsw-invalid");
-        std::fs::write(repo.path().join("a.txt"), "one").unwrap();
-        run(repo.path(), &["add", "a.txt"]);
-        run(repo.path(), &["commit", "-qm", "one"]);
+        commit_file(repo.path(), "a.txt", "one");
         let base = sibling(&repo, "wts");
         let (mut cx, _workspace) = open_repo(&repo, AfterCreate::Switch, &base, cx);
 
@@ -1292,5 +1268,37 @@ mod tests {
             "Enter on the unavailable line must leave the popover open"
         );
         assert!(!base.exists(), "nothing was created");
+    }
+
+    #[gpui::test]
+    fn the_shown_path_skips_a_folder_found_on_disk(cx: &mut TestAppContext) {
+        let repo = TempRepo::new("wtsw-preview");
+        commit_file(repo.path(), "a.txt", "one");
+        let base = sibling(&repo, "wts");
+        std::fs::create_dir_all(base.join("feat-new")).unwrap();
+        let (mut cx, workspace) = open_repo(&repo, AfterCreate::Switch, &base, cx);
+
+        let switcher = cx.update(|window, cx| {
+            let model = workspace
+                .read(cx)
+                .repository_for_test()
+                .unwrap()
+                .read(cx)
+                .worktrees_model();
+            let anchor = Bounds::new(point(px(0.), px(0.)), gpui::size(px(200.), px(28.)));
+            open(model, anchor, Rc::new(|_, _| {}), window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            switcher.update(cx, |view, cx| {
+                view.set_query("feat/new".to_owned(), cx);
+                assert_eq!(view.preview.path(), Some(base.join("feat-new")));
+            });
+        });
+        cx.run_until_parked();
+        switcher.read_with(&cx, |view, _| {
+            assert_eq!(view.preview.path(), Some(base.join("feat-new-2")));
+        });
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

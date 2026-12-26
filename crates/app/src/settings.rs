@@ -3,10 +3,15 @@
 //! The file is JSON in the platform config directory. Loading is tolerant: a
 //! bad field falls back to its default instead of losing the whole file.
 
+mod merge;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -438,12 +443,7 @@ impl Settings {
     pub fn touch_worktree(&mut self, path: &Path, now: u64) {
         self.worktree_recency
             .insert(path.to_string_lossy().into_owned(), now);
-        if self.worktree_recency.len() > WORKTREE_RECENCY_LIMIT {
-            let mut times: Vec<u64> = self.worktree_recency.values().copied().collect();
-            times.sort_unstable_by(|a, b| b.cmp(a));
-            let cutoff = times[WORKTREE_RECENCY_LIMIT - 1];
-            self.worktree_recency.retain(|_, time| *time >= cutoff);
-        }
+        trim_worktree_recency(&mut self.worktree_recency);
     }
 
     /// Drops the recent entries for which `is_worktree` holds (linked worktrees
@@ -573,6 +573,16 @@ impl Settings {
         self.signing_key = self.signing_key.trim().to_owned();
         normalize_accounts(&mut self.accounts);
         normalize_projects(&mut self.projects, &mut self.last_project);
+    }
+}
+
+/// Keeps the most recent [`WORKTREE_RECENCY_LIMIT`] folders.
+fn trim_worktree_recency(recency: &mut BTreeMap<String, u64>) {
+    if recency.len() > WORKTREE_RECENCY_LIMIT {
+        let mut times: Vec<u64> = recency.values().copied().collect();
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        let cutoff = times[WORKTREE_RECENCY_LIMIT - 1];
+        recency.retain(|_, time| *time >= cutoff);
     }
 }
 
@@ -864,55 +874,160 @@ pub fn config_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opti
     }
 }
 
+/// The sequence number of a snapshot. Take it when the snapshot is taken, so
+/// that a write which is delayed cannot pass for a newer one.
+pub fn next_sequence() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// How long a save waits for another process that is saving. Short, because
+/// the save on quit runs on the UI thread.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// The pause between two attempts to take the lock.
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
 /// Reads and writes `settings.json` at an explicit path.
+///
+/// A save keeps what another process wrote to the file since this store loaded
+/// or last saved it (see [`merge`]). Clones share that knowledge, so a process
+/// uses clones of the store it loaded from.
+#[derive(Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    state: Arc<Mutex<StoreState>>,
+}
+
+/// What a store knows about its file.
+#[derive(Default)]
+struct StoreState {
+    /// The settings this process loaded or last saved. `None` before either:
+    /// then a save replaces the file.
+    base: Option<Settings>,
+    /// The content of the file while it says the same as `base`. `None` when
+    /// the file also holds changes of another process.
+    synced: Option<Vec<u8>>,
+    /// The sequence number of the last snapshot written.
+    written: Option<u64>,
 }
 
 impl SettingsStore {
     /// Creates a store for the settings file at `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            state: Arc::default(),
+        }
+    }
+
+    /// The settings file.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Loads the settings, falling back to defaults for a missing or broken file.
     pub fn load(&self) -> Settings {
+        let mut state = self.state();
+        let (synced, settings) = self.read().unzip();
+        let settings = settings.unwrap_or_default();
+        state.base = Some(settings.clone());
+        state.synced = synced;
+        settings
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, StoreState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The content of the file and the settings in it, or `None` when it is
+    /// missing or broken. A broken file is backed up.
+    fn read(&self) -> Option<(Vec<u8>, Settings)> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(e) => {
                 log::warn!("failed to read settings from {}: {e}", self.path.display());
                 self.backup();
-                return Settings::default();
+                return None;
             }
         };
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(value) => {
-                let mut settings = settings_from_value(value);
+        match serde_json::from_slice::<Map<String, Value>>(&bytes) {
+            Ok(object) => {
+                let mut settings = settings_from_object(object);
                 settings.normalize();
-                settings
+                Some((bytes, settings))
             }
             Err(e) => {
                 log::warn!("invalid settings file {}: {e}", self.path.display());
                 self.backup();
-                Settings::default()
+                None
+            }
+        }
+    }
+
+    /// Takes the lock that keeps other processes from saving, until the file
+    /// is dropped. It is a file of its own, because a save replaces the
+    /// settings file. `None` when it cannot be taken by `deadline`: saving
+    /// without it is better than not saving.
+    fn lock_file(&self, deadline: Instant) -> Option<fs::File> {
+        let path = self.path.with_file_name("settings.json.lock");
+        let opened = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(e) => {
+                log::warn!("failed to open {}: {e}", path.display());
+                return None;
+            }
+        };
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(e) => {
+                    log::warn!("saving settings without the lock {}: {e}", path.display());
+                    return None;
+                }
             }
         }
     }
 
     /// Writes the settings atomically, creating the parent directory.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
+        self.save_snapshot(next_sequence(), settings)
+    }
+
+    /// Like [`save`](Self::save) for a snapshot numbered by [`next_sequence`].
+    /// Does nothing when this store has already written a newer snapshot.
+    pub fn save_snapshot(&self, sequence: u64, settings: &Settings) -> io::Result<()> {
+        // Counted from here: waiting for a save of this process is part of it.
+        let deadline = Instant::now() + LOCK_WAIT;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+        let ours = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
         // The quit flush can run while a background save is still writing:
-        // saves in this process take turns, so the later snapshot is renamed
-        // last and wins.
-        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = SAVING
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // saves in this process take turns. The lock is not fair, so the number
+        // of the last one written is what keeps an older snapshot from winning.
+        let mut state = self.state();
+        if state.written.is_some_and(|last| last > sequence) {
+            return Ok(());
+        }
+        let _lock = self.lock_file(deadline);
+        let json = match (&state.base, self.read()) {
+            (Some(base), Some((content, disk))) if state.synced.as_ref() != Some(&content) => {
+                let merged = merge::merge(base, settings, &disk);
+                serde_json::to_vec_pretty(&merged).map_err(io::Error::other)?
+            }
+            _ => ours.clone(),
+        };
         // Unique per process, so two instances saving at once cannot rename
         // each other's half-written file over the settings.
         let tmp = self
@@ -922,7 +1037,13 @@ impl SettingsStore {
         file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &self.path)
+        fs::rename(&tmp, &self.path)?;
+        // Not the merged settings: what the other process changed is not known
+        // to the rest of this one, and must not look like deleted here.
+        state.base = Some(settings.clone());
+        state.synced = (json == ours).then_some(json);
+        state.written = Some(sequence);
+        Ok(())
     }
 
     /// Keeps a broken file around as `settings.json.bak`.
@@ -935,11 +1056,7 @@ impl SettingsStore {
 }
 
 /// Parses the top-level object one known key at a time.
-fn settings_from_value(value: Value) -> Settings {
-    let Value::Object(mut object) = value else {
-        log::warn!("invalid settings file: expected a JSON object");
-        return Settings::default();
-    };
+fn settings_from_object(mut object: Map<String, Value>) -> Settings {
     let defaults = Settings::default();
     Settings {
         theme: take(&mut object, "theme", defaults.theme),
@@ -1662,6 +1779,203 @@ mod tests {
         many.remove_recent(Path::new("/repo10"));
         assert_eq!(many.recent.len(), RECENT_LIMIT - 1);
         assert!(!many.recent.iter().any(|r| r.path == Path::new("/repo10")));
+    }
+
+    #[test]
+    fn an_older_snapshot_written_late_does_not_replace_a_newer_one() {
+        let dir = TempDir::new("stale-snapshot");
+        let store = SettingsStore::new(settings_path(dir.path()));
+        let older = next_sequence();
+        let newer = next_sequence();
+        let settings = |theme| Settings {
+            theme,
+            ..Settings::default()
+        };
+
+        store
+            .save_snapshot(newer, &settings(ThemePref::Dark))
+            .unwrap();
+        store
+            .save_snapshot(older, &settings(ThemePref::Light))
+            .unwrap();
+
+        assert_eq!(store.load().theme, ThemePref::Dark);
+    }
+
+    /// Two processes that have both loaded `json` (or no file), and their path.
+    fn two_stores(dir: &TempDir, json: Option<&str>) -> [(SettingsStore, Settings); 2] {
+        let path = settings_path(dir.path());
+        if let Some(json) = json {
+            fs::write(&path, json).unwrap();
+        }
+        [(); 2].map(|()| {
+            let store = SettingsStore::new(&path);
+            let settings = store.load();
+            (store, settings)
+        })
+    }
+
+    /// Settings with an account, a project and a recent repository named `id`.
+    fn add_items(settings: &mut Settings, id: &str) {
+        settings
+            .accounts
+            .push(account(id, "github", "https://github.com", id));
+        settings
+            .projects
+            .insert(0, project(id, id, &[&format!("/p/{id}")]));
+        settings.touch_recent(pb(id), 10);
+    }
+
+    fn remove_items(settings: &mut Settings, id: &str) {
+        settings.accounts.retain(|account| account.id != id);
+        settings.projects.retain(|project| project.id != id);
+        settings.remove_recent(&pb(id));
+    }
+
+    /// The ids of the accounts and projects, and the recent paths.
+    fn items(settings: &Settings) -> (Vec<&str>, Vec<&str>, Vec<&Path>) {
+        (
+            settings.accounts.iter().map(|a| a.id.as_str()).collect(),
+            settings.projects.iter().map(|p| p.id.as_str()).collect(),
+            paths(settings),
+        )
+    }
+
+    fn on_disk(dir: &TempDir) -> Settings {
+        SettingsStore::new(settings_path(dir.path())).load()
+    }
+
+    #[test]
+    fn a_save_keeps_what_another_process_added() {
+        let dir = TempDir::new("two-add");
+        let [(a, mut ours), (b, mut theirs)] = two_stores(&dir, None);
+        add_items(&mut theirs, "b");
+        b.save(&theirs).unwrap();
+
+        // Twice: the second save must not take the merged items for deleted.
+        for width in [300.0, 310.0] {
+            ours.sidebar_width = width;
+            a.save(&ours).unwrap();
+
+            let saved = on_disk(&dir);
+            assert_eq!(saved.sidebar_width, width);
+            assert_eq!(items(&saved), (vec!["b"], vec!["b"], vec![&*pb("b")]));
+        }
+    }
+
+    #[test]
+    fn deletions_survive_a_later_save_of_the_other_process() {
+        let dir = TempDir::new("two-delete");
+        let mut start = Settings::default();
+        for id in ["x", "y", "z"] {
+            add_items(&mut start, id);
+        }
+        let json = serde_json::to_string(&start).unwrap();
+        let [(a, mut ours), (b, mut theirs)] = two_stores(&dir, Some(&json));
+
+        remove_items(&mut theirs, "x");
+        b.save(&theirs).unwrap();
+        // Changed here, deleted there: stays deleted.
+        ours.projects.iter_mut().for_each(|p| p.last_opened = 99);
+        ours.touch_recent(pb("x"), 99);
+        a.save(&ours).unwrap();
+        assert_eq!(
+            items(&on_disk(&dir)),
+            (vec!["y", "z"], vec!["z", "y"], vec![&*pb("z"), &*pb("y")])
+        );
+
+        remove_items(&mut ours, "y");
+        a.save(&ours).unwrap();
+        theirs.sidebar_width = 300.0;
+        b.save(&theirs).unwrap();
+        assert_eq!(
+            items(&on_disk(&dir)),
+            (vec!["z"], vec!["z"], vec![&*pb("z")])
+        );
+    }
+
+    #[test]
+    fn a_deleted_legacy_account_does_not_come_back() {
+        let dir = TempDir::new("two-legacy");
+        let [(a, mut ours), (b, mut theirs)] =
+            two_stores(&dir, Some(r#"{"account_github": "octo"}"#));
+        assert_eq!(ours.accounts.len(), 1);
+
+        ours.accounts.clear();
+        a.save(&ours).unwrap();
+        theirs.sidebar_width = 300.0;
+        b.save(&theirs).unwrap();
+        assert!(on_disk(&dir).accounts.is_empty());
+
+        // Also while the file still holds the old key, rewritten meanwhile.
+        let [(a, mut ours), _] = two_stores(&dir, Some(r#"{"account_github": "octo"}"#));
+        fs::write(
+            settings_path(dir.path()),
+            r#"{"account_github": "octo", "theme": "dark"}"#,
+        )
+        .unwrap();
+        ours.accounts.clear();
+        a.save(&ours).unwrap();
+        let saved = on_disk(&dir);
+        assert!(saved.accounts.is_empty());
+        assert_eq!(saved.theme, ThemePref::Dark);
+    }
+
+    #[test]
+    fn without_a_second_writer_the_file_is_exactly_the_snapshot() {
+        let dir = TempDir::new("single-writer");
+        let [(store, mut settings), _] = two_stores(&dir, Some(r#"{"account_github": "octo"}"#));
+
+        // Values `normalize` would change, and recent entries out of order.
+        settings.merge_command = " tool ".to_owned();
+        settings.recent = recent_of(&["a", "b"]).recent;
+        settings.recent.reverse();
+        for width in [20.0, 300.0] {
+            settings.sidebar_width = width;
+            store.save(&settings).unwrap();
+            assert_eq!(
+                fs::read(settings_path(dir.path())).unwrap(),
+                serde_json::to_vec_pretty(&settings).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_save_goes_on_when_the_lock_stays_held() {
+        let dir = TempDir::new("held-lock");
+        let store = SettingsStore::new(settings_path(dir.path()));
+        let held = fs::File::create(dir.path().join("settings.json.lock")).unwrap();
+        held.lock().unwrap();
+
+        let start = Instant::now();
+        store
+            .save(&Settings {
+                theme: ThemePref::Dark,
+                ..Settings::default()
+            })
+            .unwrap();
+
+        assert!(start.elapsed() >= LOCK_WAIT);
+        assert_eq!(on_disk(&dir).theme, ThemePref::Dark);
+        drop(held);
+    }
+
+    #[test]
+    fn a_file_broken_meanwhile_is_backed_up_and_replaced() {
+        for broken in ["{oops", "null"] {
+            let dir = TempDir::new("broken-meanwhile");
+            let mut start = Settings::default();
+            add_items(&mut start, "x");
+            let json = serde_json::to_string(&start).unwrap();
+            let [(store, settings), _] = two_stores(&dir, Some(&json));
+            fs::write(settings_path(dir.path()), broken).unwrap();
+
+            store.save(&settings).unwrap();
+
+            assert_eq!(on_disk(&dir), settings);
+            let backup = fs::read_to_string(dir.path().join("settings.json.bak"));
+            assert_eq!(backup.unwrap(), broken);
+        }
     }
 
     #[test]

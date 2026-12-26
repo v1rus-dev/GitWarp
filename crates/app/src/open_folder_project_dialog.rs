@@ -26,12 +26,10 @@ use ui::{
     TextInput, TextInputEvent, ToastKind,
 };
 
-use crate::format::{display_path, home_dir};
-use crate::history_view::unix_now;
+use crate::form_field::field_shell;
+use crate::format::{display_path, home_dir, unix_now};
 use crate::init_flow::ProbeError;
-use crate::new_project_dialog::{
-    checklist, field_shell, name_error_text, pick_head, ChecklistRow, ToggleFn,
-};
+use crate::new_project_dialog::{checklist, name_error_text, pick_head, ChecklistRow, ToggleFn};
 use crate::projects::{
     canonical_root, create_project, default_project_name, project_for_folder,
     validate_project_name, NameError, ProjectRecord,
@@ -431,7 +429,7 @@ fn build(state: &Entity<OpenFolderProjectDialog>, cx: &App) -> Dialog {
         .child(field_shell(
             ui::t!("projects.open.name_label"),
             false,
-            dialog.name.clone(),
+            Some(dialog.name.clone()),
             name_error,
             Some(ui::t!("projects.open.name_help")),
             colors,

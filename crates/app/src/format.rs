@@ -13,6 +13,14 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
         )
 }
 
+/// Seconds since the unix epoch; 0 if the clock is before it.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Group `count` with thousands separators.
 pub fn format_count(count: usize) -> String {
     let digits = count.to_string();

@@ -6,7 +6,8 @@ use std::rc::Rc;
 use gpui::{
     div, prelude::*, px, uniform_list, Context, Entity, FocusHandle, IntoElement, KeyUpEvent,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, TestAppContext, UniformListScrollHandle, VisualTestContext, Window,
+    ScrollHandle, StyleRefinement, TestAppContext, UniformListScrollHandle, VisualTestContext,
+    Window,
 };
 
 use ui::{
@@ -254,6 +255,80 @@ fn a_double_click_on_a_leaf_activates_and_opens_it(cx: &mut TestAppContext) {
         opens, 1,
         "the second click of a double click must open the leaf"
     );
+}
+
+/// A tree whose listeners change nothing, counting how often it is built.
+struct CountedTree {
+    builds: usize,
+}
+
+impl Render for CountedTree {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.builds += 1;
+        div().size_full().child(
+            Tree::new(
+                "cached-tree",
+                vec![TreeNodeData::new("one"), TreeNodeData::new("two")],
+            )
+            .on_activate(|_, _, _| {})
+            .on_context_menu(|_, _, _, _| {}),
+        )
+    }
+}
+
+struct CachedTreeRoot {
+    tree: Entity<CountedTree>,
+}
+
+impl Render for CachedTreeRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let tree = self
+            .tree
+            .clone()
+            .cached(StyleRefinement::default().size_full());
+        // GPUI refreshes the whole window on a press on any element with an id,
+        // unless the default was prevented. Preventing it leaves the tree's
+        // own notify as the only thing that can redraw the cached view.
+        let content = div()
+            .size_full()
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .child(div().w(px(240.)).h(px(320.)).child(tree));
+        focus::track_pointer(content)
+    }
+}
+
+#[gpui::test]
+fn a_click_that_moves_the_marker_rebuilds_a_tree_in_a_cached_view(cx: &mut TestAppContext) {
+    let (view, cx) = start(cx, |cx| CachedTreeRoot {
+        tree: cx.new(|_| CountedTree { builds: 0 }),
+    });
+    let builds = |cx: &mut VisualTestContext| cx.read(|app| view.read(app).tree.read(app).builds);
+    let one = cx
+        .debug_bounds("cached-tree-node-0")
+        .expect("first tree row was not drawn")
+        .center();
+    let two = cx
+        .debug_bounds("cached-tree-node-1")
+        .expect("second tree row was not drawn")
+        .center();
+    // The first click also moves the focus, which redraws everything.
+    click_at(cx, one, 1);
+
+    for (button, position) in [(MouseButton::Left, two), (MouseButton::Right, one)] {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let before = builds(cx);
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(builds(cx), before, "the tree is not cached");
+
+        cx.simulate_mouse_down(position, button, Modifiers::default());
+        assert!(
+            builds(cx) > before,
+            "a {button:?} click moved the marker without a redraw"
+        );
+        cx.simulate_mouse_up(position, button, Modifiers::default());
+    }
 }
 
 struct SplitterRoot {

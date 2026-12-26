@@ -24,6 +24,7 @@ use ui::{
 };
 
 use crate::format::display_path;
+use crate::path_preview::{self, PathPreview};
 use crate::worktree_dialog::{
     self, Done, RemoveTarget, SelectedCommit, WorktreeDialog, WorktreeDialogContext,
 };
@@ -46,6 +47,8 @@ pub struct WorktreesView {
     quick: Entity<TextInput>,
     /// The quick-create input changed at least once, so errors may show.
     quick_touched: bool,
+    /// The folder shown under the input.
+    preview: PathPreview,
     dialog: Option<Entity<WorktreeDialog>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -93,6 +96,7 @@ impl WorktreesView {
             focus: cx.focus_handle().tab_stop(false),
             quick,
             quick_touched: false,
+            preview: PathPreview::default(),
             dialog: None,
             _subscriptions: subscriptions,
         }
@@ -186,10 +190,7 @@ impl WorktreesView {
 
     fn dialog_context(&self, cx: &App) -> WorktreeDialogContext {
         let model = self.model.read(cx);
-        let settings = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.worktrees.clone())
-            .unwrap_or_default();
+        let settings = crate::read_settings(cx, |settings| settings.worktrees.clone());
         WorktreeDialogContext {
             root: model.root().to_path_buf(),
             git: model.git().clone(),
@@ -261,10 +262,8 @@ impl WorktreesView {
             self.refresh(cx);
             return;
         };
-        let confirm_clean = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.worktrees.confirm_remove_clean)
-            .unwrap_or(true);
+        let confirm_clean =
+            crate::read_settings(cx, |settings| settings.worktrees.confirm_remove_clean);
         if !confirm_clean
             && !entry.is_main()
             && entry.locked().is_none()
@@ -396,9 +395,17 @@ impl Render for WorktreesView {
 
 impl WorktreesView {
     /// The quick-create card: input, buttons, hint line and branch chips.
-    fn quick_card(&self, colors: ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        let model = self.model.read(cx);
+    fn quick_card(&mut self, colors: ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let text = self.quick_text(cx);
+        let model = self.model.read(cx);
+        let request = matches!(
+            model.check_branch(&text),
+            BranchCheck::Existing | BranchCheck::Tracking(_) | BranchCheck::New
+        )
+        .then(|| model.path_request(&text, cx));
+        path_preview::sync(self, |view| &mut view.preview, request, cx);
+
+        let model = self.model.read(cx);
         let check = model.check_branch(&text);
         let creating = model.is_creating();
         let show_error =
@@ -434,7 +441,11 @@ impl WorktreesView {
                     .into_any_element()
             }
             BranchCheck::Existing | BranchCheck::Tracking(_) | BranchCheck::New => {
-                let folder = display_path(&model.preview_path(&text, cx), model.home());
+                let folder = self
+                    .preview
+                    .path()
+                    .map(|path| display_path(&path, model.home()))
+                    .unwrap_or_default();
                 let kind = match &check {
                     BranchCheck::Existing => {
                         ui::i18n::t("worktrees.quick.kind_existing").to_string()
@@ -475,10 +486,7 @@ impl WorktreesView {
                     .into_any_element()
             }
             _ => {
-                let settings = cx
-                    .try_global::<crate::AppSettings>()
-                    .map(|state| state.settings.worktrees.clone())
-                    .unwrap_or_default();
+                let settings = crate::read_settings(cx, |settings| settings.worktrees.clone());
                 div()
                     .flex()
                     .items_center()
@@ -1036,4 +1044,64 @@ fn key_hints(colors: ThemeColors) -> AnyElement {
         .child(group(&["Enter"], ui::i18n::t("worktrees.hints.switch")))
         .child(group(&["Del"], ui::i18n::t("worktrees.hints.remove")))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Settings, WorktreeSettings};
+    use crate::test_support::{git, open_workspace, set_settings, TempRepo};
+
+    #[gpui::test]
+    fn the_shown_path_skips_a_folder_found_on_disk(cx: &mut gpui::TestAppContext) {
+        let repo = TempRepo::new("wtview-preview");
+        repo.commit("a.txt", "one");
+        let base = repo.path().parent().unwrap().join(format!(
+            "{}-wts",
+            repo.path().file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("feat-new")).unwrap();
+
+        let (mut cx, workspace) = open_workspace(git(), cx);
+        set_settings(
+            &mut cx,
+            Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    ..WorktreeSettings::default()
+                },
+                ..Settings::default()
+            },
+        );
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| w.open_repository(path, window, cx));
+        });
+        cx.run_until_parked();
+        let model = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository_for_test()
+                .unwrap()
+                .read(cx)
+                .worktrees_model()
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| WorktreesView::new(model, window, cx));
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let quick = view.read(cx).quick.clone();
+            quick.update(cx, |quick, cx| quick.set_text("feat/new", cx));
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.preview.path(), Some(base.join("feat-new")));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.preview.path(), Some(base.join("feat-new-2")));
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

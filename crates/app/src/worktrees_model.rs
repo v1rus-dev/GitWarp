@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, EventEmitter, WeakEntity, Window};
 
@@ -19,11 +18,11 @@ use git_core::{ChangedEntry, Error, Git, Head, Oid, RefKind, Repo, Worktree};
 use ui::{toast, ToastKind};
 
 use crate::format::{display_path, expand_home, home_dir};
+use crate::path_preview::PathRequest;
 use crate::ref_ops::ref_name_error;
 use crate::settings::{AfterCreate, WorktreeSettings};
 use crate::workspace::{repo_name, Workspace};
 use crate::worktree_dialog::BranchChoice;
-use crate::worktree_path::worktree_path_for;
 
 /// One worktree with everything the pages show about it.
 #[derive(Clone, Debug)]
@@ -141,7 +140,14 @@ pub struct WorktreesModel {
     recency: BTreeMap<String, u64>,
     loaded: bool,
     loading: bool,
+    /// A quiet reload was asked for while a read was running.
+    again: bool,
+    /// Reads started, for tests.
+    #[cfg(test)]
+    reads: usize,
     generation: u64,
+    /// Reads whose answer was applied.
+    applied: u64,
     error: Option<String>,
     creating: bool,
     /// The current worktree's recency is recorded once per model.
@@ -174,7 +180,11 @@ impl WorktreesModel {
             recency: BTreeMap::new(),
             loaded: false,
             loading: false,
+            again: false,
+            #[cfg(test)]
+            reads: 0,
             generation: 0,
+            applied: 0,
             error: None,
             creating: false,
             recorded_current: false,
@@ -272,17 +282,28 @@ impl WorktreesModel {
         check_branch(name, &self.entries, &self.branches, &self.remote_branches)
     }
 
-    /// The folder quick create would use for `branch`.
-    pub fn preview_path(&self, branch: &str, cx: &App) -> PathBuf {
-        self.path_for(branch, &worktree_settings(cx))
+    /// What the folder quick create would use for `branch` depends on.
+    pub(crate) fn path_request(&self, branch: &str, cx: &App) -> PathRequest {
+        let settings = worktree_settings(cx);
+        let mut listed: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        listed.sort();
+        PathRequest {
+            base: expand_home(&settings.base, self.home.as_deref()),
+            template: settings.template,
+            repo: repo_name(&self.root).to_string(),
+            branch: branch.to_owned(),
+            listed,
+            reads: self.applied,
+        }
     }
 
-    fn path_for(&self, branch: &str, settings: &WorktreeSettings) -> PathBuf {
-        let base = expand_home(&settings.base, self.home.as_deref());
-        let repo = repo_name(&self.root).to_string();
-        worktree_path_for(&base, &settings.template, &repo, branch, |path| {
-            path.exists() || self.entries.iter().any(|entry| entry.path() == path)
-        })
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads
     }
 
     // ----- selection -----
@@ -308,8 +329,9 @@ impl WorktreesModel {
     }
 
     /// Reads the list, the branches and every worktree's state off the UI
-    /// thread.
+    /// thread. A running read is superseded: its answer is dropped.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.again = false;
         let git = match &self.git {
             Ok(git) => git.clone(),
             Err(error) => {
@@ -324,6 +346,10 @@ impl WorktreesModel {
         let generation = self.generation;
         let root = self.root.clone();
         self.loading = true;
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -334,6 +360,17 @@ impl WorktreesModel {
         })
         .detach();
         cx.notify();
+    }
+
+    /// [`Self::reload`] for changes made outside the app: never piles reads up
+    /// or drops a running one. While a read is in flight, any number of calls
+    /// make exactly one more read after it.
+    pub fn reload_quiet(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            self.again = true;
+            return;
+        }
+        self.reload(cx);
     }
 
     fn set_loaded(
@@ -347,6 +384,7 @@ impl WorktreesModel {
         }
         self.loading = false;
         self.loaded = true;
+        self.applied = self.applied.wrapping_add(1);
         match result {
             Ok(loaded) => {
                 self.error = None;
@@ -392,6 +430,9 @@ impl WorktreesModel {
             }
         }
         cx.notify();
+        if self.again {
+            self.reload(cx);
+        }
     }
 
     /// Takes the persisted times (another window may have written newer ones).
@@ -407,7 +448,7 @@ impl WorktreesModel {
 
     /// Records that `path` was opened now, in memory and in the settings.
     fn touch(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let now = now_secs();
+        let now = crate::format::unix_now();
         self.recency
             .insert(path.to_string_lossy().into_owned(), now);
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path() == path) {
@@ -547,29 +588,40 @@ impl WorktreesModel {
             return;
         };
         let settings = worktree_settings(cx);
-        let path = self.path_for(&name, &settings);
-        let plan = CreatePlan {
-            kind,
-            branch: name.clone(),
-            path: path.clone(),
-            start: self.start_point,
-            // The files come from the worktree this window shows.
-            copy_env_from: settings
-                .copy_env
-                .then(|| self.current().map(|entry| entry.path().to_path_buf()))
-                .flatten(),
-        };
+        let request = self.path_request(&name, cx);
+        let start = self.start_point;
+        // The files come from the worktree this window shows.
+        let copy_env_from = settings
+            .copy_env
+            .then(|| self.current().map(|entry| entry.path().to_path_buf()))
+            .flatten();
         let root = self.root.clone();
-        let label = display_path(&path, self.home.as_deref());
+        let home = self.home.clone();
         self.creating = true;
-        toast::show(
-            ToastKind::Info,
-            ui::t!("worktrees.toast.creating", label = label),
-            window,
-            cx,
-        );
         let after = settings.after_create;
         cx.spawn_in(window, async move |this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move { request.free_path() })
+                .await;
+            let label = display_path(&path, home.as_deref());
+            // The worktree is made even when the toast cannot be shown.
+            this.update_in(cx, |_, window, cx| {
+                toast::show(
+                    ToastKind::Info,
+                    ui::t!("worktrees.toast.creating", label = label),
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+            let plan = CreatePlan {
+                kind,
+                branch: name.clone(),
+                path: path.clone(),
+                start,
+                copy_env_from,
+            };
             let result = cx
                 .background_executor()
                 .spawn(async move { create_on_disk(git, &root, &plan) })
@@ -784,7 +836,7 @@ pub(crate) fn switch_window_to(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let now = now_secs();
+    let now = crate::format::unix_now();
     let touched = path.clone();
     crate::update_settings(cx, move |settings| settings.touch_worktree(&touched, now));
     workspace
@@ -821,16 +873,7 @@ pub(crate) fn git_message(error: &Error) -> String {
 }
 
 fn worktree_settings(cx: &App) -> WorktreeSettings {
-    cx.try_global::<crate::AppSettings>()
-        .map(|state| state.settings.worktrees.clone())
-        .unwrap_or_default()
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
+    crate::read_settings(cx, |settings| settings.worktrees.clone())
 }
 
 /// What typing `name` means given the worktrees and branches that exist.
@@ -1063,8 +1106,7 @@ fn copy_env_files(from: &Path, to: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{git, open_workspace, TempRepo};
-    use std::process::Command;
+    use crate::test_support::{git, open_workspace, run_git as run, set_settings, TempRepo};
 
     fn git_error(stderr: &str) -> Error {
         Error::Git {
@@ -1099,19 +1141,6 @@ mod tests {
             git_message(&Error::Parse("start commit")),
             "could not parse start commit"
         );
-    }
-
-    fn run(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .expect("git is installed");
-        assert!(status.success(), "git {args:?} failed");
     }
 
     fn commit(dir: &Path, file: &str, text: &str) {
@@ -1336,23 +1365,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         let (mut cx, workspace) = open_workspace(git(), cx);
-        cx.update(|_, cx| {
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
-                    worktrees: WorktreeSettings {
-                        base: base.display().to_string(),
-                        template: "{branch}".to_owned(),
-                        after_create: after,
-                        copy_env: false,
-                        ..WorktreeSettings::default()
-                    },
-                    ..crate::settings::Settings::default()
+        set_settings(
+            &mut cx,
+            crate::settings::Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    after_create: after,
+                    copy_env: false,
+                    ..WorktreeSettings::default()
                 },
-                save_in_flight: false,
-                dirty: false,
-            });
-        });
+                ..crate::settings::Settings::default()
+            },
+        );
         let path = repo.path().to_path_buf();
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -1408,6 +1433,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[gpui::test]
+    fn a_reload_supersedes_a_running_quiet_read(cx: &mut gpui::TestAppContext) {
+        let repo = TempRepo::new("model-supersede");
+        commit(repo.path(), "a.txt", "one\n");
+        let (mut cx, workspace) = open_workspace(git(), cx);
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| w.open_repository(path, window, cx));
+        });
+        cx.run_until_parked();
+        let model = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository_for_test()
+                .unwrap()
+                .read(cx)
+                .worktrees_model()
+        });
+        let before = model.read_with(&cx, |model, _| model.reads);
+        model.update(&mut cx, |model, cx| {
+            model.reload_quiet(cx);
+            model.reload_quiet(cx);
+            let superseded = model.generation;
+            model.operation_done(cx);
+            assert_eq!(model.reads - before, 2);
+            // The late answer neither shows nor unmarks the newer read.
+            let stale = Loaded {
+                entries: Vec::new(),
+                branches: Vec::new(),
+                remote_branches: Vec::new(),
+                current_branch: None,
+                main_line: None,
+                start_point: None,
+            };
+            model.set_loaded(superseded, Ok(stale), cx);
+            assert_eq!(model.entries().len(), 1);
+            assert!(model.is_loading());
+        });
+        cx.run_until_parked();
+        model.read_with(&cx, |model, _| {
+            assert_eq!(model.entries().len(), 1);
+            assert!(!model.is_loading());
+            assert_eq!(model.reads - before, 2, "reload clears the wanted read");
+        });
+    }
+
     /// The add dialog's path: a worktree made outside the model is selected
     /// after the reload, and `switch_window_to` opens it in this window.
     #[gpui::test]
@@ -1453,6 +1524,59 @@ mod tests {
         let root = opened.read_with(&cx, |model, _| model.root().to_path_buf());
         assert_eq!(root.canonicalize().unwrap(), linked.canonicalize().unwrap());
         let _ = std::fs::remove_dir_all(&linked);
+    }
+
+    #[gpui::test]
+    fn create_picks_a_free_folder_that_appeared_after_the_preview(cx: &mut gpui::TestAppContext) {
+        let repo = TempRepo::new("model-create-late");
+        commit(repo.path(), "a.txt", "one\n");
+        let base = sibling(&repo, "wts");
+        let (mut cx, workspace) = open_workspace(git(), cx);
+        set_settings(
+            &mut cx,
+            crate::settings::Settings {
+                worktrees: WorktreeSettings {
+                    base: base.display().to_string(),
+                    template: "{branch}".to_owned(),
+                    after_create: AfterCreate::Stay,
+                    copy_env: false,
+                    ..WorktreeSettings::default()
+                },
+                ..crate::settings::Settings::default()
+            },
+        );
+        let path = repo.path().to_path_buf();
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| w.open_repository(path, window, cx));
+        });
+        cx.run_until_parked();
+        let model = cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .repository_for_test()
+                .unwrap()
+                .read(cx)
+                .worktrees_model()
+        });
+        let shown = model.read_with(&cx, |model, cx| {
+            model.path_request("feat/new", cx).free_path()
+        });
+        assert_eq!(shown, base.join("feat-new"));
+
+        cx.update(|window, cx| {
+            model.update(cx, |model, cx| {
+                model.create("feat/new", window, cx);
+                assert!(model.is_creating());
+            });
+        });
+        // Not looked up on the UI thread: a folder made now is still seen.
+        std::fs::create_dir_all(&shown).unwrap();
+        std::fs::write(shown.join("taken.txt"), "x").unwrap();
+        cx.run_until_parked();
+
+        assert!(base.join("feat-new-2").join(".git").is_file());
+        assert!(!shown.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[gpui::test]

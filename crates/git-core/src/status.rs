@@ -4,13 +4,14 @@
 //! Everything runs through the `git` CLI. The parsers are free functions so
 //! the machine-readable output can be tested without a repository.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
+use crate::child::run_with_stdin;
 use crate::conflict::IndexStage;
-use crate::diff::{parse_name_status, parse_numstat};
+use crate::diff::parse_raw_numstat;
+use crate::refs::has_head;
 use crate::{check_output, ChangeKind, Error, FileDiff, Oid, Repo, Result};
 
 /// Largest untracked file whose lines are counted for the `+N` column.
@@ -209,16 +210,17 @@ pub(crate) fn status(repo: &Repo) -> Result<WorkingStatus> {
 
     // An unmerged path shows up in both diffs too (`U` unstaged, `U`/`M`
     // staged); the porcelain's `u` records are the only source for conflicts.
-    let conflicted_set: std::collections::HashSet<&str> =
-        porcelain.conflicted.iter().map(String::as_str).collect();
+    let conflicted_set: HashSet<&str> = porcelain.conflicted.iter().map(String::as_str).collect();
     staged.retain(|file| !conflicted_set.contains(file.path.as_str()));
     unstaged.retain(|file| !conflicted_set.contains(file.path.as_str()));
-    for path in porcelain.untracked {
-        if unstaged.iter().any(|file| file.path == path) {
-            continue;
-        }
-        unstaged.push(untracked_file(repo, path));
-    }
+    let listed: HashSet<&str> = unstaged.iter().map(|file| file.path.as_str()).collect();
+    let untracked: Vec<WorkingFile> = porcelain
+        .untracked
+        .into_iter()
+        .filter(|path| !listed.contains(path.as_str()))
+        .map(|path| untracked_file(repo, path))
+        .collect();
+    unstaged.extend(untracked);
     let mut conflicted: Vec<WorkingFile> = porcelain
         .conflicted
         .into_iter()
@@ -236,25 +238,33 @@ pub(crate) fn status(repo: &Repo) -> Result<WorkingStatus> {
     sort_files(&mut unstaged);
     sort_files(&mut conflicted);
 
+    let head = if porcelain.unborn {
+        None
+    } else {
+        head_commit(repo)?
+    };
+
     Ok(WorkingStatus {
         branch: porcelain.branch,
-        head: head_commit(repo)?,
+        head,
         staged,
         unstaged,
         conflicted,
     })
 }
 
-/// HEAD's commit, or `None` while the branch is unborn.
+/// HEAD's commit, or `None` while the branch is unborn. A commit that HEAD
+/// names but git cannot read is an error.
 pub(crate) fn head_commit(repo: &Repo) -> Result<Option<HeadCommit>> {
     let out = repo
         .command()
         .args(["log", "-1", "--format=%H%x1f%h%x1f%s%x1f%B"])
         .output()
         .map_err(Error::Spawn)?;
-    if !out.status.success() {
+    if !out.status.success() && !has_head(repo)? {
         return Ok(None);
     }
+    let out = check_output(out, "log -1")?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut fields = text.trim_end_matches('\n').splitn(4, '\x1f');
     let id = fields
@@ -365,7 +375,18 @@ impl ScratchIndex {
         );
     }
 
-    fn try_copy(repo: &Repo, original: &Path) -> std::io::Result<Self> {
+    /// An index a command may add entries to: a copy of the real one, or an
+    /// empty one in a fresh repository. Unlike [`Self::copy_of`] a failure is
+    /// an error, since the command must never run on the real index.
+    fn for_writing(repo: &Repo) -> Result<Self> {
+        match Self::try_copy(repo, &repo.git_dir().join("index")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::unused(repo)),
+            copy => copy.map_err(Error::Io),
+        }
+    }
+
+    /// A guard for a scratch path where no file exists yet.
+    fn unused(repo: &Repo) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let copy = repo.git_dir().join(format!(
@@ -373,8 +394,12 @@ impl ScratchIndex {
             std::process::id(),
             unix_now()
         ));
+        Self(copy)
+    }
+
+    fn try_copy(repo: &Repo, original: &Path) -> std::io::Result<Self> {
         // The guard exists before the copy, so Drop removes a partly written one.
-        let scratch = Self(copy);
+        let scratch = Self::unused(repo);
         fs::copy(original, &scratch.0)?;
         // Keep the original's mtime: git decides which entries are "racily clean" (same
         // second as the index was written, so their stat data proves nothing) by comparing
@@ -434,11 +459,7 @@ pub(crate) fn stage(repo: &Repo, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut command = literal_command(repo);
-    command.args(["add", "-A", "--"]);
-    command.args(paths);
-    let out = command.output().map_err(Error::Spawn)?;
-    check_output(out, "add").map(drop)
+    run_with_paths(repo, &["add", "-A"], paths, "add")
 }
 
 /// Which side of a merge wins when a conflicted file is resolved wholesale.
@@ -523,42 +544,24 @@ pub(crate) fn unstage(repo: &Repo, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let has_head = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .output()
-        .map_err(Error::Spawn)?
-        .status
-        .success();
-    let mut command = literal_command(repo);
-    if has_head {
-        command.args(["restore", "--staged", "--"]);
+    if has_head(repo)? {
+        run_with_paths(repo, &["restore", "--staged"], paths, "restore --staged")
     } else {
         // `git restore --staged` needs a HEAD to restore from; in an unborn
         // branch the index entry is simply removed.
-        command.args(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"]);
+        run_with_paths(
+            repo,
+            &["rm", "--cached", "-r", "-q", "--ignore-unmatch"],
+            paths,
+            "rm --cached",
+        )
     }
-    command.args(paths);
-    let out = command.output().map_err(Error::Spawn)?;
-    let name = if has_head {
-        "restore --staged"
-    } else {
-        "rm --cached"
-    };
-    check_output(out, name).map(drop)
 }
 
 /// Throws away every local change: the index, tracked edits and untracked
 /// files. Used when a checkout is told to start from a clean work tree.
 pub(crate) fn discard_all(repo: &Repo) -> Result<()> {
-    let has_head = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .output()
-        .map_err(Error::Spawn)?
-        .status
-        .success();
-    if has_head {
+    if has_head(repo)? {
         let out = repo
             .command()
             .args(["reset", "--hard", "HEAD"])
@@ -575,22 +578,102 @@ pub(crate) fn discard_all(repo: &Repo) -> Result<()> {
 }
 
 /// Restores tracked files from the index and removes untracked ones.
+///
+/// A nested repository among the untracked paths is left in place and reported
+/// as [`Error::NotRemoved`]; the other paths are removed all the same.
 pub(crate) fn discard(repo: &Repo, tracked: &[String], untracked: &[String]) -> Result<()> {
     if !tracked.is_empty() {
-        let mut command = literal_command(repo);
-        command.args(["restore", "--worktree", "--"]);
-        command.args(tracked);
-        let out = command.output().map_err(Error::Spawn)?;
-        check_output(out, "restore --worktree")?;
+        run_with_paths(
+            repo,
+            &["restore", "--worktree"],
+            tracked,
+            "restore --worktree",
+        )?;
     }
-    if !untracked.is_empty() {
-        let mut command = literal_command(repo);
-        command.args(["clean", "-f", "-q", "--"]);
-        command.args(untracked);
-        let out = command.output().map_err(Error::Spawn)?;
-        check_output(out, "clean")?;
+    clean(repo, untracked)
+}
+
+/// Deletes the untracked `paths`; an empty list deletes nothing.
+fn clean(repo: &Repo, paths: &[String]) -> Result<()> {
+    // `git clean` cannot read its paths from a file, so they go into the
+    // arguments of as many runs as it takes. Like a single run, a failed one
+    // does not keep the other paths from being removed.
+    let mut result = Ok(());
+    for chunk in argument_chunks(paths, CLEAN_ARGS_LEN) {
+        let run = literal_command(repo)
+            .args(["clean", "-f", "-q", "--"])
+            .args(chunk)
+            .output()
+            .map_err(Error::Spawn)
+            .and_then(|out| check_output(out, "clean").map(drop));
+        result = result.and(run);
     }
+    result?;
+    // git skips a nested repository without a word and reports success. It also
+    // keeps a path that became tracked or ignored since it was listed, which is
+    // no error.
+    let mut left = paths
+        .iter()
+        .filter(|path| is_nested_repository(&repo.root().join(path)));
+    match left.next() {
+        Some(path) => Err(Error::NotRemoved {
+            path: path.clone(),
+            others: left.count(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether `path` is a real directory, not a link to one, with a `.git` entry.
+fn is_nested_repository(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir())
+        && fs::symlink_metadata(path.join(".git")).is_ok()
+}
+
+/// Runs `git <args>` on `paths`, taken literally and passed through stdin:
+/// a large change set does not fit into the arguments of a process.
+///
+/// `paths` must not be empty: without a path some commands act on everything.
+fn run_with_paths(repo: &Repo, args: &[&str], paths: &[String], name: &'static str) -> Result<()> {
+    let mut command = literal_command(repo);
+    command
+        .args(args)
+        .args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let (out, written) = run_with_stdin(&mut command, &input)?;
+    check_output(out, name)?;
+    written?;
     Ok(())
+}
+
+/// Bytes of paths in the arguments of one `git clean`. Windows allows 32,767
+/// characters for the whole command line; the rest is for git's own path, its
+/// options and the folder of the repository.
+const CLEAN_ARGS_LEN: usize = 24_000;
+
+/// Splits `paths` into runs of at most `limit` bytes, counting quotes and a
+/// space for each path. A path over the limit gets a run of its own.
+fn argument_chunks(paths: &[String], limit: usize) -> Vec<&[String]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut len = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let cost = path.len() + 3;
+        if index > start && len + cost > limit {
+            chunks.push(&paths[start..index]);
+            start = index;
+            len = 0;
+        }
+        len += cost;
+    }
+    if start < paths.len() {
+        chunks.push(&paths[start..]);
+    }
+    chunks
 }
 
 /// Stages the picked hunks/lines of one unstaged file.
@@ -600,8 +683,7 @@ pub(crate) fn stage_selection(
     diff: &FileDiff,
     picks: &[HunkPick],
 ) -> Result<()> {
-    let patch = build_patch(file, diff, picks).ok_or(Error::Parse("patch selection"))?;
-    apply_patch(repo, &patch, true, false)
+    apply_selection(repo, file, diff, picks, false)
 }
 
 /// Unstages the picked hunks/lines of one staged file.
@@ -611,8 +693,39 @@ pub(crate) fn unstage_selection(
     diff: &FileDiff,
     picks: &[HunkPick],
 ) -> Result<()> {
-    let patch = build_patch(file, diff, picks).ok_or(Error::Parse("patch selection"))?;
-    apply_patch(repo, &patch, true, true)
+    apply_selection(repo, file, diff, picks, true)
+}
+
+fn apply_selection(
+    repo: &Repo,
+    file: &WorkingFile,
+    diff: &FileDiff,
+    picks: &[HunkPick],
+    reverse: bool,
+) -> Result<()> {
+    ensure_exact(file, diff, picks)?;
+    let patch = build_patch(file, diff, picks, reverse).ok_or(Error::Parse("patch selection"))?;
+    apply_patch(repo, &patch, reverse, diff.zero_context)
+}
+
+/// Refuses a diff whose text is not the exact content: a patch built from it
+/// would write other bytes into the index. Lines are also refused when the diff
+/// leaves out whitespace changes, because the lines around them may differ from
+/// the index.
+fn ensure_exact(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Result<()> {
+    if diff.lossy {
+        return Err(Error::InexactDiff {
+            path: file.path.clone(),
+        });
+    }
+    if diff.whitespace != crate::DiffWhitespace::None
+        && picks.iter().any(|pick| pick.lines.is_some())
+    {
+        return Err(Error::WhitespaceIgnored {
+            path: file.path.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Creates a commit from the index. Returns the new commit's id.
@@ -622,18 +735,9 @@ pub(crate) fn commit(repo: &Repo, message: &str, amend: bool) -> Result<Oid> {
     if amend {
         command.arg("--amend");
     }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(Error::Spawn)?;
-    child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("commit stdin"))?
-        .write_all(message.as_bytes())?;
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
+    let (out, written) = run_with_stdin(&mut command, message.as_bytes())?;
     check_output(out, "commit")?;
+    written?;
     let out = repo
         .command()
         .args(["rev-parse", "HEAD"])
@@ -699,6 +803,11 @@ pub(crate) fn worktree_file(repo: &Repo, path: &str) -> Result<WorktreeFile> {
 
 /// A patch-shaped view of an untracked file: every line is an addition, so
 /// the same diff model and the same hunk controls work on it.
+///
+/// The lines are the content `git add` would store, after line-ending
+/// conversion and clean filters. When git cannot provide it as text (a
+/// read-only repository, a filter with binary output) the raw file is shown
+/// instead, marked [`FileDiff::lossy`].
 pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
     let text = match worktree_file(repo, path)? {
         WorktreeFile::Binary => {
@@ -710,6 +819,49 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
         }
         WorktreeFile::Text(text) => text,
     };
+    match converted_untracked_diff(repo, path) {
+        Ok(diff) if !diff.binary => return Ok(diff),
+        Ok(_) => {}
+        Err(error) => warn_once(
+            repo.git_dir(),
+            &format!("cannot read an untracked file through git ({error}); showing it unconverted"),
+        ),
+    }
+    Ok(raw_untracked_diff(path, text))
+}
+
+/// Lets git diff the untracked file against nothing, in a scratch index where
+/// it is marked as intended to be added.
+fn converted_untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
+    let scratch = ScratchIndex::for_writing(repo)?;
+    let mut command = literal_command(repo);
+    scratch.apply(&mut command);
+    command.args(["add", "--intent-to-add", "--", path]);
+    let out = command.output().map_err(Error::Spawn)?;
+    check_output(out, "add --intent-to-add")?;
+
+    let mut command = literal_command(repo);
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    scratch.apply(&mut command);
+    // `--text`: a file is binary here only when it holds a NUL byte, whatever
+    // its attributes say. `--no-textconv`: the stored content, not a rendering.
+    command.args(["diff", "-p", "--text", "--no-textconv", "--no-renames"]);
+    command.args(["--no-color", "--no-ext-diff", "--", path]);
+    let out = command.output().map_err(Error::Spawn)?;
+    let out = check_output(out, "diff -p")?;
+    // Limited by the size check in `worktree_file`.
+    let mut diff = crate::diff::parse_patch_uncapped(&out.stdout)?;
+    diff.path = path.to_string();
+    diff.old_path = None;
+    diff.binary = out.stdout.contains(&0);
+    for hunk in &mut diff.hunks {
+        // Git leaves out a count of one.
+        hunk.header = format!("@@ -0,0 +1,{} @@", hunk.new_count);
+    }
+    Ok(diff)
+}
+
+fn raw_untracked_diff(path: &str, text: WorktreeText) -> FileDiff {
     let mut lines: Vec<crate::DiffLine> = text
         .lines
         .into_iter()
@@ -719,6 +871,7 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
             old_line: None,
             new_line: Some(index as u32 + 1),
             text: content,
+            cr: false,
             no_newline: false,
         })
         .collect();
@@ -726,10 +879,9 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
         last.no_newline = !text.ends_with_newline;
     }
     let count = lines.len() as u32;
-    Ok(FileDiff {
+    FileDiff {
         path: path.to_string(),
-        old_path: None,
-        binary: false,
+        lossy: true,
         hunks: if count == 0 {
             Vec::new()
         } else {
@@ -742,7 +894,8 @@ pub(crate) fn untracked_diff(repo: &Repo, path: &str) -> Result<FileDiff> {
                 lines,
             }]
         },
-    })
+        ..FileDiff::default()
+    }
 }
 
 /// The index side of one file.
@@ -780,62 +933,68 @@ fn file_patch(
     } else {
         ScratchIndex::copy_of(repo)
     };
-    let mut command = literal_command(repo);
-    // Read-only: see `Repo::read_command` and `ScratchIndex`.
-    command.env("GIT_OPTIONAL_LOCKS", "0");
-    if let Some(scratch) = &scratch {
-        scratch.apply(&mut command);
-    }
-    command.arg("diff");
-    if cached {
-        command.arg("--cached");
-    }
-    command.args(["-p", "--find-renames", "--no-color", "--no-ext-diff"]);
-    command.args(options.args());
-    command.arg("--");
-    command.arg(path);
-    if let Some(old_path) = old_path {
-        command.arg(old_path);
-    }
-    let out = command.output().map_err(Error::Spawn)?;
-    let out = check_output(out, "diff -p")?;
-    crate::diff::parse_patch(&out.stdout)
+    let run = |textconv: &str| -> Result<Vec<u8>> {
+        let mut command = literal_command(repo);
+        // Read-only: see `Repo::read_command` and `ScratchIndex`.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+        if let Some(scratch) = &scratch {
+            scratch.apply(&mut command);
+        }
+        command.arg("diff");
+        if cached {
+            command.arg("--cached");
+        }
+        command.args(["-p", "--find-renames", "--no-color", "--no-ext-diff"]);
+        command.arg(textconv);
+        command.args(options.args());
+        command.arg("--");
+        command.arg(path);
+        if let Some(old_path) = old_path {
+            command.arg(old_path);
+        }
+        let out = command.output().map_err(Error::Spawn)?;
+        Ok(check_output(out, "diff -p")?.stdout)
+    };
+    // At the same time: two processes, but the wait of one.
+    let (shown, raw) = std::thread::scope(|scope| {
+        let raw = scope.spawn(|| run("--no-textconv"));
+        (run("--textconv"), raw.join())
+    });
+    let shown = shown?;
+    let raw =
+        raw.unwrap_or_else(|_| Err(Error::Io(std::io::Error::other("diff reader panicked"))))?;
+    let mut diff = crate::diff::parse_patch(&shown)?;
+    // A text converter's rendering is for reading only: a patch built from it
+    // would store that rendering.
+    diff.lossy |= shown != raw;
+    diff.whitespace = options.whitespace;
+    diff.zero_context = options.context == 0;
+    Ok(diff)
 }
 
-/// One side's changed files, from `git diff`'s name-status and numstat.
+/// One side's changed files, from a single `git diff`.
 fn side(repo: &Repo, cached: bool) -> Result<Vec<WorkingFile>> {
     let scratch = if cached {
         None
     } else {
         ScratchIndex::copy_of(repo)
     };
-    let numstat = run_diff(repo, scratch.as_ref(), cached, "--numstat")?;
-    let name_status = run_diff(repo, scratch.as_ref(), cached, "--name-status")?;
-    let stats = parse_numstat(&numstat)?;
-    let files = parse_name_status(&name_status)?;
-    Ok(files
+    let raw = run_diff(repo, scratch.as_ref(), cached)?;
+    Ok(parse_raw_numstat(&raw)?
         .into_iter()
-        .map(|file| {
-            let stat = stats.get(&file.path).copied().unwrap_or_default();
-            WorkingFile {
-                kind: file.kind,
-                old_path: file.old_path,
-                path: file.path,
-                added: stat.added,
-                deleted: stat.deleted,
-                binary: stat.binary,
-                untracked: false,
-            }
+        .map(|file| WorkingFile {
+            kind: file.kind,
+            old_path: file.old_path,
+            path: file.path,
+            added: file.added,
+            deleted: file.deleted,
+            binary: file.binary,
+            untracked: false,
         })
         .collect())
 }
 
-fn run_diff(
-    repo: &Repo,
-    scratch: Option<&ScratchIndex>,
-    cached: bool,
-    mode: &'static str,
-) -> Result<Vec<u8>> {
+fn run_diff(repo: &Repo, scratch: Option<&ScratchIndex>, cached: bool) -> Result<Vec<u8>> {
     let mut command = repo.read_command();
     if let Some(scratch) = scratch {
         scratch.apply(&mut command);
@@ -844,7 +1003,13 @@ fn run_diff(
     if cached {
         command.arg("--cached");
     }
-    command.args([mode, "-z", "--find-renames", "--no-ext-diff"]);
+    command.args([
+        "--raw",
+        "--numstat",
+        "-z",
+        "--find-renames",
+        "--no-ext-diff",
+    ]);
     let out = command.output().map_err(Error::Spawn)?;
     Ok(check_output(out, "diff")?.stdout)
 }
@@ -891,12 +1056,15 @@ fn count_lines(bytes: &[u8]) -> usize {
 #[derive(Debug, Default)]
 struct Porcelain {
     branch: Option<String>,
+    /// The branch has no commit yet.
+    unborn: bool,
     untracked: Vec<String>,
     conflicted: Vec<String>,
 }
 
 /// Parses `git status --porcelain=v2 -z --branch` for the facts the two
-/// diffs do not carry: the branch, untracked paths and conflicts.
+/// diffs do not carry: the branch and whether it is unborn, untracked paths and
+/// conflicts.
 fn parse_porcelain(raw: &[u8]) -> Result<Porcelain> {
     let mut out = Porcelain::default();
     let mut fields = raw.split(|&byte| byte == 0);
@@ -910,6 +1078,8 @@ fn parse_porcelain(raw: &[u8]) -> Result<Porcelain> {
             if head != "(detached)" {
                 out.branch = Some(head.to_string());
             }
+        } else if text == "# branch.oid (initial)" {
+            out.unborn = true;
         } else if let Some(path) = text.strip_prefix("? ") {
             out.untracked.push(path.to_string());
         } else if let Some(rest) = text.strip_prefix("u ") {
@@ -948,73 +1118,76 @@ fn porcelain(repo: &Repo) -> Result<Porcelain> {
     parse_porcelain(&out.stdout)
 }
 
-/// Builds the unified patch for the picked hunks and lines.
+/// Builds the unified patch for the picked hunks and lines, to be applied to
+/// the index forwards (staging) or in reverse (unstaging).
 ///
-/// Unselected changed lines are dropped: an unselected addition disappears, an
-/// unselected removal turns into a context line (the old content stays). A
-/// hunk whose changes all disappeared is left out entirely.
-fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Option<String> {
+/// The side the index holds (old when staging, new when unstaging) must be
+/// complete in the patch, so its unselected changed lines turn into context.
+/// The unselected changed lines of the other side are dropped. A hunk whose
+/// changes all disappeared is left out entirely.
+///
+/// A new or deleted file with lines left on its empty side is written as a
+/// modification: git refuses anything else, and the entry keeps its mode.
+fn build_patch(
+    file: &WorkingFile,
+    diff: &FileDiff,
+    picks: &[HunkPick],
+    reverse: bool,
+) -> Option<String> {
+    let index_side = if reverse {
+        crate::LineKind::Added
+    } else {
+        crate::LineKind::Removed
+    };
+    let mut picks: Vec<&HunkPick> = picks.iter().collect();
+    picks.sort_by_key(|pick| pick.hunk);
+
     let mut body = String::new();
+    // Lines the hunks already in the patch add, minus those they remove.
+    let mut net = 0i64;
+    // Whether the patch leaves lines on each side.
+    let (mut old_lines, mut new_lines) = (false, false);
     for pick in picks {
         let hunk = diff.hunks.get(pick.hunk)?;
-        let mut lines = String::new();
-        let mut old_count = 0u32;
-        let mut new_count = 0u32;
-        let mut changed = false;
+        let mut lines = Vec::new();
         for (index, line) in hunk.lines.iter().enumerate() {
-            let picked = pick.picks_line(index);
-            match line.kind {
-                crate::LineKind::Context => {
-                    lines.push(' ');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
-                    old_count += 1;
-                    new_count += 1;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
-                }
-                crate::LineKind::Added if picked => {
-                    lines.push('+');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
-                    new_count += 1;
-                    changed = true;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
-                }
-                crate::LineKind::Added => {}
-                crate::LineKind::Removed if picked => {
-                    lines.push('-');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
-                    old_count += 1;
-                    changed = true;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
-                }
-                crate::LineKind::Removed => {
-                    lines.push(' ');
-                    lines.push_str(&line.text);
-                    lines.push('\n');
-                    old_count += 1;
-                    new_count += 1;
-                    if line.no_newline {
-                        lines.push_str("\\ No newline at end of file\n");
-                    }
-                }
-            }
+            let marker = match line.kind {
+                crate::LineKind::Context => ' ',
+                crate::LineKind::Added if pick.picks_line(index) => '+',
+                crate::LineKind::Removed if pick.picks_line(index) => '-',
+                kind if kind == index_side => ' ',
+                _ => continue,
+            };
+            lines.push((marker, line));
         }
-        if !changed {
+        if lines.iter().all(|(marker, _)| *marker == ' ') {
             continue;
         }
+        let count = |other: char| lines.iter().filter(|(marker, _)| *marker != other).count();
+        let (old_count, new_count) = (count('+') as i64, count('-') as i64);
+        old_lines |= old_count > 0;
+        new_lines |= new_count > 0;
+        let (old_start, new_start) = if file.kind == ChangeKind::Added && old_count == 0 {
+            (i64::from(hunk.old_start), i64::from(hunk.new_start))
+        } else {
+            // Only the start on the index side is known. The other one differs
+            // from it by the picked changes above, not by all the changes above
+            // that the diff's own header counts. Git looks for the hunk at the
+            // other one, so that names the exact line even when its side is
+            // empty: one line above, an equal line could be taken instead.
+            if reverse {
+                let new_first = first_line(hunk.new_start, hunk.new_count);
+                (new_first - net, new_first - i64::from(new_count == 0))
+            } else {
+                let old_first = first_line(hunk.old_start, hunk.old_count);
+                (old_first - i64::from(old_count == 0), old_first + net)
+            }
+        };
+        net += new_count - old_count;
         body.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            hunk.old_start, old_count, hunk.new_start, new_count
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
         ));
-        body.push_str(&lines);
+        push_lines(&mut body, &lines, reverse);
     }
     if body.is_empty() {
         return None;
@@ -1027,22 +1200,59 @@ fn build_patch(file: &WorkingFile, diff: &FileDiff, picks: &[HunkPick]) -> Optio
         quote_path("a/", old_path),
         quote_path("b/", new_path)
     );
-    match file.kind {
-        ChangeKind::Added => patch.push_str("new file mode 100644\n"),
-        ChangeKind::Deleted => patch.push_str("deleted file mode 100644\n"),
-        _ => {}
+    let mut old_name = quote_path("a/", old_path);
+    let mut new_name = quote_path("b/", new_path);
+    if file.kind == ChangeKind::Added && !old_lines {
+        let mode = diff.new_file_mode.as_deref().unwrap_or("100644");
+        patch.push_str(&format!("new file mode {mode}\n"));
+        old_name = "/dev/null".to_string();
+    } else if file.kind == ChangeKind::Deleted && !new_lines {
+        let mode = diff.deleted_file_mode.as_deref().unwrap_or("100644");
+        patch.push_str(&format!("deleted file mode {mode}\n"));
+        new_name = "/dev/null".to_string();
     }
-    let old_name = match file.kind {
-        ChangeKind::Added => "/dev/null".to_string(),
-        _ => quote_path("a/", old_path),
-    };
-    let new_name = match file.kind {
-        ChangeKind::Deleted => "/dev/null".to_string(),
-        _ => quote_path("b/", new_path),
-    };
     patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
     patch.push_str(&body);
     Some(patch)
+}
+
+/// The number of a hunk's first line on one side. A side without lines names
+/// the line before it.
+fn first_line(start: u32, count: u32) -> i64 {
+    i64::from(start) + i64::from(count == 0)
+}
+
+/// Writes the lines of one hunk. A line without a newline that is no longer the
+/// last one of the result gets a newline: git would join it with the next line.
+fn push_lines(out: &mut String, lines: &[(char, &crate::DiffLine)], reverse: bool) {
+    let (index_marker, result_marker) = if reverse { ('+', '-') } else { ('-', '+') };
+    let last = lines
+        .iter()
+        .rposition(|(marker, _)| *marker != index_marker);
+    for (index, &(marker, line)) in lines.iter().enumerate() {
+        let inner = last.is_some_and(|last| index < last);
+        if !line.no_newline || marker == index_marker || !inner {
+            push_line(out, marker, line, line.no_newline);
+            continue;
+        }
+        if marker == ' ' {
+            push_line(out, index_marker, line, true);
+        }
+        push_line(out, result_marker, line, false);
+    }
+}
+
+/// Writes one patch line with the line ending it has in the file.
+fn push_line(out: &mut String, marker: char, line: &crate::DiffLine, no_newline: bool) {
+    out.push(marker);
+    out.push_str(&line.text);
+    if line.cr {
+        out.push('\r');
+    }
+    out.push('\n');
+    if no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
 }
 
 /// A patch-header path: `prefix` plus `path`, quoted the way git quotes a
@@ -1072,28 +1282,20 @@ fn quote_path(prefix: &str, path: &str) -> String {
 }
 
 /// Runs `git apply --cached` with the patch on stdin.
-fn apply_patch(repo: &Repo, patch: &str, cached: bool, reverse: bool) -> Result<()> {
+fn apply_patch(repo: &Repo, patch: &str, reverse: bool, zero_context: bool) -> Result<()> {
     let mut command = repo.command();
-    command.args(["apply", "--recount", "--whitespace=nowarn"]);
-    if cached {
-        command.arg("--cached");
-    }
+    command.args(["apply", "--cached", "--recount", "--whitespace=nowarn"]);
     if reverse {
         command.arg("--reverse");
     }
+    if zero_context {
+        // Otherwise git takes a hunk without context to be at the file's edge.
+        command.arg("--unidiff-zero");
+    }
     command.arg("-");
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(Error::Spawn)?;
-    child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("apply stdin"))?
-        .write_all(patch.as_bytes())?;
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
-    check_output(out, "apply").map(drop)
+    let (out, written) = run_with_stdin(&mut command, patch.as_bytes())?;
+    check_output(out, "apply")?;
+    Ok(written?)
 }
 
 #[cfg(test)]
@@ -1133,6 +1335,19 @@ mod tests {
         assert!(!dir.path().join("probe").exists());
     }
 
+    #[test]
+    fn a_scratch_command_keeps_its_own_index() {
+        let git = crate::Git::resolve(crate::GitChoice::System).unwrap().git;
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ScratchIndex(dir.path().join("probe"));
+        // Built the same way as `Repo::command`, which drops an inherited one.
+        let mut command = git.command();
+        guard.apply(&mut command);
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "GIT_INDEX_FILE" && v == Some(guard.0.as_os_str())));
+    }
+
     fn file(kind: ChangeKind, path: &str) -> WorkingFile {
         WorkingFile {
             kind,
@@ -1151,15 +1366,14 @@ mod tests {
             old_line: None,
             new_line: None,
             text: text.to_string(),
+            cr: false,
             no_newline: false,
         }
     }
 
     fn diff(lines: Vec<DiffLine>) -> FileDiff {
         FileDiff {
-            old_path: None,
             path: "src/a.rs".into(),
-            binary: false,
             hunks: vec![Hunk {
                 header: "@@ -1,3 +1,4 @@".into(),
                 old_start: 1,
@@ -1168,7 +1382,19 @@ mod tests {
                 new_count: 4,
                 lines,
             }],
+            ..FileDiff::default()
         }
+    }
+
+    #[test]
+    fn argument_chunks_keep_every_path_in_order_within_the_limit() {
+        let paths = ["aaaa", "bbbb", "cc", "a path over the limit", "d"].map(str::to_owned);
+        let chunks = argument_chunks(&paths, 14);
+        assert_eq!(
+            chunks,
+            [&paths[..2], &paths[2..3], &paths[3..4], &paths[4..]]
+        );
+        assert!(argument_chunks(&[], 14).is_empty());
     }
 
     #[test]
@@ -1185,6 +1411,7 @@ mod tests {
             &file(ChangeKind::Modified, "src/a.rs"),
             &diff,
             &[HunkPick::lines(0, vec![3])],
+            false,
         )
         .unwrap();
         assert!(patch.contains("@@ -1,2 +1,3 @@\n"));
@@ -1203,7 +1430,8 @@ mod tests {
         assert!(build_patch(
             &file(ChangeKind::Modified, "src/a.rs"),
             &diff,
-            &[HunkPick::lines(0, vec![])]
+            &[HunkPick::lines(0, vec![])],
+            false,
         )
         .is_none());
     }
@@ -1215,6 +1443,7 @@ mod tests {
             &file(ChangeKind::Added, "new.txt"),
             &diff,
             &[HunkPick::whole(0)],
+            false,
         )
         .unwrap();
         assert!(patch.starts_with(
@@ -1230,6 +1459,7 @@ mod tests {
             &file(ChangeKind::Deleted, "old.txt"),
             &diff,
             &[HunkPick::whole(0)],
+            false,
         )
         .unwrap();
         assert!(patch.contains("deleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n"));
@@ -1250,6 +1480,13 @@ mod tests {
         assert_eq!(parsed.branch.as_deref(), Some("main"));
         assert_eq!(parsed.untracked, ["new file.txt"]);
         assert_eq!(parsed.conflicted, ["src/conflict.rs"]);
+        assert!(!parsed.unborn);
+    }
+
+    #[test]
+    fn an_initial_branch_oid_means_the_branch_is_unborn() {
+        let parsed = parse_porcelain(b"# branch.oid (initial)\0# branch.head main\0").unwrap();
+        assert!(parsed.unborn);
     }
 
     #[test]

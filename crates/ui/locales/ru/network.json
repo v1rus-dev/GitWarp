@@ -1,4 +1,5 @@
 {
+  "network.credential.answer": "Ответ",
   "network.credential.password": "Пароль",
   "network.credential.user_name": "Имя пользователя",
   "network.done.delete_remote_branch": "Удалена удалённая ветка {branch}",

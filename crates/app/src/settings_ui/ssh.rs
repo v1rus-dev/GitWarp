@@ -4,7 +4,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, AnyElement, App, AppContext, ClickEvent, Context, Entity, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Window,
+    SharedString, Styled, Subscription, WeakEntity, Window,
 };
 
 use git_core::ssh::{self, KeyType, SshKey, TrustedHost};
@@ -169,7 +169,19 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let view = cx.entity().downgrade();
-        self.ssh_dialog = Some(open_dialog(kind, view, window, cx));
+        let dialog = open_dialog(kind, view, window, cx);
+        // Forgotten once its layer closes, so the passphrase in it is freed.
+        if let Some(host) = dialog.read(cx).host.upgrade() {
+            let id = dialog.entity_id();
+            cx.observe_release(&host, move |view, _, _| {
+                // The field may hold a newer dialog by now.
+                if view.ssh_dialog.as_ref().map(Entity::entity_id) == Some(id) {
+                    view.ssh_dialog = None;
+                }
+            })
+            .detach();
+        }
+        self.ssh_dialog = Some(dialog);
     }
 }
 
@@ -721,8 +733,9 @@ pub(crate) enum SshDialogKind {
 pub(crate) struct SshDialog {
     kind: SshDialogKind,
     layer: Option<overlay::LayerId>,
-    _host: Option<Entity<DialogHost>>,
-    view: gpui::WeakEntity<SettingsView>,
+    /// Weak, so that closing the layer releases the host; owners watch that.
+    pub(super) host: WeakEntity<DialogHost>,
+    view: WeakEntity<SettingsView>,
     name: Entity<TextInput>,
     comment: Entity<TextInput>,
     passphrase: Entity<TextInput>,
@@ -748,7 +761,7 @@ pub(crate) struct SshDialog {
 
 pub(super) fn open_dialog(
     kind: SshDialogKind,
-    view: gpui::WeakEntity<SettingsView>,
+    view: WeakEntity<SettingsView>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<SshDialog> {
@@ -795,7 +808,7 @@ pub(super) fn open_dialog(
         SshDialog {
             kind,
             layer: None,
-            _host: None,
+            host: WeakEntity::new_invalid(),
             view,
             name,
             comment,
@@ -827,7 +840,7 @@ pub(super) fn open_dialog(
     });
     dialog.update(cx, |dialog, _| {
         dialog.layer = Some(layer);
-        dialog._host = Some(host);
+        dialog.host = host.downgrade();
     });
     dialog
 }
@@ -1451,4 +1464,32 @@ fn delete_body(
         );
     }
     body.into_any_element()
+}
+
+#[cfg(test)]
+mod dialog_release_tests {
+    use super::*;
+    use crate::settings_ui::test_host;
+
+    #[gpui::test]
+    fn a_closed_key_dialog_is_released(cx: &mut gpui::TestAppContext) {
+        let (mut cx, view) = test_host::open(cx);
+        for button in [false, true] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.open_ssh_dialog(SshDialogKind::Generate, window, cx)
+                });
+            });
+            cx.run_until_parked();
+            let (dialog, cancel) = cx.read(|cx| {
+                let dialog = view.read(cx).ssh_dialog.as_ref().expect("a dialog");
+                (dialog.downgrade(), dialog.read(cx).cancel_focus.clone())
+            });
+
+            test_host::close(button.then_some(cancel), &mut cx);
+
+            assert!(cx.read(|cx| view.read(cx).ssh_dialog.is_none()));
+            assert!(cx.update(|_, _| dialog.upgrade().is_none()), "{button}");
+        }
+    }
 }

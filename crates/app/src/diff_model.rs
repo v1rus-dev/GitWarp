@@ -474,6 +474,7 @@ mod tests {
             old_line: old,
             new_line: new,
             text: text.to_string(),
+            cr: false,
             no_newline: false,
         }
     }
