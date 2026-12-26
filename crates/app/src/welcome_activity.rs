@@ -561,7 +561,7 @@ impl Render for WelcomeActivity {
 
         let today = if self.today == 0 {
             // Nothing counted yet: the UTC day only places the skeleton.
-            (crate::history_view::unix_now() / 86_400) as i32
+            (crate::format::unix_now() / 86_400) as i32
         } else {
             self.today
         };
@@ -1043,16 +1043,8 @@ mod tests {
         let repo = crate::test_support::TempRepo::new("welcome-activity-wt");
         commit(repo.path(), "me@x.io");
         let linked = repo.path().with_extension("linked");
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(["worktree", "add", "-q", "-b", "side"])
-            .arg(&linked)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .expect("git is installed");
-        assert!(status.success());
+        let target = linked.to_str().expect("utf-8");
+        repo.run_git(&["worktree", "add", "-q", "-b", "side", target]);
 
         let git = crate::test_support::git();
         let a = count_repo(git.clone(), repo.path(), "me@x.io", None).unwrap();

@@ -8,7 +8,9 @@
 //! Each content view renders its own full column — titlebar, body, status bar —
 //! through the helpers in this module, so the frame only owns the decorations.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,8 +30,9 @@ use ui::{overlay, WindowControls};
 
 use crate::clone_dialog::CloneDialog;
 use crate::credential_dialog::CredentialDialog;
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::host_key_dialog::HostKeyDialog;
-use crate::network_service::NetworkService;
+use crate::network_service::{CredentialPrompt, HostKeyRequest, NetworkService, Prompt};
 use crate::open_dialog::OpenRepoDialog;
 use crate::palette::OpenPalette;
 use crate::project_bulk::BulkKind;
@@ -78,6 +81,9 @@ actions!(
 /// The shadow and resize border drawn around the client-side frame.
 const INSET: Pixels = px(10.);
 
+/// How often an open prompt dialog is checked for having been dismissed.
+const PROMPT_POLL: Duration = Duration::from_millis(120);
+
 /// What the frame shows below the decorations.
 enum Content {
     /// Before [`Workspace::new`] has built the first content view: never
@@ -117,12 +123,16 @@ pub struct Workspace {
     /// The Open-from-folder dialog was opened in a project window: what it
     /// opens replaces the project instead of going to a new window.
     leave_project_on_open: bool,
-    /// A git credential question, while one is open.
-    credential: Option<Entity<CredentialDialog>>,
-    /// An SSH host-key question, while one is open.
-    host_key: Option<Entity<HostKeyDialog>>,
-    /// Polls the network service for git's credential and host-key questions.
-    _network_poll: Option<Task<()>>,
+    /// A git credential question, while one is open, and where its answer
+    /// goes (see [`Self::release_prompts`]).
+    credential: Option<(Entity<CredentialDialog>, Sender<Option<String>>)>,
+    /// An SSH host-key question, while one is open, and where its answer goes.
+    host_key: Option<(Entity<HostKeyDialog>, Sender<bool>)>,
+    /// The questions that wait until the open dialog of their kind is gone.
+    credential_queue: VecDeque<CredentialPrompt>,
+    host_key_queue: VecDeque<HostKeyRequest>,
+    /// Watches the open prompt dialogs; `None` while there is none.
+    prompt_poll: Option<Task<()>>,
     /// Repaints when the decorations change (windows forced to server-side
     /// decorations, tiling on maximise/snap).
     _decorations: Subscription,
@@ -142,7 +152,6 @@ impl Workspace {
             Some(path) => this.open_repository(path, window, cx),
             None => this.show_welcome(window, cx),
         }
-        this.start_prompt_loop(window, cx);
         this
     }
 
@@ -160,7 +169,6 @@ impl Workspace {
         if matches!(this.content, Content::Empty) {
             this.show_welcome(window, cx);
         }
-        this.start_prompt_loop(window, cx);
         this
     }
 
@@ -171,6 +179,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let decorations = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        cx.on_release(Self::release_prompts).detach();
         Self {
             // Only a welcome start builds the welcome screen (item: it is
             // expensive and a repository start never shows it).
@@ -187,38 +196,83 @@ impl Workspace {
             leave_project_on_open: false,
             credential: None,
             host_key: None,
-            _network_poll: None,
+            credential_queue: VecDeque::new(),
+            host_key_queue: VecDeque::new(),
+            prompt_poll: None,
             _decorations: decorations,
         }
     }
 
-    /// Git asks for credentials and host-key decisions from a background
-    /// thread; this loop brings those questions to the window.
-    fn start_prompt_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self._network_poll = Some(cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            if this
-                .update_in(cx, |this, window, cx| this.poll_network_prompts(window, cx))
-                .is_err()
-            {
-                break;
-            }
-        }));
+    /// Asks the user `prompt` in this window: at once, or after the questions
+    /// of the same kind that came before it.
+    pub(crate) fn show_prompt(
+        &mut self,
+        prompt: Prompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match prompt {
+            Prompt::Credential(prompt) => self.credential_queue.push_back(prompt),
+            Prompt::HostKey(request) => self.host_key_queue.push_back(request),
+        }
+        self.advance_prompts(window, cx);
+        if self.prompt_poll.is_none() {
+            self.prompt_poll = Some(self.poll_prompts(window, cx));
+        }
     }
 
-    /// Opens one credential and one host-key modal at a time and drops the
-    /// state once its layer is closed. A question that arrives while another
-    /// dialog is open stays queued in the service.
-    pub(crate) fn poll_network_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = &self.credential {
+    /// A dialog dismissed with Esc or the scrim tells nobody, so its layer is
+    /// checked on a timer, for as long as a prompt dialog is open.
+    fn poll_prompts(&self, window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(PROMPT_POLL).await;
+            let open = this.update_in(cx, |this, window, cx| {
+                this.advance_prompts(window, cx);
+                let open = this.credential.is_some() || this.host_key.is_some();
+                if !open {
+                    // Cleared in the same update as the check, so the next
+                    // prompt starts a new poll.
+                    this.prompt_poll = None;
+                }
+                open
+            });
+            if !open.unwrap_or(false) {
+                break;
+            }
+        })
+    }
+
+    /// The window is closed: cancels the open questions and hands those nobody
+    /// saw back to the service; the router finds them another window.
+    fn release_prompts(&mut self, cx: &mut App) {
+        // Not left to the drop of the dialogs: the last frame's click handlers
+        // still hold them and their reply channels.
+        if let Some((_, reply)) = self.credential.take() {
+            let _ = reply.send(None);
+        }
+        if let Some((_, reply)) = self.host_key.take() {
+            let _ = reply.send(false);
+        }
+        let Some(service) = cx.try_global::<NetworkService>() else {
+            return;
+        };
+        let credentials = self.credential_queue.drain(..).map(Prompt::Credential);
+        let host_keys = self.host_key_queue.drain(..).map(Prompt::HostKey);
+        for prompt in credentials.chain(host_keys) {
+            service.send_prompt(prompt);
+        }
+    }
+
+    /// Drops the state of a dialog whose layer is closed and opens the next
+    /// question: one credential and one host-key modal at a time.
+    fn advance_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((dialog, _)) = &self.credential {
             let gone = dialog.update(cx, |dialog, cx| dialog.layer_gone(window, cx));
             if gone {
                 self.credential = None;
             }
         }
-        if let Some(dialog) = &self.host_key {
+        if let Some((dialog, _)) = &self.host_key {
             let gone = dialog.update(cx, |dialog, cx| dialog.layer_gone(window, cx));
             if gone {
                 self.host_key = None;
@@ -226,21 +280,44 @@ impl Workspace {
         }
 
         if self.credential.is_none() {
-            let prompt = cx
-                .try_global::<NetworkService>()
-                .and_then(NetworkService::try_recv_credential);
-            if let Some(prompt) = prompt {
-                self.credential = Some(crate::credential_dialog::open(prompt, window, cx));
+            if let Some(prompt) = self.credential_queue.pop_front() {
+                let reply = prompt.reply.clone();
+                let dialog = crate::credential_dialog::open(prompt, window, cx);
+                self.credential = Some((dialog, reply));
             }
         }
         if self.host_key.is_none() {
-            let request = cx
-                .try_global::<NetworkService>()
-                .and_then(NetworkService::try_recv_host_key);
-            if let Some(request) = request {
-                self.host_key = Some(crate::host_key_dialog::open(request, window, cx));
+            if let Some(request) = self.host_key_queue.pop_front() {
+                let reply = request.reply.clone();
+                let dialog = crate::host_key_dialog::open(request, window, cx);
+                self.host_key = Some((dialog, reply));
             }
         }
+    }
+
+    /// The text of the open credential question.
+    #[cfg(test)]
+    pub(crate) fn credential_for_test(&self, cx: &App) -> Option<SharedString> {
+        let (dialog, _) = self.credential.as_ref()?;
+        Some(dialog.read(cx).prompt_for_test())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn credential_dialog_for_test(&self) -> Option<gpui::WeakEntity<CredentialDialog>> {
+        let (dialog, _) = self.credential.as_ref()?;
+        Some(dialog.downgrade())
+    }
+
+    /// The host of the open host-key question.
+    #[cfg(test)]
+    pub(crate) fn host_key_for_test(&self, cx: &App) -> Option<SharedString> {
+        let (dialog, _) = self.host_key.as_ref()?;
+        Some(dialog.read(cx).address_for_test())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn polls_prompts_for_test(&self) -> bool {
+        self.prompt_poll.is_some()
     }
 
     /// Switches to the repository at `path`. In a project window a repository
@@ -275,9 +352,7 @@ impl Workspace {
 
     /// Clears the project that `OnLaunch::Last` would reopen.
     fn forget_last_project(cx: &mut App) {
-        let remembered = cx
-            .try_global::<crate::AppSettings>()
-            .is_some_and(|state| state.settings.last_project.is_some());
+        let remembered = crate::read_settings(cx, |settings| settings.last_project.is_some());
         if remembered {
             crate::update_settings(cx, |settings| settings.last_project = None);
         }
@@ -311,18 +386,13 @@ impl Workspace {
     /// [`crate::open_folder_project_dialog::route_folder`]). An explicit way
     /// out of a project: a repository replaces it.
     pub fn open_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = crate::open_dialog::pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |workspace, window, cx| match outcome {
-                crate::open_dialog::Browse::Picked(Some(path)) => {
-                    workspace.route_project_folder(path, window, cx)
-                }
-                crate::open_dialog::Browse::Picked(None)
-                | crate::open_dialog::Browse::Cancelled => {}
-                crate::open_dialog::Browse::Failed(message) => {
-                    crate::new_project_dialog::picker_failed(message, window, cx)
-                }
+                Browse::Picked(Some(path)) => workspace.route_project_folder(path, window, cx),
+                Browse::Picked(None) | Browse::Cancelled => {}
+                Browse::Failed(message) => picker_failed(message, window, cx),
             })
             .ok();
         })
@@ -591,10 +661,7 @@ impl Workspace {
         }
         // The Git page may have chosen a different executable; resolve it now
         // so the open repository (or the welcome screen) uses it at once.
-        let choice = cx
-            .try_global::<crate::AppSettings>()
-            .map(|state| state.settings.git_choice())
-            .unwrap_or_default();
+        let choice = crate::read_settings(cx, |settings| settings.git_choice());
         if choice != self.git_choice {
             self.git_choice = choice;
             self.retry_git(window, cx);
@@ -1530,40 +1597,24 @@ mod tests {
 
     #[gpui::test]
     fn the_settings_action_opens_the_pages_and_escape_returns(cx: &mut gpui::TestAppContext) {
-        use gpui::{
-            point, size, Bounds, VisualTestContext, WindowBackgroundAppearance, WindowBounds,
-            WindowDecorations, WindowOptions,
-        };
-
         cx.update(ui::init).expect("ui::init");
-        let handle = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(1200.), px(800.)),
-                    ))),
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        Workspace::new(
-                            None,
-                            Err(Arc::new(Error::PathNotFound {
-                                path: PathBuf::from("/nonexistent"),
-                            })),
-                            GitChoice::Auto,
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("open window")
-        });
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let (mut cx, _) = crate::test_support::open_test_window(
+            cx,
+            gpui::size(px(1200.), px(800.)),
+            |window, cx| {
+                cx.new(|cx| {
+                    Workspace::new(
+                        None,
+                        Err(Arc::new(Error::PathNotFound {
+                            path: PathBuf::from("/nonexistent"),
+                        })),
+                        GitChoice::Auto,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
         cx.run_until_parked();
         cx.update(|window, _| window.activate_window());
         assert!(

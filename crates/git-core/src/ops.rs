@@ -5,9 +5,9 @@
 //! configuration and credential helpers keep working. The UI only sees plain
 //! [`Result`]s and turns git's own message into the error banner.
 
-use std::io::Write;
-use std::process::{Output, Stdio};
+use std::process::Output;
 
+use crate::child::run_with_stdin;
 use crate::{check_output, Error, GitVersion, Oid, Repo, Result};
 
 /// How much of the work tree and index `git reset` rewrites.
@@ -54,7 +54,7 @@ pub(crate) fn checkout_detached(repo: &Repo, oid: Oid) -> Result<()> {
 /// prefix is matched against the configured remotes rather than the first `/`.
 pub(crate) fn checkout_remote(repo: &Repo, remote_ref: &str) -> Result<()> {
     let local = remote_branch_leaf(repo, remote_ref)?;
-    if !has_local_branch(repo, &local)? {
+    if !crate::refs::local_branch_exists(repo, &local)? {
         return run(repo, &["switch", "--track", remote_ref], "switch --track");
     }
     // A branch checked out in another worktree makes git itself fail here; the
@@ -129,15 +129,6 @@ fn has_upstream(repo: &Repo, branch: &str) -> Result<bool> {
     Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
-fn has_local_branch(repo: &Repo, name: &str) -> Result<bool> {
-    let out = repo
-        .command()
-        .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{name}")])
-        .output()
-        .map_err(Error::Spawn)?;
-    Ok(out.status.success())
-}
-
 /// Creates `name` at `start`, and optionally switches to it.
 pub(crate) fn create_branch(repo: &Repo, name: &str, start: Oid, checkout: bool) -> Result<()> {
     let start = start.to_string();
@@ -174,12 +165,14 @@ pub(crate) fn create_tag(
     match (message, sign) {
         (Some(message), true) => run(repo, &["tag", "-s", "-m", message, name, &target], "tag -s"),
         (Some(message), false) => run(repo, &["tag", "-a", "-m", message, name, &target], "tag -a"),
-        (None, _) => run(repo, &["tag", name, &target], "tag"),
+        // `tag.gpgSign` would turn this into a signed tag without a message.
+        (None, _) => run(repo, &["tag", "--no-sign", name, &target], "tag"),
     }
 }
 
 /// Renames a tag. A lightweight tag stays lightweight; an annotated one keeps
-/// its message but gets a new tagger (and loses a signature, if it had one).
+/// its message byte for byte but gets a new tagger. The old signature is
+/// dropped; the new tag is signed only if git's `tag.gpgSign` says so.
 pub(crate) fn rename_tag(repo: &Repo, old: &str, new: &str) -> Result<()> {
     let out = repo
         .command()
@@ -191,12 +184,13 @@ pub(crate) fn rename_tag(repo: &Repo, old: &str, new: &str) -> Result<()> {
         .output()
         .map_err(Error::Spawn)?;
     let out = check_output(out, "for-each-ref")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut fields = text.splitn(4, '\x1f');
-    let object_type = fields.next().unwrap_or("");
-    let object = fields.next().unwrap_or("");
-    let peeled = fields.next().unwrap_or("");
-    let contents = fields.next().unwrap_or("");
+    // Bytes, not text: the message has to reach the new tag unchanged.
+    let mut fields = out.stdout.splitn(4, |&byte| byte == 0x1f);
+    let mut field = || fields.next().unwrap_or_default();
+    let object_type = field();
+    let object = String::from_utf8_lossy(field());
+    let peeled = String::from_utf8_lossy(field());
+    let contents = field();
     if object.is_empty() {
         return Err(Error::Git {
             command: "for-each-ref",
@@ -204,15 +198,56 @@ pub(crate) fn rename_tag(repo: &Repo, old: &str, new: &str) -> Result<()> {
             stderr: format!("tag {old} not found"),
         });
     }
-    let target = Oid::from_hex(if peeled.is_empty() { object } else { peeled })
-        .ok_or(Error::Parse("tag target"))?;
-    if object_type == "tag" {
-        let message = contents.trim_end_matches('\n');
-        create_tag(repo, new, target, Some(message), false)?;
+    let target = if peeled.is_empty() { object } else { peeled };
+    let target = Oid::from_hex(&target).ok_or(Error::Parse("tag target"))?;
+    if object_type == b"tag" {
+        // `for-each-ref` ends the record with a line break of its own.
+        let contents = contents.strip_suffix(b"\n").unwrap_or(contents);
+        annotate_tag(repo, new, target, unsigned_message(contents))?;
     } else {
         create_tag(repo, new, target, None, false)?;
     }
     delete_tag(repo, old)
+}
+
+/// Creates an annotated tag with exactly `message`: no clean-up, so lines that
+/// start with `#` stay.
+fn annotate_tag(repo: &Repo, name: &str, target: Oid, message: &[u8]) -> Result<()> {
+    let mut input = message.to_vec();
+    // A signature is appended to the message and is only found at the start of
+    // a line.
+    if !input.is_empty() && !input.ends_with(b"\n") {
+        input.push(b'\n');
+    }
+    let target = target.to_string();
+    let (out, written) = run_with_stdin(
+        repo.command()
+            .args(["tag", "-a", "--cleanup=verbatim", "-F", "-", name, &target]),
+        &input,
+    )?;
+    check_output(out, "tag -a")?;
+    written.map_err(Error::Io)
+}
+
+/// `contents` of a tag object without its signature, which starts at the last
+/// line that opens one, as git reads it. Done here because git before 2.34 does
+/// not know SSH signatures.
+fn unsigned_message(contents: &[u8]) -> &[u8] {
+    const HEADERS: [&[u8]; 4] = [
+        b"-----BEGIN PGP SIGNATURE-----",
+        b"-----BEGIN PGP MESSAGE-----",
+        b"-----BEGIN SIGNED MESSAGE-----",
+        b"-----BEGIN SSH SIGNATURE-----",
+    ];
+    let mut end = contents.len();
+    let mut start = 0;
+    for line in contents.split_inclusive(|&byte| byte == b'\n') {
+        if HEADERS.iter().any(|header| line.starts_with(header)) {
+            end = start;
+        }
+        start += line.len();
+    }
+    &contents[..end]
 }
 
 pub(crate) fn delete_tag(repo: &Repo, name: &str) -> Result<()> {
@@ -370,7 +405,51 @@ pub(crate) const MERGE_TREE_MIN: GitVersion = GitVersion {
     patch: 0,
 };
 
+/// The full ref to merge for the branch shown as `branch`. An unknown branch
+/// gives the local ref it would have, so resolving it reports git's own error.
+fn merge_ref(repo: &Repo, branch: &str) -> Result<String> {
+    Ok(crate::refs::branch_ref(repo, branch)?.unwrap_or_else(|| format!("refs/heads/{branch}")))
+}
+
+/// Whether git reads the short name `branch` as `full_ref` and nothing else.
+fn names_only(repo: &Repo, branch: &str, full_ref: &str) -> Result<bool> {
+    let out = repo
+        .command()
+        .args([
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--symbolic-full-name",
+            "--end-of-options",
+            branch,
+        ])
+        .output()
+        .map_err(Error::Spawn)?;
+    // An ambiguous name prints nothing on stdout.
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == full_ref)
+}
+
+/// The message git would write for merging the branch `branch` (at `tip`) into
+/// HEAD if its short name were unambiguous.
+fn default_merge_message(repo: &Repo, branch: &str, full_ref: &str, tip: &str) -> Result<String> {
+    let kind = if full_ref.starts_with("refs/remotes/") {
+        "remote-tracking branch"
+    } else {
+        "branch"
+    };
+    let line = format!("{tip}\t\t{kind} '{branch}' of .\n");
+    let mut command = repo.command();
+    command.arg("fmt-merge-msg");
+    let (out, written) = run_with_stdin(&mut command, line.as_bytes())?;
+    let out = check_output(out, "fmt-merge-msg")?;
+    written?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
 /// Merges `branch` into HEAD with `git merge --no-edit`.
+///
+/// `branch` is always the branch, also when a tag has the same name; the merge
+/// message names it the way git does by default.
 ///
 /// A merge this call left stopped is [`MergeOutcome::Stopped`]: a failure with
 /// `MERGE_HEAD` (or, for `--squash`, unmerged paths) behind it, or a success
@@ -381,7 +460,8 @@ pub(crate) const MERGE_TREE_MIN: GitVersion = GitVersion {
 /// `LC_ALL=C`, but the text is still not a contract).
 pub(crate) fn merge(repo: &Repo, branch: &str, ty: MergeType) -> Result<MergeOutcome> {
     let before = resolve_commit(repo, "HEAD")?;
-    let tip = resolve_commit(repo, branch)?;
+    let full_ref = merge_ref(repo, branch)?;
+    let tip = resolve_commit(repo, &full_ref)?;
     // Every multi-step stop leaves a marker file or dir, so they decide this.
     let was_stopped = operation(repo)? != Operation::None;
     let squash = ty == MergeType::Squash;
@@ -392,11 +472,20 @@ pub(crate) fn merge(repo: &Repo, branch: &str, ty: MergeType) -> Result<MergeOut
     } else {
         Vec::new()
     };
-    let out = repo
-        .command()
-        .args(["merge", "--no-edit", ty.flag(), "--end-of-options", branch])
-        .output()
-        .map_err(Error::Spawn)?;
+    let mut cmd = repo.command();
+    cmd.args(["merge", "--no-edit", ty.flag()]);
+    if names_only(repo, branch, &full_ref)? {
+        cmd.args(["--end-of-options", branch]);
+    } else {
+        // Git would write the full ref into the message; a squash has none.
+        // The message already has the shortlog `merge.log` asks for.
+        if !squash {
+            let message = default_merge_message(repo, branch, &full_ref, &tip)?;
+            cmd.args(["--no-log", "-m", &message]);
+        }
+        cmd.args(["--end-of-options", &full_ref]);
+    }
+    let out = cmd.output().map_err(Error::Spawn)?;
     let merge_head = repo.git_dir().join("MERGE_HEAD").exists();
     if !was_stopped && (merge_head || squash) {
         let conflicts = crate::status::conflicted_paths(repo)?;
@@ -409,7 +498,7 @@ pub(crate) fn merge(repo: &Repo, branch: &str, ty: MergeType) -> Result<MergeOut
     }
     if squash {
         // A squash never moves HEAD, so "up to date" cannot be read from it.
-        return Ok(if is_ancestor(repo, branch, "HEAD")? {
+        return Ok(if is_ancestor(repo, &tip, "HEAD")? {
             MergeOutcome::UpToDate
         } else {
             MergeOutcome::Squashed
@@ -446,7 +535,7 @@ fn resolve_commit(repo: &Repo, rev: &str) -> Result<String> {
 /// resolved to a commit id first, so a bad ref is an error rather than a
 /// guess, and a name that looks like an option cannot be misread.
 pub(crate) fn merge_preview(repo: &Repo, branch: &str) -> Result<MergePreview> {
-    let target = resolve_commit(repo, branch)?;
+    let target = resolve_commit(repo, &merge_ref(repo, branch)?)?;
 
     // `ahead` is what only the branch has, `behind` what only HEAD has.
     let (commits, head_only) = ahead_behind(repo, "HEAD", &target)?;
@@ -605,20 +694,11 @@ pub(crate) fn merge_info(
     // `git commit -F` keeps comment lines (it does not strip them like the
     // editor flow), and git appends a `# Conflicts:` block; stripspace drops
     // them using the configured `core.commentChar`.
-    let mut child = repo
-        .command()
-        .args(["stripspace", "--strip-comments"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Spawn)?;
-    let mut stdin = child.stdin.take().ok_or(Error::Parse("stripspace stdin"))?;
-    // Feed stdin from a thread so a large message cannot deadlock on the pipe.
-    let writer = std::thread::spawn(move || stdin.write_all(&text));
-    let out = child.wait_with_output().map_err(Error::Spawn)?;
-    let _ = writer.join();
+    let mut command = repo.command();
+    command.args(["stripspace", "--strip-comments"]);
+    let (out, written) = run_with_stdin(&mut command, &text)?;
     let out = check_output(out, "stripspace")?;
+    written?;
     let message = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
     Ok((heading, Some(message)))
 }
@@ -629,42 +709,96 @@ pub(crate) fn merge_info(
 /// yet, and leaving `CHERRY_PICK_HEAD` behind would make every later operation
 /// fail until the user cleaned it up in a terminal.
 pub(crate) fn cherry_pick(repo: &Repo, oid: Oid) -> Result<()> {
-    let oid = oid.to_string();
-    let out = repo
-        .command()
-        .args(["cherry-pick", &oid])
-        .output()
-        .map_err(Error::Spawn)?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let error = failure("cherry-pick", out);
-    abort(repo, "cherry-pick");
-    Err(error)
+    pick(repo, "cherry-pick", "CHERRY_PICK_HEAD", &[], oid)
 }
 
 /// Reverts one commit with a new commit, aborting a conflicted revert.
 pub(crate) fn revert(repo: &Repo, oid: Oid) -> Result<()> {
+    pick(repo, "revert", "REVERT_HEAD", &["--no-edit"], oid)
+}
+
+/// Runs `git <command> <oid>` and, when it stops, aborts it. `marker` is the
+/// ref git sets to `oid` while the command is stopped.
+///
+/// `--abort` undoes whatever operation is in progress, not only this one, so
+/// it must never run over an operation the user had already begun: that would
+/// discard their resolved conflicts, or commits of a longer sequence.
+fn pick(
+    repo: &Repo,
+    command: &'static str,
+    marker: &str,
+    options: &[&str],
+    oid: Oid,
+) -> Result<()> {
+    ensure_can_pick(repo, command)?;
     let oid = oid.to_string();
     let out = repo
         .command()
-        .args(["revert", "--no-edit", &oid])
+        .arg(command)
+        .args(options)
+        .arg(&oid)
         .output()
         .map_err(Error::Spawn)?;
     if out.status.success() {
         return Ok(());
     }
-    let error = failure("revert", out);
-    abort(repo, "revert");
+    let error = failure(command, out);
+    // Without the marker git refused before starting: nothing to undo.
+    if matches!(read_ref(repo, marker), Ok(Some(stopped)) if stopped == oid) {
+        let _ = repo.command().args([command, "--abort"]).output();
+    }
     Err(error)
 }
 
-fn abort(repo: &Repo, operation: &str) {
-    let _ = repo
+/// An error when an operation is in progress or paths are unmerged.
+fn ensure_can_pick(repo: &Repo, command: &'static str) -> Result<()> {
+    let refuse = |reason: &str| {
+        Err(Error::Git {
+            command,
+            code: None,
+            stderr: reason.to_owned(),
+        })
+    };
+    // The refs are asked for as well: `operation` looks for files, and a
+    // reftable repository keeps these two elsewhere.
+    if operation(repo)? != Operation::None
+        || read_ref(repo, "CHERRY_PICK_HEAD")?.is_some()
+        || read_ref(repo, "REVERT_HEAD")?.is_some()
+    {
+        return refuse("another operation is in progress; finish or abort it first");
+    }
+    // Left between two commits of a sequence, e.g. after a conflict in the
+    // middle of `cherry-pick A B C` was finished with a plain `git commit`.
+    if repo.git_dir().join("sequencer").exists() {
+        return refuse(
+            "a cherry-pick or revert of several commits is not finished; \
+             continue or abort it in a terminal first",
+        );
+    }
+    let out = repo
         .command()
-        .args([operation, "--abort"])
+        .args(["ls-files", "--unmerged", "-z"])
         .output()
-        .map(drop);
+        .map_err(Error::Spawn)?;
+    if !check_output(out, "ls-files --unmerged")?.stdout.is_empty() {
+        return refuse("there are unresolved conflicts; resolve them first");
+    }
+    Ok(())
+}
+
+/// The object id `name` holds, or `None` when there is no such ref.
+fn read_ref(repo: &Repo, name: &str) -> Result<Option<String>> {
+    let out = repo
+        .command()
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .output()
+        .map_err(Error::Spawn)?;
+    // `--quiet` makes a missing ref a silent exit 1.
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let out = check_output(out, "rev-parse")?;
+    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
 }
 
 pub(crate) fn reset(repo: &Repo, oid: Oid, mode: ResetMode) -> Result<()> {
@@ -672,19 +806,25 @@ pub(crate) fn reset(repo: &Repo, oid: Oid, mode: ResetMode) -> Result<()> {
     run(repo, &["reset", mode.flag(), &oid], "reset")
 }
 
-/// Stashes every change, including untracked files. Returns `false` when there
-/// was nothing to stash, so the caller can say so instead of toasting success.
+/// Stashes every change, including untracked files. Returns `false` when no
+/// stash was created, so the caller can say so instead of toasting success,
+/// and never pops a stash that is not its own.
 pub(crate) fn stash_save(repo: &Repo, message: Option<&str>) -> Result<bool> {
-    let status = crate::status::status(repo)?;
-    if status.staged.is_empty() && status.unstaged.is_empty() && status.conflicted.is_empty() {
-        return Ok(false);
-    }
     let mut args = vec!["stash", "push", "--include-untracked"];
     if let Some(message) = message {
         args.extend(["-m", message]);
     }
-    run(repo, &args, "stash push")?;
-    Ok(true)
+    // Git exits with 0 when it had nothing to stash, and `status` also lists
+    // changes a stash cannot hold (a dirty submodule): only the ref tells.
+    let before = read_ref(repo, "refs/stash")?;
+    if let Err(error) = run(repo, &args, "stash push") {
+        // Without a first commit git refuses even when there is nothing to stash.
+        let status = crate::status::status(repo)?;
+        let clean =
+            status.staged.is_empty() && status.unstaged.is_empty() && status.conflicted.is_empty();
+        return if clean { Ok(false) } else { Err(error) };
+    }
+    Ok(read_ref(repo, "refs/stash")? != before)
 }
 
 pub(crate) fn stash_apply(repo: &Repo, index: usize) -> Result<()> {
@@ -804,7 +944,7 @@ pub(crate) fn ahead_behind(repo: &Repo, base: &str, head: &str) -> Result<(usize
 pub(crate) fn remote_default_branch(repo: &Repo, remote: &str) -> Result<Option<String>> {
     let out = repo
         .command()
-        .args(["symbolic-ref", "--quiet", "--short"])
+        .args(["symbolic-ref", "--quiet"])
         .arg(format!("refs/remotes/{remote}/HEAD"))
         .output()
         .map_err(Error::Spawn)?;
@@ -815,8 +955,7 @@ pub(crate) fn remote_default_branch(repo: &Repo, remote: &str) -> Result<Option<
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text
         .trim()
-        .strip_prefix(remote)
-        .and_then(|rest| rest.strip_prefix('/'))
+        .strip_prefix(&format!("refs/remotes/{remote}/"))
         .filter(|branch| !branch.is_empty())
         .map(str::to_owned))
 }

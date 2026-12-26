@@ -37,10 +37,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test core crates
-        run: cargo test
+        run: cargo test --no-fail-fast
       # `ui` and `app` are not default members, so plain `cargo test` skips them.
+      # Runs after a failed step too, so that one run shows every failing test.
       - name: Test ui and app
-        run: cargo test -p ui -p app
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p ui -p app
       - name: Build ui examples
         run: cargo build -p ui --examples
       - name: Build app

@@ -3,22 +3,25 @@
 //! All of them run the `git` CLI with `--progress`, read stderr as it arrives
 //! and hand each parsed line to the caller. The UI runs these on a background
 //! thread and paints the progress; the functions here stay free of any UI
-//! type. Cancelling a clone kills the child process and removes the folder it
-//! created.
+//! type. Cancelling stops git and the processes it started; a cancelled clone
+//! also removes the folder it created.
 
+use std::collections::VecDeque;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::{check_output, Error, Git, Head, Repo, Result};
+use crate::process_tree::{self, Reach};
+use crate::{check_output, refs, Error, Git, Head, Repo, Result};
 
 /// Extra environment (askpass, SSH settings) and whether git may interactively
-/// prompt. `NetworkContext::default()` is non-interactive.
+/// prompt. `NetworkContext::default()` is non-interactive: no askpass program
+/// from the user's environment or config is run, only one the context names.
 #[derive(Debug, Clone, Default)]
 pub struct NetworkContext {
     /// Variables laid over git's own ones, e.g. `GIT_ASKPASS` or
@@ -307,7 +310,7 @@ pub fn fetch(
             "fetch --all"
         }
     };
-    run_streaming(cmd, label, context, cancel, on_progress)
+    run_streaming(cmd, label, context, cancel, Reach::Tree, on_progress)
 }
 
 /// Fetches one refspec of one remote, e.g. a pull request's head ref into a
@@ -326,13 +329,16 @@ pub fn fetch_refspec(
     cmd.args(["fetch", "--progress", "--"])
         .arg(remote)
         .arg(refspec);
-    run_streaming(cmd, "fetch", context, cancel, on_progress)
+    run_streaming(cmd, "fetch", context, cancel, Reach::Tree, on_progress)
 }
 
 /// Pulls the current branch, fast-forward only.
 ///
 /// Merging is not implemented yet (stage 12 owns the conflict editor), so a
 /// diverged branch becomes an error instead of a messy merge state.
+///
+/// Cancelling stops the fetch. A fast-forward that has already begun still runs
+/// to its end in the background, so the work tree is never left half updated.
 pub fn pull(
     repo: &Repo,
     remote: Option<&str>,
@@ -357,10 +363,15 @@ pub fn pull(
     if let Some(remote) = remote {
         cmd.arg(remote);
         if let Some(branch) = branch {
-            cmd.arg(branch);
+            // The full ref: git would fetch a tag of the same name instead.
+            if branch.starts_with("refs/") {
+                cmd.arg(branch);
+            } else {
+                cmd.arg(format!("refs/heads/{branch}"));
+            }
         }
     }
-    run_streaming(cmd, "pull", context, cancel, on_progress)
+    run_streaming(cmd, "pull", context, cancel, Reach::PullFetch, on_progress)
 }
 
 /// Initialises and updates one submodule (and its own submodules) to the
@@ -384,7 +395,14 @@ pub fn update_submodule(
         "--",
         path,
     ]);
-    run_streaming(cmd, "submodule update", context, cancel, on_progress)
+    run_streaming(
+        cmd,
+        "submodule update",
+        context,
+        cancel,
+        Reach::GitOnly,
+        on_progress,
+    )
 }
 
 /// The URL `.gitmodules` records for the submodule at `path`, if any.
@@ -447,9 +465,32 @@ pub fn push(
         cmd.arg(remote);
     }
     if let Some(refspec) = &options.refspec {
-        cmd.arg(refspec);
+        cmd.arg(qualified(repo, refspec)?);
     }
-    run_streaming(cmd, "push", context, cancel, on_progress)
+    run_streaming(cmd, "push", context, cancel, Reach::Tree, on_progress)
+}
+
+/// `refspec` with full refs where a short branch name could also mean a tag,
+/// which git refuses to push as ambiguous. A lone name stays short unless a
+/// local tag shares it, so `remote.<name>.push` still maps it.
+fn qualified(repo: &Repo, refspec: &str) -> Result<String> {
+    let spec = refspec.strip_prefix('+').unwrap_or(refspec);
+    let force = if spec.len() < refspec.len() { "+" } else { "" };
+    let (src, dst) = match spec.split_once(':') {
+        Some((src, dst)) => (src, Some(dst)),
+        None => (spec, None),
+    };
+    if src.is_empty() || src.starts_with("refs/") || !refs::local_branch_exists(repo, src)? {
+        return Ok(refspec.to_owned());
+    }
+    let dst = match dst {
+        Some(dst) if dst.is_empty() || dst.starts_with("refs/") => dst.to_owned(),
+        // The remote may have a tag of this name that the local one does not.
+        Some(dst) => format!("refs/heads/{dst}"),
+        None if refs::ref_exists(repo, &format!("refs/tags/{src}"))? => format!("refs/heads/{src}"),
+        None => return Ok(refspec.to_owned()),
+    };
+    Ok(format!("{force}refs/heads/{src}:{dst}"))
 }
 
 /// Pushes to each of `urls` in its own git process and reports a result per
@@ -479,8 +520,15 @@ pub fn push_each(
         let mut cmd = repo.command();
         cmd.args(context.config_args());
         cmd.args(["push", "--progress", "--porcelain", "--", url, &refspec]);
-        let (result, stdout) =
-            run_streaming_inner(cmd, "push", context, cancel, &mut on_progress, true);
+        let (result, stdout) = run_streaming_inner(
+            cmd,
+            "push",
+            context,
+            cancel,
+            Reach::Tree,
+            &mut on_progress,
+            true,
+        );
         let refs = parse_porcelain(&stdout);
         let mut partial = false;
         let result = match result {
@@ -538,6 +586,7 @@ fn push_refspec(
             }
         },
     };
+    let refspec = qualified(repo, &refspec)?;
     let spec = refspec.trim_start_matches('+');
     let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
     let dst = dst.strip_prefix("refs/heads/").unwrap_or(dst);
@@ -560,10 +609,16 @@ fn record_push(
     branch: &str,
     set_upstream_to: bool,
 ) -> Result<()> {
+    // `local` alone would resolve to a tag of the same name.
+    let source = if refs::local_branch_exists(repo, local)? {
+        format!("refs/heads/{local}")
+    } else {
+        local.to_owned()
+    };
     let out = repo
         .command()
         .args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("{local}^{{commit}}"))
+        .arg(format!("{source}^{{commit}}"))
         .output()
         .map_err(Error::Spawn)?;
     let out = check_output(out, "rev-parse")?;
@@ -741,7 +796,14 @@ pub fn push_tags(
     let mut cmd = repo.command();
     cmd.args(context.config_args());
     cmd.args(["push", "--progress", "--tags", remote]);
-    run_streaming(cmd, "push --tags", context, cancel, on_progress)
+    run_streaming(
+        cmd,
+        "push --tags",
+        context,
+        cancel,
+        Reach::Tree,
+        on_progress,
+    )
 }
 
 /// Deletes `branch` on `remote` (`git push <remote> --delete <branch>`).
@@ -755,8 +817,17 @@ pub fn delete_remote_branch(
 ) -> Result<NetworkOutcome> {
     let mut cmd = repo.command();
     cmd.args(context.config_args());
-    cmd.args(["push", "--progress", remote, "--delete", branch]);
-    run_streaming(cmd, "push --delete", context, cancel, on_progress)
+    // The full ref: a bare name would delete a tag once the branch is gone.
+    cmd.args(["push", "--progress", remote, "--delete"]);
+    cmd.arg(format!("refs/heads/{branch}"));
+    run_streaming(
+        cmd,
+        "push --delete",
+        context,
+        cancel,
+        Reach::Tree,
+        on_progress,
+    )
 }
 
 /// Deletes `branch` on each of `urls` in its own git process (see
@@ -811,8 +882,9 @@ pub fn set_upstream(repo: &Repo, local: &str, remote: &str, branch: &str) -> Res
 
 /// Clones `options.url` into `options.dest`, reporting progress as it goes.
 ///
-/// Cancelling kills git and removes the destination folder when clone created
-/// it; an existing folder (git refuses those anyway) is left alone.
+/// Cancelling stops git and removes the destination folder when clone created
+/// it, retrying while a dying child still writes there; an existing folder (git
+/// refuses those anyway) is left alone.
 pub fn clone(
     git: &Git,
     options: &CloneOptions,
@@ -835,11 +907,31 @@ pub fn clone(
     }
     cmd.arg("--").arg(&options.url).arg(&options.dest);
 
-    let result = run_streaming(cmd, "clone", context, cancel, on_progress);
-    if result.is_err() && created && options.dest.exists() {
-        let _ = std::fs::remove_dir_all(&options.dest);
+    let result = run_streaming(cmd, "clone", context, cancel, Reach::Tree, on_progress);
+    if result.is_err() && created {
+        remove_folder(&options.dest);
     }
     result
+}
+
+const REMOVE_LIMIT: Duration = Duration::from_secs(3);
+const REMOVE_PAUSE: Duration = Duration::from_millis(50);
+
+/// Removes `dir`, again for as long as a dying child of git keeps it non-empty
+/// or puts it back, up to [`REMOVE_LIMIT`].
+fn remove_folder(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    let deadline = Instant::now() + REMOVE_LIMIT;
+    loop {
+        let _ = std::fs::remove_dir_all(dir);
+        // Looked at only after a pause, so a folder recreated at once is seen.
+        thread::sleep(REMOVE_PAUSE);
+        if !dir.exists() || Instant::now() >= deadline {
+            return;
+        }
+    }
 }
 
 /// The per-file name of a repository URL, for the clone dialog's default.
@@ -868,19 +960,36 @@ pub fn remote_url(repo: &Repo, remote: &str) -> Result<Option<String>> {
     repo.remote_url(remote)
 }
 
+/// What the pipe readers send to the thread that runs the call.
+enum Event {
+    /// One line of stderr.
+    Line(String),
+    /// A raw chunk of stdout.
+    Stdout(Vec<u8>),
+}
+
+// A grandchild of git (ssh, a hook's background job) can hold a pipe open long
+// after git is gone, so nothing joins the readers and they may outlive the call.
+// Once a send fails nobody listens any more. When `cancel` is set the reader
+// returns, which closes the pipe, so orphans of the killed git die on their next
+// write. Otherwise it keeps reading and discards until EOF: a hook's background job
+// that still writes to the pipe must not be killed by SIGPIPE.
+
 /// The feed half of the progress protocol: split git's stderr on `\r` and
 /// `\n`, because progress lines overwrite themselves.
 fn read_progress_lines<R: Read + Send + 'static>(
     mut reader: R,
-    tx: mpsc::Sender<String>,
-) -> thread::JoinHandle<()> {
+    tx: Sender<Event>,
+    cancel: CancelToken,
+) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut pending: Vec<u8> = Vec::new();
+        let mut listening = true;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => {
+                Ok(n) if listening => {
                     pending.extend_from_slice(&buf[..n]);
                     while let Some(index) = pending
                         .iter()
@@ -890,21 +999,148 @@ fn read_progress_lines<R: Read + Send + 'static>(
                         let text = String::from_utf8_lossy(&line[..line.len() - 1])
                             .trim_end()
                             .to_owned();
-                        if !text.is_empty() && tx.send(text).is_err() {
-                            return;
+                        if !text.is_empty() && tx.send(Event::Line(text)).is_err() {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            listening = false;
+                            pending.clear();
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(_) => break,
             }
         }
         if !pending.is_empty() {
             let text = String::from_utf8_lossy(&pending).trim_end().to_owned();
             if !text.is_empty() {
-                let _ = tx.send(text);
+                let _ = tx.send(Event::Line(text));
             }
         }
-    })
+    });
+}
+
+/// Sends git's stdout on in raw chunks.
+fn read_stdout<R: Read + Send + 'static>(mut reader: R, tx: Sender<Event>, cancel: CancelToken) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut listening = true;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if listening && tx.send(Event::Stdout(buf[..n].to_vec())).is_err() {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        listening = false;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// How many of the first and of the last non-progress lines are kept.
+const KEPT_LINES: usize = 100;
+
+/// What a running call has gathered from its events so far.
+#[derive(Default)]
+struct Collector {
+    /// The first [`KEPT_LINES`] lines.
+    head: Vec<String>,
+    /// The last [`KEPT_LINES`] of the lines after `head`: the end of long
+    /// output is where git says why it failed.
+    tail: VecDeque<String>,
+    omitted: usize,
+    changed: bool,
+    last_emitted: Option<(String, Option<f32>)>,
+    stdout: Vec<u8>,
+}
+
+impl Collector {
+    fn take(&mut self, event: Event, on_progress: &mut impl FnMut(Progress)) {
+        let line = match event {
+            Event::Line(line) => line,
+            Event::Stdout(chunk) => {
+                self.stdout.extend(chunk);
+                return;
+            }
+        };
+        let progress = parse_progress(&line);
+        let is_progress = progress.percent.is_some();
+        let key = (progress.text.clone(), progress.percent);
+        if self.last_emitted.as_ref() != Some(&key) {
+            self.last_emitted = Some(key);
+            on_progress(progress);
+        }
+        if !is_progress {
+            self.keep(line);
+        }
+    }
+
+    fn keep(&mut self, line: String) {
+        self.changed |= line.contains("->")
+            || line.contains("[new ")
+            || line.contains("[deleted]")
+            || line.contains("forced update");
+        if self.head.len() < KEPT_LINES {
+            self.head.push(line);
+            return;
+        }
+        if self.tail.len() == KEPT_LINES {
+            self.tail.pop_front();
+            self.omitted += 1;
+        }
+        self.tail.push_back(line);
+    }
+
+    /// The outcome of the call, with a mark where lines were left out.
+    fn into_outcome(self) -> NetworkOutcome {
+        let mut lines = self.head;
+        if self.omitted > 0 {
+            lines.push(format!("[... {} lines omitted ...]", self.omitted));
+        }
+        lines.extend(self.tail);
+        NetworkOutcome {
+            lines,
+            changed: self.changed,
+            targets: Vec::new(),
+        }
+    }
+
+    fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// How often the running child and the cancel flag are looked at.
+const POLL: Duration = Duration::from_millis(50);
+// What git itself wrote is already in the pipe when it exits, so these waits are
+// only for the reader threads: a pipe may stay open for much longer.
+const DRAIN_IDLE: Duration = Duration::from_millis(500);
+const DRAIN_TOTAL: Duration = Duration::from_secs(3);
+
+/// Collects what is left after git exited, without waiting for EOF forever.
+fn drain(
+    events: &Receiver<Event>,
+    collector: &mut Collector,
+    on_progress: &mut impl FnMut(Progress),
+) {
+    let deadline = Instant::now() + DRAIN_TOTAL;
+    loop {
+        let wait = DRAIN_IDLE.min(deadline.saturating_duration_since(Instant::now()));
+        // A zero wait would still take queued events, without end under a
+        // grandchild that never stops writing.
+        if wait.is_zero() {
+            return;
+        }
+        match events.recv_timeout(wait) {
+            Ok(event) => collector.take(event, on_progress),
+            Err(_) => return,
+        }
+    }
 }
 
 /// Runs `cmd` with `--progress` and streams its stderr.
@@ -913,9 +1149,19 @@ fn run_streaming(
     command: &'static str,
     context: &NetworkContext,
     cancel: &CancelToken,
+    reach: Reach,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<NetworkOutcome> {
-    run_streaming_inner(cmd, command, context, cancel, &mut on_progress, false).0
+    run_streaming_inner(
+        cmd,
+        command,
+        context,
+        cancel,
+        reach,
+        &mut on_progress,
+        false,
+    )
+    .0
 }
 
 /// [`run_streaming`], optionally keeping what git printed on stdout (for
@@ -925,6 +1171,7 @@ fn run_streaming_inner(
     command: &'static str,
     context: &NetworkContext,
     cancel: &CancelToken,
+    reach: Reach,
     on_progress: &mut impl FnMut(Progress),
     capture_stdout: bool,
 ) -> (Result<NetworkOutcome>, String) {
@@ -935,6 +1182,19 @@ fn run_streaming_inner(
             Stdio::null()
         })
         .stderr(Stdio::piped());
+    let interactive = context
+        .env
+        .iter()
+        .any(|(key, value)| key == "GIT_TERMINAL_PROMPT" && value == "1");
+    if !interactive {
+        // Set but empty, `GIT_ASKPASS` makes git skip `core.askPass` and
+        // `SSH_ASKPASS`; forcing an empty askpass makes ssh fail at once on a
+        // locked key instead of waiting on a terminal.
+        cmd.env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "force");
+    }
+    // After the defaults above, so the context's own helper wins.
     for (key, value) in &context.env {
         cmd.env(key, value);
     }
@@ -945,64 +1205,44 @@ fn run_streaming_inner(
     let Some(stderr) = child.stderr.take() else {
         return (Err(Error::Parse("git stderr")), String::new());
     };
-    let stdout_reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stdout.read_to_string(&mut text);
-            text
-        })
-    });
-    let (line_tx, line_rx) = mpsc::channel();
-    let reader = read_progress_lines(stderr, line_tx);
+    // What a cancel leaves running (the fast-forward of a pull, the clone and
+    // checkout of a submodule update) still writes to the pipes: closing them
+    // would end it with a work tree half updated.
+    let close_pipes = match reach {
+        Reach::Tree => cancel.clone(),
+        Reach::PullFetch | Reach::GitOnly => CancelToken::new(),
+    };
+    let (tx, events) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        read_stdout(stdout, tx.clone(), close_pipes.clone());
+    }
+    // The only other sender goes to this reader, so `Disconnected` means that
+    // both pipes are closed.
+    read_progress_lines(stderr, tx, close_pipes);
 
-    let mut outcome = NetworkOutcome::default();
-    let mut last_emitted: Option<(String, Option<f32>)> = None;
-    let mut cancelled = false;
-    loop {
+    let mut collector = Collector::default();
+    let status = loop {
         if cancel.is_cancelled() {
-            cancelled = true;
-            let _ = child.kill();
-            break;
+            process_tree::stop(&mut child, reach);
+            return (Err(Error::Cancelled { command }), collector.stdout_text());
         }
-        match line_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => {
-                let progress = parse_progress(&line);
-                let key = (progress.text.clone(), progress.percent);
-                if last_emitted.as_ref() != Some(&key) {
-                    last_emitted = Some(key);
-                    on_progress(progress.clone());
-                }
-                if !line.contains('%') {
-                    let moved_ref = line.contains("->")
-                        || line.contains("[new ")
-                        || line.contains("[deleted]")
-                        || line.contains("forced update");
-                    if moved_ref {
-                        outcome.changed = true;
-                    }
-                    if outcome.lines.len() < 200 {
-                        outcome.lines.push(line);
-                    }
-                }
-            }
+        // Asked on every turn: a grandchild that writes all the time would
+        // otherwise keep the loop alive.
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Err(error) => break Err(error),
+            Ok(None) => {}
+        }
+        match events.recv_timeout(POLL) {
+            Ok(event) => collector.take(event, on_progress),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            // git may close its pipes and still run; do not spin meanwhile.
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(10)),
         }
-    }
-    let status = child.wait();
-    let _ = reader.join();
-    let stdout = stdout_reader
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
-    // Drain the tail that arrived while we were waiting for the child.
-    while let Ok(line) = line_rx.try_recv() {
-        if !line.contains('%') && outcome.lines.len() < 200 {
-            outcome.lines.push(line);
-        }
-    }
-    if cancelled {
-        return (Err(Error::Cancelled { command }), stdout);
-    }
+    };
+    drain(&events, &mut collector, on_progress);
+    let stdout = collector.stdout_text();
+    let outcome = collector.into_outcome();
     let result = match status {
         Ok(status) if status.success() => Ok(outcome),
         Ok(status) => Err(Error::Git {
@@ -1026,22 +1266,31 @@ fn parse_progress(line: &str) -> Progress {
         .split_once(':')
         .map(|(phase, _)| phase.trim().to_owned())
         .unwrap_or_default();
-    let percent = text.find('%').and_then(|index| {
-        let digits = text[..index]
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>();
-        if digits.is_empty() {
-            return None;
-        }
-        digits.chars().rev().collect::<String>().parse::<f32>().ok()
-    });
+    let percent = progress_percent(&text);
     Progress {
         phase,
         percent,
         text,
     }
+}
+
+/// The percentage of a progress line, `<text>: <n>% (<a>/<b>)…` with an
+/// optional `remote: ` in front; `None` for any other line, whatever `%` it
+/// holds (a URL, a ref name, a hook's text).
+fn progress_percent(line: &str) -> Option<f32> {
+    let line = line.strip_prefix("remote: ").unwrap_or(line);
+    line.match_indices("% (").find_map(|(index, mark)| {
+        let before = &line[..index];
+        let head = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        let title = head.trim_end().strip_suffix(':')?;
+        let (counts, _) = line[index + mark.len()..].split_once(')')?;
+        let (done, total) = counts.split_once('/')?;
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if title.is_empty() || !number(done) || !number(total) {
+            return None;
+        }
+        before[head.len()..].parse().ok()
+    })
 }
 
 #[cfg(test)]
@@ -1137,5 +1386,136 @@ mod tests {
         assert_eq!(refs[3].summary, "[rejected] (non-fast-forward)");
         assert!(parse_porcelain("To x\nDone\n").is_empty());
         assert!(parse_porcelain("").is_empty());
+    }
+
+    #[test]
+    fn drain_counts_a_ref_line_that_was_still_queued() {
+        let (tx, events) = mpsc::channel();
+        let line = " * [new branch]      main -> main";
+        tx.send(Event::Line(line.to_owned())).unwrap();
+        drop(tx);
+
+        let mut collector = Collector::default();
+        drain(&events, &mut collector, &mut |_| {});
+
+        let outcome = collector.into_outcome();
+        assert!(outcome.changed);
+        assert_eq!(outcome.lines, [line]);
+    }
+
+    /// What a call would report after git wrote `lines` to stderr.
+    fn outcome_of(lines: &[&str]) -> NetworkOutcome {
+        let mut collector = Collector::default();
+        for line in lines {
+            collector.take(Event::Line((*line).to_owned()), &mut |_| {});
+        }
+        collector.into_outcome()
+    }
+
+    #[test]
+    fn only_progress_lines_are_left_out_of_the_text() {
+        let url = "fatal: unable to access 'http://host/repo1%20x/': refused";
+
+        let outcome = outcome_of(&[
+            "Receiving objects:  42% (420/1000), 1.2 MiB | 3.0 MiB/s",
+            "remote: Counting objects: 100% (5/5), done.",
+            "Updating files:  50% (1/2)",
+            url,
+        ]);
+
+        assert_eq!(outcome.lines, [url]);
+        assert_eq!(outcome.text(), url);
+        assert_eq!(parse_progress(url).percent, None);
+        assert_eq!(
+            parse_progress("remote: Counting objects: 100% (5/5), done.").percent,
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn a_ref_name_with_a_percent_counts_as_a_change() {
+        let outcome = outcome_of(&[" * [new branch]      50%off -> origin/50%off"]);
+
+        assert!(outcome.changed);
+    }
+
+    #[test]
+    fn long_output_keeps_its_first_and_last_lines() {
+        let hook: Vec<String> = (0..300).map(|n| format!("remote: hook line {n}")).collect();
+        let rejected = " ! [remote rejected] main -> main (pre-receive hook declined)";
+        let mut lines: Vec<&str> = hook.iter().map(String::as_str).collect();
+        lines.push(rejected);
+
+        let outcome = outcome_of(&lines);
+
+        assert_eq!(outcome.lines.len(), 201);
+        assert_eq!(outcome.lines[0], lines[0]);
+        assert_eq!(outcome.lines[99], lines[99]);
+        assert_eq!(outcome.lines[100], "[... 101 lines omitted ...]");
+        assert_eq!(outcome.lines[101], lines[201]);
+        assert_eq!(outcome.lines[200], rejected);
+        assert!(outcome.changed);
+    }
+
+    #[test]
+    fn output_within_the_limit_is_kept_whole() {
+        let lines: Vec<String> = (0..200).map(|n| format!("line {n}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+        assert_eq!(outcome_of(&lines).lines, lines);
+    }
+
+    #[test]
+    fn a_ref_line_that_is_left_out_still_counts_as_a_change() {
+        let mut lines = vec!["remote: hook line"; 300];
+        lines[150] = " * [new branch]      main -> main";
+
+        let outcome = outcome_of(&lines);
+
+        assert!(!outcome.lines.iter().any(|line| line == lines[150]));
+        assert!(outcome.changed);
+    }
+
+    #[test]
+    fn drain_returns_while_a_pipe_is_still_open() {
+        let (tx, events) = mpsc::channel();
+        tx.send(Event::Line("one".to_owned())).unwrap();
+        tx.send(Event::Line("two".to_owned())).unwrap();
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let mut collector = Collector::default();
+            drain(&events, &mut collector, &mut |_| {});
+            done_tx.send(collector.into_outcome().lines).unwrap();
+        });
+
+        let lines = done.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        assert_eq!(lines, ["one", "two"]);
+        drop(tx);
+    }
+
+    #[test]
+    fn a_folder_that_is_still_written_to_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let writer = thread::spawn({
+            let dir = dir.clone();
+            move || {
+                let end = Instant::now() + Duration::from_millis(300);
+                let mut n = 0;
+                while Instant::now() < end {
+                    // Fails once the folder is gone.
+                    let _ = std::fs::write(dir.join(n.to_string()), "x");
+                    n += 1;
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        remove_folder(&dir);
+        writer.join().unwrap();
+
+        assert!(!dir.exists());
     }
 }

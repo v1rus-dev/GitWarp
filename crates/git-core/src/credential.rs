@@ -5,9 +5,7 @@
 //! to `settings.json`; `git credential approve` hands it to whichever helper
 //! the user configured (a keychain, `store`, a manager, …).
 
-use std::io::Write;
-use std::process::Stdio;
-
+use crate::child::run_with_stdin;
 use crate::{Error, Git, Result};
 
 /// One stored HTTPS credential.
@@ -21,9 +19,10 @@ fn command(git: &Git, action: &str) -> std::process::Command {
     let mut cmd = git.command();
     cmd.args(["credential", action])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // Without a helper answer git would run `GIT_ASKPASS`, `core.askPass`
+        // or `SSH_ASKPASS`, which may open a dialog. Set but empty skips all
+        // three.
+        .env("GIT_ASKPASS", "");
     cmd
 }
 
@@ -37,11 +36,12 @@ fn request(host: &str, extra: &[(&str, &str)]) -> String {
 }
 
 fn run(mut cmd: std::process::Command, input: String) -> Result<std::process::Output> {
-    let mut child = cmd.spawn().map_err(Error::Spawn)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes())?;
+    let (out, written) = run_with_stdin(&mut cmd, input.as_bytes())?;
+    // A failed git explains itself in the returned output.
+    if out.status.success() {
+        written?;
     }
-    child.wait_with_output().map_err(Error::Io)
+    Ok(out)
 }
 
 /// Asks the configured helper for a stored credential. `None` means no helper

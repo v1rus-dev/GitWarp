@@ -8,6 +8,9 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use git_core::FileTexts;
 use tree_sitter::Language;
@@ -118,22 +121,18 @@ pub fn highlight(path: &str, texts: &FileTexts) -> Highlighted {
     let Some(language) = language_for(path) else {
         return Highlighted::default();
     };
-    let Some(mut config) = language.config() else {
-        log::warn!(
-            "could not build the {} syntax configuration",
-            language.name()
-        );
+    let Some(config) = language.shared_config() else {
         return Highlighted::default();
     };
     let old = texts
         .old
         .as_deref()
-        .map(|text| highlight_text(&mut config, text))
+        .map(|text| highlight_text(config, text))
         .unwrap_or_default();
     let new = texts
         .new
         .as_deref()
-        .map(|text| highlight_text(&mut config, text))
+        .map(|text| highlight_text(config, text))
         .unwrap_or_default();
     Highlighted {
         old,
@@ -283,6 +282,24 @@ impl LanguageKind {
         }
     }
 
+    /// The configuration, built on first use and then shared: compiling the
+    /// queries costs far more than highlighting a typical file. A failed build
+    /// is remembered too, so it is logged once.
+    fn shared_config(self) -> Option<&'static HighlightConfiguration> {
+        CONFIGS[self as usize]
+            .get_or_init(|| {
+                #[cfg(test)]
+                BUILDS[self as usize].fetch_add(1, Ordering::SeqCst);
+                let config = self.config();
+                if config.is_none() {
+                    log::warn!("could not build the {} syntax configuration", self.name());
+                }
+                config
+            })
+            .as_ref()
+    }
+
+    /// Builds a configuration from scratch.
     fn config(self) -> Option<HighlightConfiguration> {
         let (highlights, injections, locals) = self.queries();
         let mut config = HighlightConfiguration::new(
@@ -298,11 +315,18 @@ impl LanguageKind {
     }
 }
 
+/// One slot per [`LanguageKind`], indexed by the variant; `Html` is the last.
+const LANGUAGES: usize = LanguageKind::Html as usize + 1;
+
+static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; LANGUAGES] =
+    [const { OnceLock::new() }; LANGUAGES];
+
+/// How often each slot of [`CONFIGS`] was built.
+#[cfg(test)]
+static BUILDS: [AtomicUsize; LANGUAGES] = [const { AtomicUsize::new(0) }; LANGUAGES];
+
 /// Parses and highlights one text, returning spans grouped per line.
-fn highlight_text(
-    config: &mut HighlightConfiguration,
-    text: &str,
-) -> HashMap<u32, Vec<HighlightSpan>> {
+fn highlight_text(config: &HighlightConfiguration, text: &str) -> HashMap<u32, Vec<HighlightSpan>> {
     let mut highlighter = Highlighter::new();
     let events = match highlighter.highlight(config, text.as_bytes(), None, |_| None) {
         Ok(events) => events,
@@ -612,10 +636,10 @@ mod tests {
     #[test]
     fn a_real_rust_file_gets_keyword_string_number_and_function_spans() {
         let source = "fn main() {\n    let text = \"hello\";\n    let n = 42;\n}\n";
-        let Some(mut config) = LanguageKind::Rust.config() else {
+        let Some(config) = LanguageKind::Rust.config() else {
             panic!("the Rust configuration builds");
         };
-        let lines = highlight_text(&mut config, source);
+        let lines = highlight_text(&config, source);
         let tokens: Vec<Token> = lines
             .values()
             .flat_map(|spans| spans.iter().map(|span| span.token))
@@ -655,6 +679,59 @@ mod tests {
                 "{} has no usable configuration",
                 language.name()
             );
+        }
+    }
+
+    #[test]
+    fn a_language_configuration_is_built_once_across_highlights_and_threads() {
+        let texts = FileTexts {
+            old: Some("package a\n".to_string()),
+            new: Some("package b\n".to_string()),
+            binary: false,
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| highlight("main.go", &texts));
+            let second = scope.spawn(|| highlight("main.go", &texts));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert_eq!(highlight("main.go", &texts), first);
+        assert_eq!(BUILDS[LanguageKind::Go as usize].load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_shared_configuration_gives_the_spans_of_a_fresh_one() {
+        for (language, sample) in [
+            (LanguageKind::Rust, "fn main() { let n = 1; }\n"),
+            (LanguageKind::TypeScript, "const n: number = 1;\n"),
+            (LanguageKind::Tsx, "const a = <a href=\"x\">y</a>;\n"),
+            (LanguageKind::JavaScript, "function f() { return 1; }\n"),
+            (LanguageKind::Python, "def f():\n    return 1\n"),
+            (LanguageKind::Go, "func f() int { return 1 }\n"),
+            (LanguageKind::Java, "class A { int n = 1; }\n"),
+            (LanguageKind::Kotlin, "fun f(): Int = 1\n"),
+            (LanguageKind::C, "int main(void) { return 1; }\n"),
+            (LanguageKind::Cpp, "class A { int n = 1; };\n"),
+            (LanguageKind::Json, "{\"a\": 1}\n"),
+            (LanguageKind::Toml, "a = \"b\"\n"),
+            (LanguageKind::Yaml, "a: 1\n"),
+            (LanguageKind::Markdown, "# Title\n\n`code`\n"),
+            (LanguageKind::Bash, "if true; then echo \"a\"; fi\n"),
+            (LanguageKind::Css, "a { width: 1px; }\n"),
+            (LanguageKind::Html, "<!-- c --><a href=\"x\">y</a>\n"),
+        ] {
+            let fresh = language.config().expect("the configuration builds");
+            let expected = highlight_text(&fresh, sample);
+            let shared = language.shared_config().expect("the configuration builds");
+            // Twice: a highlight must leave no state behind in the shared one.
+            for _ in 0..2 {
+                assert_eq!(
+                    highlight_text(shared, sample),
+                    expected,
+                    "{}",
+                    language.name()
+                );
+            }
         }
     }
 

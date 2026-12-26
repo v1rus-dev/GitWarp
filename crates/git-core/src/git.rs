@@ -237,8 +237,30 @@ impl Git {
             "color.ui=false",
             "-c",
             "log.showSignature=false",
+            "-c",
+            "i18n.logOutputEncoding=utf-8",
+            // Without these, blank context lines vanish from a patch and its
+            // paths get other prefixes than `a/` and `b/`.
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.srcPrefix=a/",
+            "-c",
+            "diff.dstPrefix=b/",
+            // `log` replaces a submodule's patch with a list of its commits.
+            "-c",
+            "diff.submodule=short",
             "--no-pager",
         ])
+        // Inherited from a git alias or hook, they would redirect every
+        // command. A scratch index is set on top of this.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C");
         // Never pop up a console window on Windows.
@@ -436,6 +458,20 @@ mod tests {
         ));
     }
 
+    /// An app started from a git alias or hook inherits these, and they would
+    /// point every command at that repository.
+    #[test]
+    fn commands_drop_an_inherited_repository_location() {
+        let git = Git::resolve(GitChoice::System).unwrap().git;
+        let cmd = git.command();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == name && v.is_none()),
+                "{name} is not removed"
+            );
+        }
+    }
+
     #[test]
     fn empty_choice_is_auto() {
         assert_eq!(GitChoice::parse(""), GitChoice::Auto);
@@ -508,11 +544,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hung_executable_times_out() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("git");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 5\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A shell writes the script: a write handle in this process could leak
+        // into a child of a parallel test and make running it fail with ETXTBSY.
+        let out = Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+            .arg(&script)
+            .arg("#!/bin/sh\nexec sleep 5\n")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
         let started = Instant::now();
         let err = Git::probe(script, GitSource::Custom, Duration::from_millis(200)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");

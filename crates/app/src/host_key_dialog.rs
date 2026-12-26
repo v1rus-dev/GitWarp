@@ -37,6 +37,7 @@ impl HostKeyDialog {
             status,
             reply,
             repo,
+            window: _,
         } = request;
         let (changed, old, new) = match status {
             HostKeyStatus::Changed { old, new } => (
@@ -103,6 +104,11 @@ impl HostKeyDialog {
         if let Some(layer) = self.layer.take() {
             dialog::close(layer, window, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address_for_test(&self) -> SharedString {
+        self.address.clone()
     }
 
     pub(crate) fn layer_gone(&mut self, window: &Window, cx: &App) -> bool {

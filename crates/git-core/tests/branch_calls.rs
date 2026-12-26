@@ -339,3 +339,266 @@ fn add_worktree_tracking_creates_a_tracking_branch() {
         "origin/feat"
     );
 }
+
+#[test]
+fn branch_merged_is_true_when_only_the_remote_main_has_the_merge() {
+    let up = new_repo();
+    let u = up.path();
+    write_commit(u, "a.txt", "a\n", "a");
+    let local = tempfile::tempdir().unwrap();
+    let l = local.path();
+    git(
+        l,
+        &["clone", "-q", u.to_str().unwrap(), l.to_str().unwrap()],
+    );
+    git(l, &["checkout", "-q", "-b", "feature"]);
+    write_commit(l, "f.txt", "f\n", "f");
+    git(l, &["push", "-q", "origin", "feature"]);
+    git(u, &["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+    git(l, &["fetch", "-q"]);
+    let repo = open(l);
+    assert!(repo.branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_true_after_a_squash_merge() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f1.txt", "1\n", "f1");
+    write_commit(d, "f2.txt", "2\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "feature"]);
+    git(d, &["commit", "-q", "-m", "squash"]);
+    write_commit(d, "other.txt", "o\n", "other");
+    assert!(open(d).branch_merged("feature", "main").unwrap());
+}
+
+/// `main` with an unmerged `rel` branch, and a tag `rel` on main's own tip.
+fn repo_with_same_named_tag() -> tempfile::TempDir {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["tag", "rel"]);
+    git(d, &["checkout", "-q", "-b", "rel"]);
+    write_commit(d, "r.txt", "r\n", "on the branch");
+    git(d, &["checkout", "-q", "main"]);
+    tmp
+}
+
+#[test]
+fn branch_merged_is_false_when_only_a_same_named_tag_is_merged() {
+    let tmp = repo_with_same_named_tag();
+    assert!(!open(tmp.path()).branch_merged("rel", "main").unwrap());
+}
+
+#[test]
+fn branch_log_shows_the_branch_when_a_tag_has_the_same_name() {
+    let tmp = repo_with_same_named_tag();
+    let d = tmp.path();
+    let log = open(d).branch_log("rel", Some("main"), 10).unwrap();
+    assert_eq!(log.commits[0].id, rev(d, "refs/heads/rel"));
+    assert_eq!(log.fork_point, Some(rev(d, "main")));
+}
+
+#[test]
+fn branch_log_shows_the_remote_branch_when_a_tag_has_the_same_name() {
+    let tmp = repo_with_same_named_tag();
+    let d = tmp.path();
+    git(d, &["remote", "add", "origin", "unused"]);
+    git(
+        d,
+        &["update-ref", "refs/remotes/origin/rel", "refs/heads/rel"],
+    );
+    git(d, &["tag", "origin/rel", "main"]);
+    let log = open(d).branch_log("origin/rel", Some("main"), 10).unwrap();
+    assert_eq!(log.commits[0].id, rev(d, "refs/heads/rel"));
+}
+
+/// `feature` and `main` make the same change with different indentation;
+/// `feature` in one or two commits.
+fn whitespace_only_difference(two_commits: bool) -> tempfile::TempDir {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.py", "if x:\n  a()\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    if two_commits {
+        write_commit(d, "a.py", "if x:\n  a()\n  c()\n", "f1");
+    }
+    write_commit(d, "a.py", "if x:\n  a()\n  b()\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "a.py", "if x:\n  a()\n b()\n", "m");
+    tmp
+}
+
+#[test]
+fn branch_merged_is_false_when_one_commit_differs_only_in_whitespace() {
+    let tmp = whitespace_only_difference(false);
+    assert!(!open(tmp.path()).branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_false_when_two_commits_differ_only_in_whitespace() {
+    let tmp = whitespace_only_difference(true);
+    assert!(!open(tmp.path()).branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_false_when_a_merge_commit_holds_its_own_change() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f.txt", "f\n", "f");
+    git(d, &["checkout", "-q", "-b", "side", "main"]);
+    write_commit(d, "s.txt", "s\n", "s");
+    git(d, &["checkout", "-q", "feature"]);
+    git(d, &["merge", "-q", "--no-commit", "side"]);
+    std::fs::write(d.join("only-in-merge.txt"), "x\n").unwrap();
+    git(d, &["add", "only-in-merge.txt"]);
+    git(d, &["commit", "-q", "-m", "merge side"]);
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    git(d, &["cherry-pick", "side", "feature~1"]);
+    assert!(!open(d).branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_sees_submodule_changes_the_config_hides() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    git(d, &["config", "diff.ignoreSubmodules", "all"]);
+    write_commit(d, "a.txt", "a\n", "a");
+    let first = rev(d, "HEAD");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(d.join("f.txt"), "f\n").unwrap();
+    git(d, &["add", "f.txt"]);
+    let link = format!("160000,{first},sub");
+    git(d, &["update-index", "--add", "--cacheinfo", &link]);
+    git(d, &["commit", "-q", "-m", "file and submodule"]);
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "f.txt", "f\n", "file only");
+    assert!(!open(d).branch_merged("feature", "main").unwrap());
+}
+
+/// The system git behind a script that reports version 2.38.
+#[cfg(unix)]
+fn open_with_git_2_38(dir: &Path, script: &Path) -> Repo {
+    // A shell writes the script: a write handle in this process could leak into
+    // a child of a parallel test and make running it fail with ETXTBSY.
+    let out = Command::new("sh")
+        .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+        .arg(script)
+        .arg(
+            "#!/bin/sh\nfor a; do last=$a; done\n\
+             if [ \"$last\" = --version ]; then echo 'git version 2.38.0'; exit; fi\n\
+             exec git \"$@\"\n",
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let git = Git::resolve(GitChoice::Custom(script.to_owned()))
+        .unwrap()
+        .git;
+    assert_eq!(git.version().to_string(), "2.38.0");
+    Repo::open(Arc::new(git), dir).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_merged_does_not_trust_patches_before_git_2_39() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    for (branch, squash) in [("squashed", true), ("rebased", false)] {
+        git(d, &["checkout", "-q", "-b", branch, "main"]);
+        write_commit(d, &format!("{branch}1.txt"), "1\n", "1");
+        write_commit(d, &format!("{branch}2.txt"), "2\n", "2");
+        git(d, &["checkout", "-q", "main"]);
+        write_commit(d, &format!("{branch}-main.txt"), "m\n", "m");
+        if squash {
+            git(d, &["merge", "-q", "--squash", branch]);
+            git(d, &["commit", "-q", "-m", "squash"]);
+        } else {
+            let first = format!("{branch}~1");
+            git(d, &["cherry-pick", &first, branch]);
+        }
+    }
+    git(d, &["checkout", "-q", "-b", "plain"]);
+    write_commit(d, "p.txt", "p\n", "p");
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--no-ff", "-m", "merge", "plain"]);
+
+    let bin = tempfile::tempdir().unwrap();
+    let old = open_with_git_2_38(d, &bin.path().join("git"));
+    assert!(!old.branch_merged("squashed", "main").unwrap());
+    assert!(!old.branch_merged("rebased", "main").unwrap());
+    assert!(old.branch_merged("plain", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_true_after_a_rebase_merge() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f1.txt", "1\n", "f1");
+    write_commit(d, "f2.txt", "2\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    git(d, &["cherry-pick", "feature~1", "feature"]);
+    assert!(open(d).branch_merged("feature", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_false_for_an_unmerged_branch() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f.txt", "f\n", "f");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    let repo = open(d);
+    assert!(!repo.branch_merged("feature", "main").unwrap());
+    assert!(!repo.branch_merged("main", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_is_true_after_a_plain_or_fast_forward_merge() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "ff"]);
+    write_commit(d, "ff.txt", "x\n", "ff");
+    git(d, &["checkout", "-q", "-b", "feature", "main"]);
+    write_commit(d, "f.txt", "f\n", "f");
+    git(d, &["checkout", "-q", "main"]);
+    write_commit(d, "b.txt", "b\n", "b");
+    git(d, &["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+    git(d, &["checkout", "-q", "-b", "ff2", "main"]);
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--ff-only", "ff2"]);
+    let repo = open(d);
+    assert!(repo.branch_merged("feature", "main").unwrap());
+    assert!(repo.branch_merged("ff2", "main").unwrap());
+    assert!(!repo.branch_merged("ff", "main").unwrap());
+}
+
+#[test]
+fn branch_merged_squash_detection_ignores_color_config() {
+    let tmp = new_repo();
+    let d = tmp.path();
+    git(d, &["config", "color.diff", "always"]);
+    git(d, &["config", "color.ui", "always"]);
+    write_commit(d, "a.txt", "a\n", "a");
+    git(d, &["checkout", "-q", "-b", "feature"]);
+    write_commit(d, "f1.txt", "1\n", "f1");
+    write_commit(d, "f2.txt", "2\n", "f2");
+    git(d, &["checkout", "-q", "main"]);
+    git(d, &["merge", "-q", "--squash", "feature"]);
+    git(d, &["commit", "-q", "-m", "squash"]);
+    write_commit(d, "other.txt", "o\n", "other");
+    assert!(open(d).branch_merged("feature", "main").unwrap());
+}

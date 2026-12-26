@@ -350,6 +350,114 @@ fn pushes_all_tags() {
     assert!(remote_tags.contains("refs/tags/v2"), "{remote_tags}");
 }
 
+fn push_to_origin(repo: &Repo, refspec: &str) -> git_core::Result<network::NetworkOutcome> {
+    network::push(
+        repo,
+        &PushOptions {
+            remote: Some("origin".to_owned()),
+            refspec: Some(refspec.to_owned()),
+            set_upstream: true,
+        },
+        &NetworkContext::default(),
+        &CancelToken::new(),
+        |_| {},
+    )
+}
+
+#[test]
+fn pushes_a_branch_that_shares_its_name_with_a_tag() {
+    let (source, remote, repo) = source_with_remote();
+    git(source.path(), &["tag", "main"]);
+    commit_file(source.path(), "b.txt", "two\n", "B");
+
+    push_to_origin(&repo, "main").unwrap();
+
+    assert_eq!(
+        git_out(source.path(), &["rev-parse", "refs/heads/main"]),
+        git_out(remote.path(), &["rev-parse", "refs/heads/main"])
+    );
+}
+
+#[test]
+fn pushes_to_an_upstream_that_shares_its_name_with_a_remote_tag() {
+    let (source, remote, repo) = source_with_remote();
+    git(source.path(), &["branch", "feat"]);
+    push_to_origin(&repo, "feat:v1").unwrap();
+    git(remote.path(), &["tag", "v1", "refs/heads/v1"]);
+
+    push_to_origin(&repo, "feat:v1").unwrap();
+}
+
+#[test]
+fn multi_push_records_the_branch_and_not_the_tag_of_the_same_name() {
+    let (source, _remote, repo) = source_with_remote();
+    git(source.path(), &["tag", "main"]);
+    commit_file(source.path(), "b.txt", "two\n", "B");
+    let target = bare();
+
+    let outcome = run_each(&repo, &urls_of(&[target.path()]), "main");
+
+    assert!(outcome.targets[0].result.is_ok(), "{:?}", outcome.targets);
+    let head = git_out(source.path(), &["rev-parse", "refs/heads/main"]);
+    assert_eq!(
+        head,
+        git_out(target.path(), &["rev-parse", "refs/heads/main"])
+    );
+    assert_eq!(
+        head,
+        git_out(source.path(), &["rev-parse", "refs/remotes/origin/main"])
+    );
+}
+
+#[test]
+fn pulls_the_branch_and_not_the_tag_of_the_same_name() {
+    let (source, remote, repo) = source_with_remote();
+    push_to_origin(&repo, "main").unwrap();
+    let (_parent, clone) = clone_into(remote.path());
+    git(source.path(), &["tag", "main"]);
+    git(source.path(), &["push", "-q", "origin", "refs/tags/main"]);
+    commit_file(source.path(), "b.txt", "two\n", "B");
+    git(
+        source.path(),
+        &["push", "-q", "origin", "refs/heads/main:refs/heads/main"],
+    );
+
+    network::pull(
+        &clone,
+        Some("origin"),
+        Some("main"),
+        &NetworkContext::default(),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        git_out(&_parent.path().join("clone"), &["rev-parse", "HEAD"]),
+        git_out(source.path(), &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn deleting_a_branch_the_remote_no_longer_has_keeps_the_tag_of_the_same_name() {
+    let (source, remote, repo) = source_with_remote();
+    git(source.path(), &["tag", "v1"]);
+    git(source.path(), &["push", "-q", "origin", "refs/tags/v1"]);
+
+    // Git only warns when the branch is already gone, as for several push URLs.
+    network::delete_remote_branch(
+        &repo,
+        "origin",
+        "v1",
+        &NetworkContext::default(),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+
+    git_out(remote.path(), &["rev-parse", "--verify", "refs/tags/v1"]);
+}
+
 #[test]
 fn pushes_a_non_current_branch_and_sets_its_upstream() {
     let (source, _remote, repo) = source_with_remote();
@@ -698,12 +806,20 @@ fn multi_push_gives_the_hooks_reason_for_a_declined_target() {
     let (open_target, declining) = (bare(), bare());
     let hook = declining.path().join("hooks/pre-receive");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    // A shell writes the hook: a write handle in this process could leak into
+    // a child of a parallel test and make running it fail with ETXTBSY.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new("sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod +x "$1""#, "sh"])
+            .arg(&hook)
+            .arg("#!/bin/sh\nexit 1\n")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
+    #[cfg(not(unix))]
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     let urls = urls_of(&[declining.path(), open_target.path()]);
     let outcome = run_each(&repo, &urls, "main");
     assert_eq!(

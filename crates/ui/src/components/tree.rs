@@ -857,9 +857,12 @@ impl RenderOnce for Tree {
                         // Focus the tree ourselves: the listeners below may
                         // open a menu or dialog that must keep the focus.
                         window.focus(&focus, cx);
-                        state.update(cx, |state, _| {
+                        // The listeners may change nothing, and a cached view
+                        // around the tree redraws only when notified.
+                        state.update(cx, |state, cx| {
                             state.marker_key = Some(key.clone());
                             state.marker_index = index;
+                            cx.notify();
                         });
                         if has_children {
                             // A parent toggles on every click, however fast
@@ -890,9 +893,11 @@ impl RenderOnce for Tree {
                     MouseButton::Right,
                     move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                         window.focus(&focus, cx);
-                        state.update(cx, |state, _| {
+                        // Notified for the same reason as on a left click.
+                        state.update(cx, |state, cx| {
                             state.marker_key = Some(key.clone());
                             state.marker_index = index;
+                            cx.notify();
                         });
                         if let Some(listener) = &on_context_menu {
                             listener(index, event.position, window, cx);

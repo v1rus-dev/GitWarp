@@ -585,12 +585,26 @@ fn default_hits(sources: &Sources, recent: &Recent) -> Vec<Hit> {
 /// repository-relative paths in git's order. Blocks while git runs: call it
 /// on the background executor.
 pub fn tracked_files(git: &Git, root: &Path) -> io::Result<Vec<String>> {
+    let output = ls_files_command(git, root).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(parse_ls_files(&output.stdout))
+}
+
+fn ls_files_command(git: &Git, root: &Path) -> Process {
     let mut command = Process::new(git.path());
     // -z: paths come NUL-separated and unquoted, whatever they contain.
     command
         .arg("-C")
         .arg(root)
         .args(["--no-pager", "ls-files", "-z"])
+        // Inherited from a git alias or hook, they would list another repository.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
     {
@@ -598,13 +612,7 @@ pub fn tracked_files(git: &Git, root: &Path) -> io::Result<Vec<String>> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    Ok(parse_ls_files(&output.stdout))
+    command
 }
 
 /// Splits `git ls-files -z` output into paths.
@@ -669,6 +677,17 @@ mod tests {
             author_time: 0,
             summary: summary.into(),
         })
+    }
+
+    #[test]
+    fn listing_files_drops_an_inherited_repository_location() {
+        let command = ls_files_command(&crate::test_support::git(), Path::new("."));
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(
+                command.get_envs().any(|(k, v)| k == name && v.is_none()),
+                "{name} is not removed"
+            );
+        }
     }
 
     #[test]

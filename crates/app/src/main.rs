@@ -5,10 +5,12 @@
 
 mod about_dialog;
 mod accounts;
+mod activity_grid;
 mod activity_strip;
 mod add_repo_dialog;
 mod app_icon;
 mod app_menu;
+mod app_settings;
 mod bulk_details_dialog;
 mod changes_view;
 mod checkout_dialog;
@@ -20,7 +22,10 @@ mod create_pr_dialog;
 mod credential_dialog;
 mod details;
 mod diff_model;
+mod diff_rows;
 mod error_dialog;
+mod folder_picker;
+mod form_field;
 mod format;
 mod graph_paint;
 mod history_search;
@@ -38,6 +43,7 @@ mod new_project_dialog;
 mod open_dialog;
 mod open_folder_project_dialog;
 mod palette;
+mod path_preview;
 mod pr_logic;
 mod pr_panel;
 mod project_bulk;
@@ -47,6 +53,7 @@ mod project_picker;
 mod project_session;
 mod project_status;
 mod projects;
+mod prompt_router;
 mod recent_state;
 mod ref_dialog;
 mod ref_menus;
@@ -58,6 +65,8 @@ mod rescan;
 mod settings;
 mod settings_ui;
 mod sidebar;
+mod sidebar_tree;
+mod stall;
 mod syntax;
 mod telemetry;
 #[cfg(test)]
@@ -66,6 +75,7 @@ mod text_runs;
 mod theme;
 mod update_check;
 mod updater;
+mod wake;
 mod web_links;
 mod welcome;
 mod welcome_activity;
@@ -79,7 +89,7 @@ mod worktrees_model;
 mod worktrees_view;
 
 use gpui::{
-    actions, prelude::*, px, size, App, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType,
+    actions, prelude::*, px, size, App, Bounds, KeyBinding, Menu, MenuItem, SystemMenuType,
     TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 
@@ -89,6 +99,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use app_settings::{flush_settings, read_settings, update_settings, AppSettings};
 use git_core::{Git, GitChoice};
 use settings::{Settings, SettingsStore, ThemePref};
 use workspace::Workspace;
@@ -122,18 +133,6 @@ fn macos_menus() -> Vec<Menu> {
     menus
 }
 
-/// The loaded settings and where they are saved.
-struct AppSettings {
-    path: Option<PathBuf>,
-    settings: Settings,
-    /// A save is running on the background executor.
-    save_in_flight: bool,
-    /// The settings changed while that save ran: save once more after it.
-    dirty: bool,
-}
-
-impl Global for AppSettings {}
-
 /// Puts `text` on the clipboard and confirms with an Ok toast saying `message`.
 fn copy_with_toast(
     text: String,
@@ -145,92 +144,11 @@ fn copy_with_toast(
     ui::toast::show(ui::ToastKind::Ok, message, window, cx);
 }
 
-/// Applies `f` to the loaded settings and saves them on the background
-/// executor. The in-memory copy changes at once; a save that is already in
-/// flight makes this one just mark the state dirty, so a burst of changes
-/// costs one more write, not one write each.
-fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
-    let (path, snapshot) = {
-        if cx.try_global::<AppSettings>().is_none() {
-            return;
-        }
-        let state = cx.global_mut::<AppSettings>();
-        f(&mut state.settings);
-        telemetry::set_enabled(state.settings.telemetry);
-        let Some(path) = state.path.clone() else {
-            return;
-        };
-        if state.save_in_flight {
-            state.dirty = true;
-            return;
-        }
-        state.save_in_flight = true;
-        (path, state.settings.clone())
-    };
-    save_settings(cx, path, snapshot);
-}
-
-/// Writes one snapshot off the UI thread, then saves again if the settings
-/// changed while it ran.
-fn save_settings(cx: &mut App, path: PathBuf, snapshot: Settings) {
-    cx.spawn(async move |cx| {
-        let save_path = path.clone();
-        let saved = cx
-            .background_executor()
-            .spawn(async move { SettingsStore::new(save_path).save(&snapshot) })
-            .await;
-        if let Err(e) = saved {
-            log::warn!("failed to save settings to {}: {e}", path.display());
-        }
-        cx.update(finish_save);
-    })
-    .detach();
-}
-
-fn finish_save(cx: &mut App) {
-    let next = {
-        if cx.try_global::<AppSettings>().is_none() {
-            return;
-        }
-        let state = cx.global_mut::<AppSettings>();
-        state.save_in_flight = false;
-        if !state.dirty {
-            return;
-        }
-        state.dirty = false;
-        let Some(path) = state.path.clone() else {
-            return;
-        };
-        state.save_in_flight = true;
-        Some((path, state.settings.clone()))
-    };
-    if let Some((path, snapshot)) = next {
-        save_settings(cx, path, snapshot);
-    }
-}
-
-/// Writes the settings right now when a save is in flight or a change is
-/// still dirty: on quit there is no executor left to finish the background
-/// save, and the last change would otherwise be lost.
-fn flush_settings(cx: &mut App) {
-    if cx.try_global::<AppSettings>().is_none() {
-        return;
-    }
-    let pending = {
-        let state = cx.global_mut::<AppSettings>();
-        if !(state.save_in_flight || state.dirty) {
-            return;
-        }
-        state.save_in_flight = false;
-        state.dirty = false;
-        let Some(path) = state.path.clone() else {
-            return;
-        };
-        (path, state.settings.clone())
-    };
-    if let Err(e) = SettingsStore::new(pending.0.clone()).save(&pending.1) {
-        log::warn!("failed to save settings to {}: {e}", pending.0.display());
-    }
+/// The quit sequence. The settings come first: the updater may replace the
+/// app, and the last change has to be on disk by then.
+fn save_then_update(cx: &mut App, apply_update: impl FnOnce(&mut App)) {
+    flush_settings(cx);
+    apply_update(cx);
 }
 
 const USAGE: &str = "Usage: gitwarp [--git <auto|system|bundled|PATH>] [REPO]
@@ -290,9 +208,9 @@ fn main() {
             }
         };
 
-    let config_path = settings::config_dir().map(|dir| dir.join("settings.json"));
-    let loaded = match &config_path {
-        Some(path) => SettingsStore::new(path.clone()).load(),
+    let store = settings::config_dir().map(|dir| SettingsStore::new(dir.join("settings.json")));
+    let loaded = match &store {
+        Some(store) => store.load(),
         None => {
             log::warn!("no configuration directory found; using default settings");
             Settings::default()
@@ -497,20 +415,15 @@ fn main() {
             // the list's own context.
             history_view::bind_history_keys(cx, &loaded);
             changes_view::bind_keys(cx, &loaded);
-            cx.set_global(AppSettings {
-                path: config_path,
-                settings: loaded,
-                save_in_flight: false,
-                dirty: false,
-            });
+            cx.set_global(AppSettings::new(store, loaded));
             accounts::init_secret_store(cx);
             cx.set_global(network_service::NetworkService::start());
+            prompt_router::start(cx);
             // A background save may still be in flight when the user quits;
             // closing the last window does reach `on_app_quit` on Linux, so
             // this is the one place that has to write the last change.
             cx.on_app_quit(|cx| {
-                update_check::apply_on_quit(cx);
-                flush_settings(cx);
+                save_then_update(cx, update_check::apply_on_quit);
                 async {}
             })
             .detach();
@@ -589,6 +502,7 @@ fn parse_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app_settings::tests::{empty_temp_dir, set_settings};
 
     fn parse(args: &[&str], env: Option<&str>) -> Result<Cli, String> {
         parse_args(args.iter().map(OsString::from), env.map(OsString::from))
@@ -689,29 +603,19 @@ mod tests {
         );
     }
 
-    /// The last change is still dirty (or a save is still running) when the
-    /// app quits: quitting has to write it instead of dropping it.
     #[gpui::test]
-    fn quitting_writes_the_change_a_background_save_did_not_finish(cx: &mut gpui::TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("gitwarp-quit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn quitting_saves_the_settings_before_applying_the_update(cx: &mut gpui::TestAppContext) {
+        let dir = empty_temp_dir("quit-order");
         let path = dir.join("settings.json");
+        let mut seen = None;
 
         cx.update(|cx| {
-            cx.set_global(AppSettings {
-                path: Some(path.clone()),
-                settings: Settings {
-                    theme: ThemePref::Dark,
-                    ..Default::default()
-                },
-                save_in_flight: true,
-                dirty: true,
-            });
-            flush_settings(cx);
+            set_settings(cx, &path, false, true);
+            cx.global_mut::<AppSettings>().settings.theme = ThemePref::Dark;
+            save_then_update(cx, |_| seen = Some(SettingsStore::new(&path).load().theme));
         });
 
-        assert_eq!(SettingsStore::new(&path).load().theme, ThemePref::Dark);
+        assert_eq!(seen, Some(ThemePref::Dark));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

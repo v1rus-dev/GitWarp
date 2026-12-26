@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::path::{Component, Path};
 use std::process::Stdio;
 
+use crate::child::{drain_stderr, finish, run_with_stdin};
 use crate::status::{unmerged, ConflictSide, UNTRACKED_COUNT_CAP};
 use crate::{check_output, Error, Repo, Result};
 
@@ -1188,6 +1189,7 @@ fn read_blobs(repo: &Repo, oids: &[&str]) -> Result<Vec<Vec<u8>>> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(Error::Spawn)?;
+    let stderr = child.stderr.take().map(drain_stderr);
     // A handful of object names: far below the pipe buffer, so writing them
     // all before reading cannot block.
     let mut stdin = child.stdin.take().ok_or(Error::Parse("cat-file stdin"))?;
@@ -1223,8 +1225,7 @@ fn read_blobs(repo: &Repo, oids: &[&str]) -> Result<Vec<Vec<u8>>> {
         blobs.push(bytes);
     }
     drop(stdout);
-    let out = child.wait_with_output().map_err(Error::Io)?;
-    check_output(out, "cat-file --batch")?;
+    finish(child, stderr, "cat-file --batch")?;
     Ok(blobs)
 }
 
@@ -1483,23 +1484,11 @@ pub(crate) fn save_resolution(
     let (mode, mode_conflict) =
         resolved_mode(&current).ok_or(Error::Parse("path has no side to take the mode from"))?;
 
-    let mut child = repo
-        .command()
-        .args(["hash-object", "-w", "--no-filters", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Spawn)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("hash-object stdin"))?;
-    let written = stdin.write_all(content.as_bytes());
-    drop(stdin);
-    let out = child.wait_with_output().map_err(Error::Io)?;
+    let mut command = repo.command();
+    command.args(["hash-object", "-w", "--no-filters", "--stdin"]);
+    let (out, written) = run_with_stdin(&mut command, content.as_bytes())?;
     let out = check_output(out, "hash-object")?;
-    written.map_err(Error::Io)?;
+    written?;
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
 
     // `--cacheinfo` replaces the path's conflict stages with one entry.
@@ -1562,27 +1551,15 @@ fn restore_stages(repo: &Repo, path: &str, stages: &[IndexStage]) -> Result<()> 
         .output()
         .map_err(Error::Spawn)?;
     check_output(out, "update-index --force-remove")?;
-    let mut child = repo
-        .command()
-        .args(["update-index", "--index-info"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Error::Spawn)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or(Error::Parse("update-index stdin"))?;
     let info: String = stages
         .iter()
         .map(|entry| format!("{} {} {}\t{path}\n", entry.mode, entry.oid, entry.stage))
         .collect();
-    let written = stdin.write_all(info.as_bytes());
-    drop(stdin);
-    let out = child.wait_with_output().map_err(Error::Io)?;
+    let mut command = repo.command();
+    command.args(["update-index", "--index-info"]);
+    let (out, written) = run_with_stdin(&mut command, info.as_bytes())?;
     check_output(out, "update-index --index-info")?;
-    written.map_err(Error::Io)
+    Ok(written?)
 }
 
 #[cfg(test)]

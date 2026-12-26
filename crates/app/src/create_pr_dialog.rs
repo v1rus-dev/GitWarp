@@ -27,6 +27,7 @@ use ui::{
 };
 
 use crate::accounts::TokenError;
+use crate::form_field::field_shell;
 use crate::pr_logic::{self, CreateFailure, PrTarget, PushFailure, PushNeed};
 
 /// A push prepared by the repository view (credentials, host-key asker): runs
@@ -491,25 +492,28 @@ fn read_range(
         }
     };
     let on_remote = branches.iter().any(|b| b == head);
+    // Full refs throughout: git would read a short name as a tag that shares it.
+    let local = format!("refs/heads/{head}");
+    let remote_head = format!("refs/remotes/{remote}/{head}");
     let (ahead, behind) = if on_remote {
-        repo.ahead_behind(&format!("{remote}/{head}"), head)?
+        repo.ahead_behind(&remote_head, &local)?
     } else {
         (0, 0)
     };
     // A request is made from what the remote has: when the local branch has
     // nothing to push, that is the remote's copy (which may be ahead of it).
     let head_ref = if on_remote && ahead == 0 {
-        format!("{remote}/{head}")
+        remote_head
     } else {
-        head.to_owned()
+        local
     };
     // The remote's copy of the base when it is known, else a local branch of
     // that name; neither means no commits can be listed.
     let subjects = base
         .as_deref()
         .map(|base| {
-            repo.commit_subjects(&format!("{remote}/{base}"), &head_ref)
-                .or_else(|_| repo.commit_subjects(base, &head_ref))
+            repo.commit_subjects(&format!("refs/remotes/{remote}/{base}"), &head_ref)
+                .or_else(|_| repo.commit_subjects(&format!("refs/heads/{base}"), &head_ref))
                 .unwrap_or_default()
         })
         .unwrap_or_default();
@@ -1196,37 +1200,15 @@ fn field(
     help: Option<SharedString>,
     colors: ThemeColors,
 ) -> gpui::Div {
-    let mut field = div().flex().flex_col().gap(px(4.)).child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .text_size(FS_SM)
-            .text_color(colors.muted)
-            .child(label)
-            .when_some(required.then_some(()), |this, ()| {
-                this.child(div().text_size(FS_SM).text_color(colors.error).child("*"))
-            }),
-    );
-    field = field.child(control);
-    if let Some(error) = error {
-        field = field.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(FS_SM)
-                .text_color(colors.error)
-                .child(Icon::new(IconName::Err).size(px(12.)).color(colors.error))
-                .child(error),
-        );
-    } else if let Some(help) = help.filter(|help| !help.is_empty()) {
-        field = field.child(div().text_size(FS_SM).text_color(colors.muted).child(help));
-    }
-    field
+    field_shell(
+        label,
+        required,
+        Some(control),
+        error.map(SharedString::from),
+        help.filter(|help| !help.is_empty()),
+        colors,
+    )
 }
-
-use gpui::prelude::FluentBuilder;
 
 #[cfg(test)]
 mod tests {
@@ -1236,41 +1218,40 @@ mod tests {
     use forge::{Instance, RepoCoords, ServiceKind};
 
     use super::*;
-    use crate::test_support::{git, open_workspace, TempRepo};
-
-    fn run_git(repo: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test User")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test User")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn commit(repo: &Path, file: &str, message: &str) {
-        std::fs::write(repo.join(file), message).unwrap();
-        run_git(repo, &["add", file]);
-        run_git(repo, &["commit", "-q", "-m", message]);
-    }
+    use crate::test_support::{
+        commit_file, git, measured_heights, open_workspace, run_git, TempRepo,
+    };
 
     /// `main` with one commit and `feat/x` two commits ahead of it.
     fn repo_with_feature_branch(name: &str) -> TempRepo {
         let repo = TempRepo::new(name);
         run_git(repo.path(), &["checkout", "-q", "-B", "main"]);
-        commit(repo.path(), "a.txt", "initial");
+        commit_file(repo.path(), "a.txt", "initial");
         run_git(repo.path(), &["checkout", "-q", "-b", "feat/x"]);
-        commit(repo.path(), "b.txt", "feat: first");
-        commit(repo.path(), "c.txt", "fix: second");
+        commit_file(repo.path(), "b.txt", "feat: first");
+        commit_file(repo.path(), "c.txt", "fix: second");
         repo
+    }
+
+    #[test]
+    fn a_tag_named_like_the_branch_does_not_hide_unpushed_commits() {
+        let repo = repo_with_feature_branch("pr-same-named-tag");
+        let path = repo.path();
+        run_git(path, &["update-ref", "refs/remotes/origin/main", "main"]);
+        run_git(
+            path,
+            &["update-ref", "refs/remotes/origin/feat/x", "feat/x~1"],
+        );
+        run_git(path, &["update-ref", "refs/tags/feat/x", "feat/x~1"]);
+        let branches = ["main".to_owned(), "feat/x".to_owned()];
+
+        let read = read_range(git(), path, "origin", &branches, None, "feat/x").unwrap();
+
+        assert!(
+            read.subjects.iter().any(|s| s == "fix: second"),
+            "{:?}",
+            read.subjects
+        );
     }
 
     /// A Gitea target on a port nothing listens on: its API calls fail fast.
@@ -1509,7 +1490,7 @@ mod tests {
         let repo = repo_with_feature_branch("pr-diverged");
         // main + one commit, unrelated to feat/x's own two.
         run_git(repo.path(), &["checkout", "-q", "-b", "other", "main"]);
-        commit(repo.path(), "d.txt", "remote only");
+        commit_file(repo.path(), "d.txt", "remote only");
         run_git(repo.path(), &["checkout", "-q", "feat/x"]);
         run_git(
             repo.path(),
@@ -1596,7 +1577,7 @@ mod tests {
     fn a_remote_that_is_ahead_is_read_from_its_own_copy() {
         let repo = repo_with_feature_branch("pr-behind");
         run_git(repo.path(), &["checkout", "-q", "-b", "tmp"]);
-        commit(repo.path(), "e.txt", "remote extra");
+        commit_file(repo.path(), "e.txt", "remote extra");
         run_git(
             repo.path(),
             &["update-ref", "refs/remotes/origin/feat/x", "tmp"],
@@ -1613,6 +1594,23 @@ mod tests {
             read.subjects,
             ["feat: first", "fix: second", "remote extra"]
         );
+    }
+
+    #[gpui::test]
+    fn an_empty_help_text_lays_out_like_no_help(cx: &mut gpui::TestAppContext) {
+        let heights = measured_heights(cx, |cx| {
+            let colors = cx.theme().colors;
+            [None, Some(SharedString::default()), Some("Help".into())]
+                .map(|help| {
+                    let control = div().h(px(20.)).into_any_element();
+                    field("Label".into(), false, control, None, help, colors).into_any_element()
+                })
+                .into()
+        });
+        assert_eq!(heights.len(), 3);
+        assert_eq!(heights[1], heights[0]);
+        // The measure does see a help line.
+        assert!(heights[2] > heights[0]);
     }
 
     #[test]

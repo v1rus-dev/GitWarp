@@ -52,6 +52,23 @@ pub enum Error {
     TooLarge {
         what: &'static str,
     },
+    /// Hunks or lines of `path` cannot be staged or unstaged, because the diff
+    /// does not hold the exact content (see [`crate::FileDiff::lossy`]).
+    InexactDiff {
+        path: String,
+    },
+    /// Lines of `path` cannot be staged or unstaged, because the diff leaves
+    /// out whitespace changes (see [`crate::FileDiff::whitespace`]).
+    WhitespaceIgnored {
+        path: String,
+    },
+    /// Untracked paths that git left in place, though it reported success: it
+    /// never deletes a nested repository. `path` is the first one, `others`
+    /// how many more there are.
+    NotRemoved {
+        path: String,
+        others: usize,
+    },
     /// The user stopped a long-running operation (a clone).
     Cancelled {
         command: &'static str,
@@ -174,6 +191,26 @@ impl fmt::Display for Error {
                 stderr,
             } => write!(f, "git {command} failed: {}", stderr.trim()),
             Error::Parse(what) => write!(f, "could not parse {what}"),
+            Error::InexactDiff { path } => write!(
+                f,
+                "cannot stage or unstage part of {path}: its content is not valid UTF-8, is shown \
+                 through a text converter, or git could not convert it; use the whole file instead"
+            ),
+            Error::WhitespaceIgnored { path } => write!(
+                f,
+                "cannot stage or unstage single lines of {path} while whitespace changes are \
+                 ignored; use the whole hunk or show whitespace changes"
+            ),
+            Error::NotRemoved { path, others } => {
+                write!(f, "git did not remove {path}")?;
+                if *others > 0 {
+                    write!(f, " and {others} more")?;
+                }
+                write!(
+                    f,
+                    "; a nested repository keeps its own history, so delete its folder yourself"
+                )
+            }
             Error::TooLarge { what } => write!(f, "the {what} is too large to show"),
             Error::Cancelled { command } => write!(f, "git {command} was cancelled"),
         }

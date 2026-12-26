@@ -27,10 +27,12 @@ use ui::{
 };
 
 use crate::accounts::{self, CloneTab, RepoListError};
+use crate::folder_picker::{pick_folder, picker_failed, Browse};
 use crate::format::{display_path, expand_home, home_dir, relative_time};
 use crate::network_ops::{self, friendly_error};
-use crate::network_service::{HostKeyAsker, JobAuth, NetworkService};
-use crate::open_dialog::{pick_folder, Browse};
+use crate::network_service::{
+    AccountCredential, HostKey, HostKeyAsker, JobAuth, JobGuard, JobOrigin, NetworkService,
+};
 use crate::settings::AccountRecord;
 use crate::settings_ui::account_dialog::{self, AccountDialog, Open as AccountOpen};
 use crate::workspace::{repo_name, Workspace};
@@ -167,6 +169,33 @@ pub(crate) struct CloneDialog {
     cancel_focus: gpui::FocusHandle,
     primary_focus: gpui::FocusHandle,
     secondary_focus: gpui::FocusHandle,
+}
+
+/// The git environment of a clone started in `window_id`. `credential` is the
+/// account that answers for its host; without one, or for another host, the
+/// questions open in that window.
+fn clone_environment(
+    credential: Option<(HostKey, AccountCredential)>,
+    window_id: gpui::WindowId,
+    cx: &App,
+) -> (NetworkContext, HostKeyAsker, Option<JobGuard>) {
+    let Some(service) = cx.try_global::<NetworkService>() else {
+        return (NetworkContext::default(), HostKeyAsker::unavailable(), None);
+    };
+    let origin = JobOrigin {
+        repo: None,
+        window: Some(window_id),
+    };
+    let auth = JobAuth {
+        interactive: true,
+        accounts: credential.into_iter().collect(),
+        store: match accounts::cached_store(cx) {
+            Some(Ok(store)) => Some(store),
+            _ => None,
+        },
+    };
+    let (context, guard) = service.job_context_for(auth, origin.clone());
+    (context, service.host_keys(origin), guard)
 }
 
 impl CloneDialog {
@@ -492,13 +521,15 @@ impl CloneDialog {
             this.update(cx, |dialog, cx| dialog.reconnected(&id, cx))
                 .ok();
         });
-        self.account_dialog = Some(account_dialog::open(
+        let dialog = account_dialog::open(
             AccountOpen::Reconnect(account),
             None,
             Some(on_saved),
             window,
             cx,
-        ));
+        );
+        account_dialog::forget_on_close(&dialog, |this: &mut Self| &mut this.account_dialog, cx);
+        self.account_dialog = Some(dialog);
     }
 
     /// The token of account `id` was replaced: reload its list.
@@ -514,7 +545,7 @@ impl CloneDialog {
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.home.clone();
-        let picked = pick_folder(cx);
+        let picked = pick_folder(ui::t!("welcome.init.open"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = picked.await;
             this.update_in(cx, |dialog, window, cx| {
@@ -547,12 +578,7 @@ impl CloneDialog {
             Browse::Picked(None) | Browse::Cancelled => {}
             Browse::Failed(message) => {
                 // No xdg portal, no picker: the field stays the way in.
-                toast::show(
-                    ToastKind::Error,
-                    ui::t!("welcome.open.picker_failed", message = message),
-                    window,
-                    cx,
-                );
+                picker_failed(message, window, cx);
             }
         }
     }
@@ -668,23 +694,8 @@ impl CloneDialog {
             .current_account()
             .filter(|_| from_account)
             .and_then(|account| accounts::clone_credential(account, &options.url));
-        let (context, asker, guard) = match cx.try_global::<NetworkService>() {
-            Some(service) => {
-                let (context, guard) = match credential {
-                    Some((host, credential)) => service.job_context(JobAuth {
-                        interactive: true,
-                        accounts: std::collections::HashMap::from([(host, credential)]),
-                        store: match accounts::cached_store(cx) {
-                            Some(Ok(store)) => Some(store),
-                            _ => None,
-                        },
-                    }),
-                    None => (service.context(true), None),
-                };
-                (context, service.host_keys(), guard)
-            }
-            None => (NetworkContext::default(), HostKeyAsker::unavailable(), None),
-        };
+        let window_id = window.window_handle().window_id();
+        let (context, asker, guard) = clone_environment(credential, window_id, cx);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.cancel = CancelToken::new();
@@ -761,7 +772,7 @@ impl CloneDialog {
                     self.progress = Some(1.0);
                     let path = done.path.clone();
                     crate::update_settings(cx, |settings| {
-                        settings.touch_recent(path, crate::history_view::unix_now())
+                        settings.touch_recent(path, crate::format::unix_now())
                     });
                     self.phase = Phase::Done(done);
                 }
@@ -1722,7 +1733,7 @@ fn repo_list(state: &Entity<CloneDialog>, dialog: &CloneDialog, colors: ThemeCol
                     ui::t!("welcome.clone.repos_none", n = repos.len()),
                 );
             }
-            let now = crate::history_view::unix_now();
+            let now = crate::format::unix_now();
             let count = visible.len();
             let rows = visible
                 .iter()
@@ -1959,6 +1970,32 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn a_clone_names_its_window_with_and_without_an_account(cx: &mut gpui::TestAppContext) {
+        let credential = (
+            HostKey::new("https", "github.com", None),
+            AccountCredential {
+                account_id: "acc-1".to_owned(),
+                username: "mira".to_owned(),
+            },
+        );
+        let window = gpui::WindowId::from(7);
+        let origin = JobOrigin {
+            repo: None,
+            window: Some(window),
+        };
+        cx.update(|cx| {
+            cx.set_global(NetworkService::start());
+            for credential in [None, Some(credential)] {
+                let (_, asker, guard) = clone_environment(credential, window, cx);
+                assert!(guard.is_some());
+                assert_eq!(asker.origin_for_test(), &origin);
+                let origins = cx.global::<NetworkService>().origins_for_test();
+                assert_eq!(origins, std::slice::from_ref(&origin));
+            }
+        });
+    }
+
     #[test]
     fn the_keyboard_moves_through_the_visible_repositories() {
         let visible = [2, 5, 7];
@@ -2003,18 +2040,14 @@ mod tests {
     }
 
     fn with_accounts(cx: &mut gpui::TestAppContext, accounts: Vec<AccountRecord>) {
-        cx.update(|cx| {
-            crate::accounts::set_test_store(cx);
-            cx.set_global(crate::AppSettings {
-                path: None,
-                settings: crate::settings::Settings {
-                    accounts,
-                    ..Default::default()
-                },
-                save_in_flight: false,
-                dirty: false,
-            });
-        });
+        cx.update(crate::accounts::set_test_store);
+        crate::test_support::set_settings(
+            cx,
+            crate::settings::Settings {
+                accounts,
+                ..Default::default()
+            },
+        );
     }
 
     /// With accounts the dialog opens on "From account"; picking a repository

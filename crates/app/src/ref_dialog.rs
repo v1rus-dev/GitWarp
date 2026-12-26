@@ -26,8 +26,8 @@ use ui::{
     TextInputEvent, ToastKind,
 };
 
-use crate::format::relative_time;
-use crate::history_view::unix_now;
+use crate::form_field::field_shell;
+use crate::format::{relative_time, unix_now};
 use crate::network_ops::Job;
 use crate::ref_ops::{
     ref_name_error, remote_name_error, remote_url_kind, CardRefKind, CommitCard, RemoteUrlKind,
@@ -478,6 +478,12 @@ impl RefDialog {
             name.update(cx, |input, cx| input.set_text(text, cx));
         }
         self.touched = true;
+    }
+
+    /// The remote the tag dialog offers to push to.
+    #[cfg(test)]
+    pub(crate) fn push_remote_for_test(&self) -> Option<&str> {
+        self.push_remote.as_deref()
     }
 
     /// The tests press the primary button.
@@ -1232,7 +1238,7 @@ fn name_field(
     help: Option<&str>,
     colors: ThemeColors,
 ) -> impl IntoElement {
-    field_shell(
+    required_field(
         label,
         input.map(IntoElement::into_any_element),
         error,
@@ -1246,7 +1252,7 @@ fn message_field(
     error: Option<&str>,
     colors: ThemeColors,
 ) -> impl IntoElement {
-    field_shell(
+    required_field(
         ui::t!("dialogs.ref.field.message"),
         area.map(IntoElement::into_any_element),
         error,
@@ -1279,7 +1285,7 @@ fn url_field(dialog: &RefDialog, valid: &Validity, colors: ThemeColors) -> impl 
         }
         RemoteUrlKind::Bad => None,
     };
-    let mut field = field_shell(
+    let mut field = required_field(
         ui::t!("dialogs.ref.field.address"),
         dialog.url.clone().map(IntoElement::into_any_element),
         url_error.as_deref(),
@@ -1292,46 +1298,22 @@ fn url_field(dialog: &RefDialog, valid: &Validity, colors: ThemeColors) -> impl 
     field
 }
 
-fn field_shell(
+/// Every field of these dialogs carries the required star.
+fn required_field(
     label: SharedString,
     control: Option<AnyElement>,
     error: Option<&str>,
     help: Option<&str>,
     colors: ThemeColors,
 ) -> gpui::Div {
-    let mut field = div().flex().flex_col().gap(px(4.)).child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .text_size(FS_SM)
-            .text_color(colors.muted)
-            .child(label)
-            .child(div().text_size(FS_SM).text_color(colors.error).child("*")),
-    );
-    if let Some(control) = control {
-        field = field.child(control);
-    }
-    if let Some(error) = error {
-        field = field.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(FS_SM)
-                .text_color(colors.error)
-                .child(Icon::new(IconName::Err).size(px(12.)).color(colors.error))
-                .child(error.to_owned()),
-        );
-    } else if let Some(help) = help {
-        field = field.child(
-            div()
-                .text_size(FS_SM)
-                .text_color(colors.muted)
-                .child(help.to_owned()),
-        );
-    }
-    field
+    field_shell(
+        label,
+        true,
+        control,
+        error.map(|error| SharedString::from(error.to_owned())),
+        help.map(|help| SharedString::from(help.to_owned())),
+        colors,
+    )
 }
 
 /// Why a worktree folder name cannot be used, or `None` when it can.
@@ -1526,6 +1508,26 @@ fn branch_changes_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_field_without_a_control_is_its_label_and_error(cx: &mut gpui::TestAppContext) {
+        let heights = crate::test_support::measured_heights(cx, |cx| {
+            let colors = cx.theme().colors;
+            let line = div().text_size(FS_SM).child("Name");
+            vec![
+                line.into_any_element(),
+                name_field("Name".into(), None, None, None, colors).into_any_element(),
+                name_field("Name".into(), None, Some("Taken"), None, colors).into_any_element(),
+                message_field(None, None, colors).into_any_element(),
+            ]
+        });
+        assert_eq!(heights.len(), 4);
+        let line = heights[0];
+        assert!(line > px(0.));
+        assert_eq!(heights[1], line);
+        assert_eq!(heights[2], line + px(4.) + line);
+        assert_eq!(heights[3], line);
+    }
 
     #[test]
     fn branch_notes_follow_the_dirty_count_and_target() {

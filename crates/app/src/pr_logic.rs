@@ -16,6 +16,7 @@ use git_core::Error;
 use gpui::SharedString;
 
 use crate::accounts::{instance_of, kind_of};
+use crate::error_dialog;
 use crate::network_ops;
 use crate::remote_accounts::{account_refs, resolve_url, RemoteTargets, UrlAccount};
 use crate::settings::AccountRecord;
@@ -338,17 +339,9 @@ pub struct PushFailure {
     pub token_rejected: bool,
 }
 
-/// git's own words: the stderr of a failed command, else the error text.
-fn git_text(error: &Error) -> String {
-    match error {
-        Error::Git { stderr, .. } => stderr.trim().to_owned(),
-        other => other.to_string(),
-    }
-}
-
 pub fn push_failure(error: &Error) -> PushFailure {
     PushFailure {
-        text: git_text(error),
+        text: error_dialog::raw_output(error),
         token_rejected: network_ops::is_auth_error(error),
     }
 }

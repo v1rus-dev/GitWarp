@@ -9,6 +9,7 @@
 
 pub mod activity;
 mod branch_log;
+mod child;
 mod config;
 mod conflict;
 pub mod credential;
@@ -20,6 +21,7 @@ mod log;
 pub mod network;
 pub mod oid;
 mod ops;
+mod process_tree;
 mod refs;
 mod runner;
 mod scan;
@@ -445,6 +447,15 @@ impl Repo {
         branch_log::branch_log(self, branch, main, limit)
     }
 
+    /// Whether the local branch `branch` is merged into the main line `main`
+    /// (a local branch name). Looks at the local main and its remote-tracking
+    /// copies, and accepts squash and rebase merges when git is 2.39 or newer
+    /// and the patches match exactly. A branch is never merged into itself.
+    /// Read-only.
+    pub fn branch_merged(&self, branch: &str, main: &str) -> Result<bool> {
+        branch_log::branch_merged(self, branch, main)
+    }
+
     /// Adds `paths` to the index (new files, modifications and deletions).
     pub fn stage(&self, paths: &[String]) -> Result<()> {
         status::stage(self, paths)
@@ -482,6 +493,9 @@ impl Repo {
     }
 
     /// Restores `tracked` files from the index and deletes `untracked` ones.
+    ///
+    /// Git never deletes a nested repository: such a path stays as it is and
+    /// is reported as [`Error::NotRemoved`], while the others are deleted.
     pub fn discard(&self, tracked: &[String], untracked: &[String]) -> Result<()> {
         status::discard(self, tracked, untracked)
     }
@@ -688,11 +702,13 @@ impl Repo {
     }
 
     /// Applies `oid` on top of HEAD; a conflict is aborted and returned.
+    /// Refused, changing nothing, while another operation is unfinished.
     pub fn cherry_pick(&self, oid: Oid) -> Result<()> {
         ops::cherry_pick(self, oid)
     }
 
     /// Reverts `oid` with a new commit; a conflict is aborted and returned.
+    /// Refused, changing nothing, while another operation is unfinished.
     pub fn revert(&self, oid: Oid) -> Result<()> {
         ops::revert(self, oid)
     }
@@ -702,8 +718,8 @@ impl Repo {
         ops::reset(self, oid, mode)
     }
 
-    /// Stashes all local changes including untracked files; `false` when the
-    /// work tree was already clean.
+    /// Stashes all local changes including untracked files; `false` when no
+    /// stash was created: a clean work tree, or only submodule changes.
     pub fn stash_save(&self, message: Option<&str>) -> Result<bool> {
         ops::stash_save(self, message)
     }

@@ -5,6 +5,9 @@
 //! still on the recorded commit shows as [`SubmoduleState::Clean`]; a full
 //! status belongs to stage 6.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
+
 use crate::{check_output, Error, Oid, Repo, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +42,92 @@ pub(crate) fn list(repo: &Repo) -> Result<Vec<Submodule>> {
         .args(["submodule", "status"])
         .output()
         .map_err(Error::Spawn)?;
+    match check_output(out, "submodule status") {
+        Ok(out) => parse_status(&out.stdout),
+        Err(error) => list_mapped(repo, error),
+    }
+}
+
+/// `git submodule status` dies at the first gitlink `.gitmodules` does not
+/// name: ask again for the named ones only. Returns `error`, the failure of the
+/// first run, unless such a gitlink explains it.
+fn list_mapped(repo: &Repo, error: Error) -> Result<Vec<Submodule>> {
+    let Some(mapped) = mapped_gitlinks(repo) else {
+        return Err(error);
+    };
+    // No paths after `--` would mean every gitlink again.
+    if mapped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = repo
+        .read_command()
+        .args(["--literal-pathspecs", "submodule", "status", "--"])
+        .args(mapped)
+        .output()
+        .map_err(Error::Spawn)?;
     let out = check_output(out, "submodule status")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
+    parse_status(&out.stdout)
+}
+
+/// The gitlinks `.gitmodules` names. `None` when every gitlink is named, or
+/// when git cannot tell.
+fn mapped_gitlinks(repo: &Repo) -> Option<Vec<OsString>> {
+    let index = repo
+        .read_command()
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    // A conflicted path has one record per stage, next to each other.
+    let mut gitlinks: Vec<&[u8]> = index
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|record| record.starts_with(b"160000 "))
+        .filter_map(|record| {
+            let tab = record.iter().position(|&b| b == b'\t')?;
+            record.get(tab + 1..)
+        })
+        .collect();
+    gitlinks.dedup();
+
+    let config = repo
+        .read_command()
+        .args(["config", "-z", "-f", ".gitmodules", "--get-regexp"])
+        .arg(r"^submodule\..*\.path$")
+        .output()
+        .ok()
+        // 1: no such entry, also when there is no `.gitmodules`.
+        .filter(|out| matches!(out.status.code(), Some(0 | 1)))?;
+    // Each record is `key\nvalue`.
+    let named: HashSet<&[u8]> = config
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|record| {
+            let newline = record.iter().position(|&b| b == b'\n')?;
+            record.get(newline + 1..)
+        })
+        .collect();
+
+    let total = gitlinks.len();
+    gitlinks.retain(|path| named.contains(path));
+    (gitlinks.len() < total).then(|| gitlinks.into_iter().map(os_path).collect())
+}
+
+/// A path as git wrote it, to hand back to git.
+#[cfg(unix)]
+fn os_path(bytes: &[u8]) -> OsString {
+    std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec())
+}
+
+/// Git for Windows writes paths as UTF-8.
+#[cfg(not(unix))]
+fn os_path(bytes: &[u8]) -> OsString {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
+fn parse_status(stdout: &[u8]) -> Result<Vec<Submodule>> {
+    String::from_utf8_lossy(stdout)
+        .lines()
         .filter(|l| !l.is_empty())
         .map(parse_status_line)
         .collect()

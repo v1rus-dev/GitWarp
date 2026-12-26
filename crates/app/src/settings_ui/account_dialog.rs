@@ -120,7 +120,8 @@ pub(crate) struct AccountDialog {
     store_error: Option<SharedString>,
 
     layer: Option<overlay::LayerId>,
-    _host: Option<Entity<DialogHost>>,
+    /// Weak, so that closing the layer releases the host; owners watch that.
+    pub(crate) host: WeakEntity<DialogHost>,
     /// The Settings page that opened the dialog; `None` when opened from a remote.
     view: Option<WeakEntity<SettingsView>>,
     on_saved: Option<OnSaved>,
@@ -252,7 +253,7 @@ pub(crate) fn open(
             save_error: None,
             store_error,
             layer: None,
-            _host: None,
+            host: WeakEntity::new_invalid(),
             view,
             on_saved,
             service_focus: ServiceKind::ALL
@@ -280,7 +281,7 @@ pub(crate) fn open(
         });
     dialog.update(cx, |dialog, cx| {
         dialog.layer = Some(layer);
-        dialog._host = Some(host);
+        dialog.host = host.downgrade();
         // Reconnect and Add-for-a-remote open on the sign-in method.
         if dialog.step == Step::SignIn {
             dialog.focus_sign_in(window, cx);
@@ -306,7 +307,33 @@ pub(crate) fn open(
     dialog
 }
 
+/// Empties the owner's `field` once the layer of `dialog` closes, so the
+/// dialog and the token in it are freed.
+pub(crate) fn forget_on_close<T: 'static>(
+    dialog: &Entity<AccountDialog>,
+    field: fn(&mut T) -> &mut Option<Entity<AccountDialog>>,
+    cx: &mut Context<T>,
+) {
+    let Some(host) = dialog.read(cx).host.upgrade() else {
+        return;
+    };
+    let id = dialog.entity_id();
+    cx.observe_release(&host, move |owner, _, _| {
+        let field = field(owner);
+        // The field may hold a newer dialog by now.
+        if field.as_ref().map(Entity::entity_id) == Some(id) {
+            *field = None;
+        }
+    })
+    .detach();
+}
+
 impl AccountDialog {
+    #[cfg(test)]
+    pub(super) fn cancel_focus_for_test(&self) -> FocusHandle {
+        self.cancel_focus.clone()
+    }
+
     fn reconnecting(&self) -> bool {
         self.reconnect.is_some()
     }
